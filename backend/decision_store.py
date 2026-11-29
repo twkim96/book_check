@@ -2257,6 +2257,7 @@ def transition_operation(
     new_state: str,
     *,
     error: Optional[str] = None,
+    quarantine_evidence: Optional[dict] = None,
 ) -> None:
     if new_state not in OPERATION_STATES:
         raise ValueError(f"unknown operation state: {new_state}")
@@ -2286,6 +2287,14 @@ def transition_operation(
         """,
         (new_state, error, operation_id, current),
     )
+    if new_state == "committed":
+        # Schema 20: quarantine evidence/item rows and purge/restore state
+        # transitions share this commit's transaction (resumes included).
+        import quarantine_pipeline
+
+        quarantine_pipeline.on_operation_committed(
+            conn, operation_id, quarantine_evidence=quarantine_evidence
+        )
 
 
 def _operation_evidence(row, prefix):
@@ -3035,6 +3044,7 @@ def doctor_issues(
     check_integrity: bool = True,
     _allow_legacy_payload_schema: bool = False,
     _allow_active_migration_gate: bool = False,
+    _allow_previous_schema: bool = False,
 ):
     """Return operational, schema, and optionally filesystem doctor issues.
 
@@ -3044,7 +3054,27 @@ def doctor_issues(
     """
     issues = []
     try:
-        if _allow_legacy_payload_schema:
+        if _allow_previous_schema:
+            # Source preflight of the schema 19 -> 20 quarantine pipeline
+            # migrator. Structure is the shipped schema 19; operational and
+            # file checks below are unchanged.
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if version != SCHEMA_VERSION - 1:
+                raise RuntimeError(
+                    "previous-schema Doctor requires schema "
+                    f"{SCHEMA_VERSION - 1}, got {version}"
+                )
+            assert_fingerprint_payload_migration_complete(conn)
+            if check_integrity:
+                integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+                if integrity != "ok":
+                    raise RuntimeError(f"integrity_check failed: {integrity}")
+                foreign_keys = conn.execute("PRAGMA foreign_key_check").fetchall()
+                if foreign_keys:
+                    raise RuntimeError(
+                        f"foreign_key_check failed: {foreign_keys[0]}"
+                    )
+        elif _allow_legacy_payload_schema:
             version = int(conn.execute("PRAGMA user_version").fetchone()[0])
             if version not in (17, 18):
                 raise RuntimeError(

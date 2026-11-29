@@ -1,0 +1,496 @@
+"""Stage-2 quarantine cleanup: record AI verdicts, build and apply approved plans.
+
+``assess`` writes only schema-20 records (AI opinions, item state events) under
+the root lock after one DB backup per batch. ``plan`` is read-only and pins
+every actionable item to current raw SHAs. ``apply`` delegates each item to an
+existing managed path (web purge, managed restore with relation, audited
+preferred-copy replacement); it never moves or deletes a file itself.
+Relations are only created by ``apply`` from a plan the user confirmed by
+count and plan SHA (``actor=user_approval``).
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import decision_store
+import quarantine_pipeline
+import quarantine_review
+from mutation_io import mutation_lock_for_roots
+from quarantine_review import POLICY_VERSION, TOOL_VERSION, QuarantineReviewError, policy_major
+from state_schema import AI_ASSESSMENT_VERDICTS
+
+VERDICT_STATES = {
+    "one_copy_ok": "cleared",
+    "keep_direction_wrong": "restore_planned",
+    "both_preserve_variant": "restore_planned",
+    "distinct_work": "restore_planned",
+    "merge_needed": "hold_merge",
+    "foreign_insert": "hold_merge",
+    "technical_unresolved": "human_review",
+    "human_needed": "human_review",
+}
+RESTORE_VERDICTS = {
+    "both_preserve_variant": "same_work_distinct_variant",
+    "distinct_work": "distinct_work",
+}
+_TERMINAL = {"purged", "restored"}
+# Items cleared only because they sit in trash_bin/user_approved_discard.
+SWEEP_DEFERRED_REASON = "user_approved_discard_folder"
+_SHA_KEYS = ("discard_raw_sha256", "keep_raw_sha256")
+
+
+def _is_sha(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _load_json(path):
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise QuarantineReviewError(f"cannot read {path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise QuarantineReviewError(f"{path} must contain a JSON object")
+    return payload
+
+
+def _write_new_json(path, payload):
+    quarantine_review._write_output(payload, str(path))
+
+
+def _assert_quiet(conn):
+    runs = conn.execute(
+        "SELECT run_id, state FROM actual_runs WHERE state IN ('approved', 'active')"
+    ).fetchall()
+    if runs:
+        raise QuarantineReviewError(f"actual run in progress: {runs[0]['run_id']}:{runs[0]['state']}")
+    unfinished = conn.execute(
+        "SELECT operation_id FROM operations WHERE state IN ('planned', 'fs_done', 'db_done') LIMIT 1"
+    ).fetchone()
+    if unfinished:
+        raise QuarantineReviewError(f"unfinished operation: {unfinished[0]}")
+
+
+# ------------------------------------------------------------------ assess
+
+def _validate_assessment(entry, item):
+    op_id = entry.get("operation_id")
+    if item is None:
+        raise QuarantineReviewError(f"{op_id}: not an undisposed quarantine operation")
+    if item["category"] == "blocked":
+        raise QuarantineReviewError(f"{op_id}: blocked ({', '.join(item['reasons'])})")
+    verdict = entry.get("verdict")
+    if verdict not in AI_ASSESSMENT_VERDICTS or verdict == "legacy_route":
+        raise QuarantineReviewError(f"{op_id}: invalid verdict {verdict!r}")
+    if not str(entry.get("reason") or "").strip():
+        raise QuarantineReviewError(f"{op_id}: reason is required")
+    inventory = item["inventory"]
+    if entry.get("keep_file_id") != inventory["current_keep_file_id"]:
+        raise QuarantineReviewError(f"{op_id}: assessed keep is not the current keep")
+    if (entry.get("discard_raw_sha256") != inventory["discard_raw_sha256"]
+            or entry.get("keep_raw_sha256") != inventory["current_keep_raw_sha256"]):
+        raise QuarantineReviewError(f"{op_id}: file SHA changed since the AI read it")
+    preferred = entry.get("preferred_file_id")
+    if verdict == "keep_direction_wrong":
+        preferred = preferred or inventory["discard_file_id"]
+        if preferred != inventory["discard_file_id"]:
+            raise QuarantineReviewError(f"{op_id}: keep_direction_wrong must prefer the quarantined copy")
+        if not _is_sha(entry.get("evidence_sha256")):
+            raise QuarantineReviewError(f"{op_id}: a replacement needs the review evidence SHA")
+    if preferred not in (None, inventory["discard_file_id"], inventory["current_keep_file_id"]):
+        raise QuarantineReviewError(f"{op_id}: preferred file is not part of the pair")
+    if entry.get("evidence_path"):
+        if not _is_sha(entry.get("evidence_sha256")):
+            raise QuarantineReviewError(f"{op_id}: evidence path needs its SHA")
+        from review_routing import _valid_evidence
+        if not _valid_evidence(entry["evidence_path"], entry["evidence_sha256"]):
+            raise QuarantineReviewError(f"{op_id}: evidence file missing or SHA mismatch")
+    return verdict, preferred
+
+
+def _read_chars(read_ranges):
+    total = 0
+    for entry in read_ranges or ():
+        if isinstance(entry, dict):
+            try:
+                total += max(0, int(entry.get("chars", 0)))
+            except (TypeError, ValueError):
+                continue
+    return total
+
+
+def assess(state_db, batch_path, *, house_dir, temp_dir, backup_dir=None, compute_copy_selection=False):
+    """Record one batch of AI verdicts (DB only) and clear machine-proved items."""
+    batch = _load_json(batch_path)
+    if batch.get("kind") != "quarantine_assessments":
+        raise QuarantineReviewError("batch kind must be 'quarantine_assessments'")
+    entries = batch.get("assessments")
+    if not isinstance(entries, list):
+        raise QuarantineReviewError("batch assessments must be a list")
+    if len({e.get("operation_id") for e in entries}) != len(entries):
+        raise QuarantineReviewError("each operation may appear once per batch")
+    state_db = Path(state_db)
+    with mutation_lock_for_roots(house_dir, temp_dir, "quarantine-assess"):
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            decision_store.validate_schema(conn)
+            _assert_quiet(conn)
+            # Fresh, hashed view of every undisposed item: the inventory the
+            # verdicts are checked against and recorded with.
+            _, items = quarantine_review.build_items(
+                conn, hash_files=True, compute_copy_selection=compute_copy_selection)
+            by_op = {item["operation_id"]: item for item in items}
+            inventory = [item["inventory"] for item in sorted(items, key=lambda i: i["operation_id"])]
+            inventory_sha = quarantine_pipeline.canonical_sha256(inventory)
+            validated = [(entry, *_validate_assessment(entry, by_op.get(entry.get("operation_id"))))
+                         for entry in entries]
+            item_states = dict(conn.execute("SELECT operation_id, state FROM quarantine_items"))
+            batch_id = quarantine_pipeline.new_batch_id("quarantine_cleanup")
+            backup_root = Path(backup_dir) if backup_dir else state_db.parent / "backups"
+            backup = decision_store.backup_state_db(conn, backup_root / f"before_{batch_id}.sqlite3")
+            recorded, auto_cleared = [], []
+            with decision_store.transaction(conn):
+                quarantine_pipeline.create_batch(
+                    conn, kind="quarantine_cleanup", batch_id=batch_id,
+                    tool_version=TOOL_VERSION, policy_version=POLICY_VERSION,
+                    inventory_sha256=inventory_sha,
+                    scope={"assessment_file": str(batch_path), "submitted_inventory_sha256":
+                           batch.get("inventory_sha256"), "backup_path": str(backup)},
+                    db_identity={"schema": decision_store.SCHEMA_VERSION, "path": str(state_db.resolve())},
+                )
+                for entry, verdict, preferred in validated:
+                    inv = by_op[entry["operation_id"]]["inventory"]
+                    assessment_id = quarantine_pipeline.insert_assessment(
+                        conn, batch_id=batch_id, subject_kind="quarantine_op",
+                        operation_id=entry["operation_id"],
+                        left_file_id=inv["discard_file_id"], right_file_id=inv["current_keep_file_id"],
+                        left_raw_sha256=inv["discard_raw_sha256"],
+                        right_raw_sha256=inv["current_keep_raw_sha256"],
+                        verdict=verdict, preferred_file_id=preferred, reason=str(entry["reason"]).strip(),
+                        read_ranges=entry.get("read_ranges"),
+                        machine_evidence_sha256=entry.get("machine_evidence_sha256")
+                        if _is_sha(entry.get("machine_evidence_sha256")) else None,
+                        evidence_path=entry.get("evidence_path"),
+                        evidence_sha256=entry.get("evidence_sha256") if _is_sha(entry.get("evidence_sha256")) else None,
+                        policy_version=POLICY_VERSION, tool_version=TOOL_VERSION,
+                    )
+                    current = item_states.get(entry["operation_id"])
+                    if current is None:
+                        raise QuarantineReviewError(f"{entry['operation_id']}: quarantine item is missing")
+                    quarantine_pipeline.transition_item(
+                        conn, entry["operation_id"], VERDICT_STATES[verdict],
+                        reason=f"ai:{verdict}", actor="ai_assessment", batch_id=batch_id,
+                        assessment_id=assessment_id,
+                    )
+                    recorded.append({"operation_id": entry["operation_id"], "assessment_id": assessment_id,
+                                     "verdict": verdict, "state": VERDICT_STATES[verdict],
+                                     "read_chars": _read_chars(entry.get("read_ranges"))})
+                assessed_ops = {entry["operation_id"] for entry, _, _ in validated}
+                for item in items:
+                    op_id = item["operation_id"]
+                    if (item["category"] == "auto_clear" and op_id not in assessed_ops
+                            and item_states.get(op_id) == "pending_ai"):
+                        quarantine_pipeline.transition_item(
+                            conn, op_id, "cleared", reason="queue:auto_clear", actor="system",
+                            batch_id=batch_id,
+                        )
+                        auto_cleared.append(op_id)
+        finally:
+            conn.close()
+    return {
+        "kind": "quarantine_assessment_result", "batch_id": batch_id,
+        "inventory_sha256": inventory_sha, "target_count": len(items),
+        "assessed_count": len(recorded), "auto_cleared_count": len(auto_cleared),
+        "ai_read_pairs": len(recorded), "ai_read_chars": sum(r["read_chars"] for r in recorded),
+        "assessments": recorded, "auto_cleared": auto_cleared, "backup_path": str(backup),
+    }
+
+
+# -------------------------------------------------------------------- plan
+
+def _house_relative(path, house_dir):
+    try:
+        return Path(path).resolve().relative_to(Path(house_dir).resolve())
+    except (ValueError, OSError):
+        return None
+
+
+def _restore_destination(op, keep, house_dir):
+    """Original house path when free, else beside the keep with the old name."""
+    original = _house_relative(op["source_path"], house_dir)
+    if original is not None and not (Path(house_dir) / original).exists():
+        return None, str(original)
+    keep_dir = _house_relative(Path(keep["path"]).parent, house_dir)
+    if keep_dir is None:
+        return "keep_outside_house", None
+    candidate = keep_dir / Path(op["source_path"]).name
+    if (Path(house_dir) / candidate).exists():
+        return "restore_destination_occupied", None
+    return None, str(candidate)
+
+
+def _actionable_sha(plan):
+    return quarantine_pipeline.canonical_sha256({
+        key: plan[key] for key in ("batch_id", "include_cleared", "purge", "restore", "replace")
+    })
+
+
+def build_plan(state_db, batch_id, *, house_dir, include_cleared=False):
+    """Read-only execution list for one batch, pinned to current SHAs."""
+    conn = quarantine_review.open_readonly(state_db)
+    try:
+        if conn.execute("PRAGMA user_version").fetchone()[0] < 20:
+            raise QuarantineReviewError("plan requires schema 20")
+        batch = conn.execute("SELECT * FROM review_batches WHERE batch_id = ?", (batch_id,)).fetchone()
+        if batch is None or batch["kind"] != "quarantine_cleanup":
+            raise QuarantineReviewError(f"unknown cleanup batch: {batch_id}")
+        rows = conn.execute(
+            "SELECT i.operation_id, i.state, i.state_reason, i.last_assessment_id, "
+            "(SELECT batch_id FROM quarantine_item_events e WHERE e.operation_id = i.operation_id "
+            " ORDER BY event_id DESC LIMIT 1) AS last_batch "
+            "FROM quarantine_items i WHERE i.state NOT IN ('purged', 'restored')"
+        ).fetchall()
+        selected = {
+            r["operation_id"]: dict(r) for r in rows
+            if r["last_batch"] == batch_id or (include_cleared and r["state"] == "cleared")
+        }
+        # The batch's own opinions plus any AI (non-legacy) opinion an included
+        # item last received, e.g. from a stage-3 sweep batch.
+        last_ids = sorted({r["last_assessment_id"] for r in selected.values() if r["last_assessment_id"]})
+        assessments = {
+            r["assessment_id"]: dict(r) for r in conn.execute(
+                "SELECT * FROM ai_assessments WHERE verdict != 'legacy_route' AND (batch_id = ? OR "
+                f"assessment_id IN ({','.join('?' * len(last_ids)) or 'NULL'}))", (batch_id, *last_ids),
+            )
+        }
+        _, items = quarantine_review.build_items(
+            conn, hash_files=True, operation_ids=sorted(selected)) if selected else (None, [])
+        # Files that unresolved quarantines still defer to as their keep.
+        keep_of = {}
+        for r in conn.execute(
+            "SELECT o.operation_id, o.keep_file_id, i.current_keep_file_id FROM quarantine_items i "
+            "JOIN operations o ON o.operation_id = i.operation_id "
+            "WHERE i.state NOT IN ('purged', 'restored')"
+        ):
+            for file_id in {r["keep_file_id"], r["current_keep_file_id"]} - {None}:
+                keep_of.setdefault(file_id, set()).add(r["operation_id"])
+    finally:
+        conn.close()
+    plan = {"kind": "quarantine_cleanup_plan", "batch_id": batch_id, "include_cleared": bool(include_cleared),
+            "purge": [], "restore": [], "replace": [], "hold": [], "human": [], "blocked": [],
+            "sweep_deferred": [],
+            "created_at": datetime.now(timezone.utc).isoformat(), "policy_version": POLICY_VERSION}
+    for item in sorted(items, key=lambda i: i["operation_id"]):
+        row = selected[item["operation_id"]]
+        assessment = assessments.get(row["last_assessment_id"])
+        inv = item["inventory"]
+        base = {"operation_id": item["operation_id"], "discard_file_id": inv["discard_file_id"],
+                "discard_raw_sha256": inv["discard_raw_sha256"],
+                "keep_file_id": inv["current_keep_file_id"],
+                "keep_raw_sha256": inv["current_keep_raw_sha256"],
+                "size": (item.get("discard") or {}).get("size"),
+                "assessment_id": assessment["assessment_id"] if assessment else None}
+        blockers = [r for r in item["reasons"] if r in quarantine_review.BLOCKING_REASONS]
+        blockers += [f"execution:{n}" for n in item.get("execution_notes", ())]
+        if assessment is not None and (
+            assessment["left_raw_sha256"] != inv["discard_raw_sha256"]
+            or assessment["right_raw_sha256"] != inv["current_keep_raw_sha256"]
+            or assessment["right_file_id"] != inv["current_keep_file_id"]
+            or policy_major(assessment["policy_version"]) != policy_major(POLICY_VERSION)
+        ):
+            blockers.append("assessment_stale")
+        state = row["state"]
+        if state == "cleared" and "human_relation_conflict" in item["reasons"]:
+            blockers.append("human_relation_conflict")
+        if blockers:
+            plan["blocked"].append({**base, "state": state, "blocked_reasons": blockers})
+        elif state == "cleared" and assessment is None and str(row["state_reason"] or "").endswith(
+                SWEEP_DEFERRED_REASON):
+            # Folder approval alone is not purged in stage 2; the stage-3
+            # sweep reads it first (decision 5).
+            plan["sweep_deferred"].append({**base, "basis": row["state_reason"]})
+        elif state == "cleared":
+            plan["purge"].append({**base, "basis": row["state_reason"]})
+        elif state == "restore_planned" and assessment is not None:
+            if assessment["verdict"] == "keep_direction_wrong":
+                problem, destination = _restore_destination(
+                    {"source_path": item["discard"]["source_path"]}, item["current_keep"], house_dir)
+                if problem or not assessment["evidence_sha256"]:
+                    plan["blocked"].append({**base, "state": state,
+                                            "blocked_reasons": [problem or "replacement_evidence_missing"]})
+                else:
+                    plan["replace"].append({**base, "destination_rel": destination,
+                                            "evidence_sha256": assessment["evidence_sha256"],
+                                            "reason": assessment["reason"]})
+            elif assessment["verdict"] in RESTORE_VERDICTS:
+                problem, destination = _restore_destination(
+                    {"source_path": item["discard"]["source_path"]}, item["current_keep"], house_dir)
+                if problem:
+                    plan["blocked"].append({**base, "state": state, "blocked_reasons": [problem]})
+                else:
+                    plan["restore"].append({**base, "relation": RESTORE_VERDICTS[assessment["verdict"]],
+                                            "destination_rel": destination, "reason": assessment["reason"]})
+            else:
+                plan["blocked"].append({**base, "state": state, "blocked_reasons": ["restore_verdict_unknown"]})
+        elif state == "hold_merge":
+            plan["hold"].append({**base, "reason": assessment["reason"] if assessment else row["state_reason"]})
+        elif state in ("human_review", "pending_ai", "blocked"):
+            plan["human" if state == "human_review" else "blocked"].append({
+                **base, "state": state,
+                **({"reason": assessment["reason"]} if assessment and state == "human_review"
+                   else {"blocked_reasons": [f"state:{state}"]}),
+            })
+    # Never purge a file another unresolved quarantine still uses as its keep
+    # (unless that one is purged in this same plan): its lineage would break.
+    purging = {entry["operation_id"] for entry in plan["purge"]}
+    replaced_keeps = {entry["keep_file_id"] for entry in plan["replace"]}
+    for key, state in (("purge", "cleared"), ("restore", "restore_planned")):
+        kept = []
+        for entry in plan[key]:
+            reasons = []
+            if key == "purge":
+                reasons += [f"keep_of_unresolved:{op}" for op in
+                            sorted(keep_of.get(entry["discard_file_id"], set()) - purging)]
+            # A replacement in this plan displaces that keep; re-plan next round.
+            if entry["keep_file_id"] in replaced_keeps:
+                reasons.append("keep_replaced_in_plan")
+            if reasons:
+                plan["blocked"].append({**entry, "state": state, "blocked_reasons": reasons})
+            else:
+                kept.append(entry)
+        plan[key] = kept
+    plan["action_count"] = len(plan["purge"]) + len(plan["restore"]) + len(plan["replace"])
+    plan["purge_bytes"] = sum(entry["size"] or 0 for entry in plan["purge"])
+    plan["counts"] = {key: len(plan[key]) for key in (
+        "purge", "restore", "replace", "hold", "human", "blocked", "sweep_deferred")}
+    plan["plan_sha256"] = _actionable_sha(plan)
+    plan["confirm"] = (
+        f"--confirm-count {plan['action_count']} --confirm-plan-sha256 {plan['plan_sha256']}"
+    )
+    return plan
+
+
+# ------------------------------------------------------------------- apply
+
+def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count, confirm_plan_sha256,
+          progress=None):
+    """Execute a confirmed plan through the managed paths; nothing on mismatch."""
+    import library_management
+
+    submitted = _load_json(plan_path)
+    if submitted.get("kind") != "quarantine_cleanup_plan":
+        raise QuarantineReviewError("plan kind must be 'quarantine_cleanup_plan'")
+    if _actionable_sha(submitted) != submitted.get("plan_sha256"):
+        raise QuarantineReviewError("plan file content does not match its plan SHA")
+    action_count = len(submitted["purge"]) + len(submitted["restore"]) + len(submitted["replace"])
+    if confirm_count != action_count or confirm_plan_sha256 != submitted["plan_sha256"]:
+        raise QuarantineReviewError("confirmation count or plan SHA does not match the plan")
+    # Re-derive from the current DB and files immediately before any change.
+    current = build_plan(state_db, submitted["batch_id"], house_dir=house_dir,
+                         include_cleared=submitted.get("include_cleared", False))
+    if current["plan_sha256"] != submitted["plan_sha256"]:
+        raise QuarantineReviewError("state changed since the plan was made; build a new plan")
+    batch_id = submitted["batch_id"]
+    done = {"replaced": [], "restored": [], "purged": []}
+    error = None
+    try:
+        for entry in submitted["replace"]:
+            preview = library_management.preferred_copy_preview(
+                state_db, house_dir=house_dir, operation_id=entry["operation_id"],
+                reference_file_id=entry["keep_file_id"], destination_rel=entry["destination_rel"],
+                source_sha256=entry["discard_raw_sha256"], reference_sha256=entry["keep_raw_sha256"],
+                evidence_sha256=entry["evidence_sha256"], note=f"AI 판정 #{entry['assessment_id']}: {entry['reason']}",
+            )
+            result = library_management.apply_preferred_copy(
+                state_db, house_dir=house_dir, temp_dir=temp_dir, index_path=index_path,
+                operation_id=entry["operation_id"], reference_file_id=entry["keep_file_id"],
+                destination_rel=entry["destination_rel"], source_sha256=entry["discard_raw_sha256"],
+                reference_sha256=entry["keep_raw_sha256"], evidence_sha256=entry["evidence_sha256"],
+                note=f"AI 판정 #{entry['assessment_id']}: {entry['reason']}",
+                confirm_plan_sha256=preview["plan_sha256"],
+            )
+            # The displaced copy was judged the worse one in this approved plan.
+            conn = decision_store.connect_state_db(state_db)
+            try:
+                with decision_store.transaction(conn):
+                    quarantine_pipeline.transition_item(
+                        conn, result["displaced_operation_id"], "cleared",
+                        reason="user_approval:replaced_by_preferred_copy", actor="user_approval",
+                        batch_id=batch_id, assessment_id=entry["assessment_id"],
+                    )
+            finally:
+                conn.close()
+            done["replaced"].append({"operation_id": entry["operation_id"], **{
+                k: result[k] for k in ("restore_operation_id", "displaced_operation_id", "run_id")}})
+            if progress:
+                progress("replace", entry["operation_id"])
+        for entry in submitted["restore"]:
+            note = f"AI 판정 #{entry['assessment_id']}: {entry['reason']}"
+            preview = library_management.restore_preview(
+                state_db, house_dir=house_dir, operation_id=entry["operation_id"],
+                reference_file_id=entry["keep_file_id"], verdict=entry["relation"], note=note,
+                destination_rel=entry["destination_rel"],
+            )
+            result = library_management.apply_restore(
+                state_db, house_dir=house_dir, temp_dir=temp_dir, index_path=index_path,
+                operation_id=entry["operation_id"], reference_file_id=entry["keep_file_id"],
+                verdict=entry["relation"], note=note, confirm_count=1,
+                confirm_plan_sha256=preview["plan_sha256"], destination_rel=entry["destination_rel"],
+                approval={"assessment_id": entry["assessment_id"], "batch_id": batch_id,
+                          "cleanup_plan_sha256": submitted["plan_sha256"]},
+            )
+            done["restored"].append({"operation_id": entry["operation_id"],
+                                     "decision_id": result.get("decision_id"), "run_id": result["run_id"]})
+            if progress:
+                progress("restore", entry["operation_id"])
+        purge_ids = [entry["operation_id"] for entry in submitted["purge"]]
+        for start in range(0, len(purge_ids), library_management.MAX_PURGE_BATCH):
+            chunk = purge_ids[start:start + library_management.MAX_PURGE_BATCH]
+            preview = library_management.purge_preview(state_db, operation_ids=chunk)
+            if not preview["apply_available"]:
+                raise QuarantineReviewError("purge revalidation blocked: " + ",".join(preview["blocked_reasons"]))
+            result = library_management.apply_purge(
+                state_db, house_dir=house_dir, temp_dir=temp_dir, operation_ids=chunk,
+                confirm_count=preview["item_count"], confirm_plan_sha256=preview["plan_sha256"],
+            )
+            done["purged"].extend(item["operation_id"] for item in result["purged"])
+            if progress:
+                progress("purge", len(done["purged"]))
+    except Exception as exc:  # each managed step is atomic and journaled
+        error = f"{type(exc).__name__}: {exc}"
+    summary = _batch_summary(state_db, batch_id, submitted, done, error)
+    if error is None:
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            with decision_store.transaction(conn):
+                quarantine_pipeline.finish_batch(conn, batch_id, result=summary)
+        finally:
+            conn.close()
+    return summary
+
+
+def _batch_summary(state_db, batch_id, plan, done, error):
+    conn = quarantine_review.open_readonly(state_db)
+    try:
+        assessments = [dict(r) for r in conn.execute(
+            "SELECT verdict, read_ranges_json FROM ai_assessments WHERE batch_id = ?", (batch_id,))]
+        auto = conn.execute(
+            "SELECT COUNT(*) FROM quarantine_item_events WHERE batch_id = ? AND reason = 'queue:auto_clear'",
+            (batch_id,)).fetchone()[0]
+        batch = conn.execute("SELECT scope_json FROM review_batches WHERE batch_id = ?", (batch_id,)).fetchone()
+    finally:
+        conn.close()
+    false_positive = sum(a["verdict"] in ("keep_direction_wrong", "both_preserve_variant", "distinct_work")
+                         for a in assessments)
+    return {
+        "kind": "quarantine_cleanup_result", "batch_id": batch_id, "status": "failed" if error else "succeeded",
+        "error": error, "plan_sha256": plan["plan_sha256"], "planned": plan["counts"],
+        "done": {key: len(value) for key, value in done.items()}, "details": done,
+        "auto_cleared_count": auto, "ai_read_pairs": len(assessments),
+        "ai_read_chars": sum(_read_chars(json.loads(a["read_ranges_json"] or "[]")) for a in assessments),
+        "false_positive_count": false_positive,
+        "hold_count": len(plan["hold"]), "human_count": len(plan["human"]),
+        "blocked_count": len(plan["blocked"]),
+        "scope": json.loads(batch["scope_json"]) if batch else None,
+    }

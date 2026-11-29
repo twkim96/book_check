@@ -6,7 +6,7 @@ This module is declarative: importing it must never open or migrate SQLite.
 from __future__ import annotations
 
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 ASSIGNMENT_STATES = (
     "unassigned",
     "managed",
@@ -54,6 +54,12 @@ REQUIRED_TABLES = frozenset({
     "catalog_titles",
     "catalog_platform_stats",
     "catalog_platform_tags",
+    "review_batches",
+    "ai_assessments",
+    "quarantine_evidence",
+    "quarantine_item_events",
+    "quarantine_items",
+    "recall_watermarks",
 })
 REQUIRED_VIEWS = frozenset({
     "catalog_title_metrics",
@@ -114,12 +120,12 @@ END;
 """
 
 
-ANCHOR_PAYLOAD_STRICT_SCHEMA_SQL = """
+ANCHOR_PAYLOAD_STRICT_SCHEMA_SQL = f"""
 CREATE TRIGGER IF NOT EXISTS fingerprints_insert_storage_guard
 BEFORE INSERT ON fingerprints
 BEGIN
     SELECT CASE
-        WHEN file_check_writer_schema_version() != 19
+        WHEN file_check_writer_schema_version() != {SCHEMA_VERSION}
         THEN RAISE(ABORT, 'fingerprint writer schema mismatch')
     END;
     SELECT CASE
@@ -274,6 +280,321 @@ FROM catalog_titles AS title
 LEFT JOIN catalog_platform_stats AS stat ON stat.title_key = title.title_key
 GROUP BY title.title_key, title.display_title, title.query_title;
 """
+
+
+QUARANTINE_ITEM_STATES = (
+    "pending_ai",
+    "cleared",
+    "hold_merge",
+    "restore_planned",
+    "human_review",
+    "blocked",
+    "purged",
+    "restored",
+)
+QUARANTINE_TERMINAL_STATES = ("purged", "restored")
+QUARANTINE_EVENT_ACTORS = (
+    "migration", "writer", "ai_assessment", "user_approval", "system",
+)
+AI_ASSESSMENT_VERDICTS = (
+    "one_copy_ok",
+    "keep_direction_wrong",
+    "both_preserve_variant",
+    "distinct_work",
+    "merge_needed",
+    "foreign_insert",
+    "technical_unresolved",
+    "human_needed",
+    "legacy_route",
+)
+REVIEW_BATCH_KINDS = ("quarantine_cleanup", "periodic_sweep", "migration_backfill")
+QUARANTINE_OPERATION_ACTIONS = ("user_quarantine", "exact_quarantine")
+
+_SHA_CHECK = "LENGTH({col}) = 64 AND {col} NOT GLOB '*[^0-9a-f]*'"
+
+
+def _sha(col, *, nullable=True):
+    check = _SHA_CHECK.format(col=col)
+    return f"CHECK ({col} IS NULL OR ({check}))" if nullable else f"CHECK ({check})"
+
+
+# Schema 20: append-only quarantine evidence, state projection with an event
+# log, AI opinions, review batches and recall watermarks. Existing journal
+# rows (operations, fingerprints, manifests) are never rewritten.
+QUARANTINE_PIPELINE_SCHEMA_SQL = f"""
+CREATE TABLE IF NOT EXISTS review_batches (
+    batch_id TEXT PRIMARY KEY CHECK (LENGTH(batch_id) BETWEEN 8 AND 80),
+    kind TEXT NOT NULL CHECK (kind IN {REVIEW_BATCH_KINDS}),
+    scope_json TEXT NOT NULL DEFAULT '{{}}',
+    inventory_sha256 TEXT {_sha("inventory_sha256")},
+    db_schema INTEGER NOT NULL,
+    db_identity_json TEXT,
+    code_commit TEXT,
+    tool_version TEXT NOT NULL,
+    policy_version TEXT NOT NULL,
+    started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    finished_at TEXT,
+    result_json TEXT,
+    report_path TEXT
+);
+
+CREATE TRIGGER IF NOT EXISTS review_batches_no_delete
+BEFORE DELETE ON review_batches
+BEGIN
+    SELECT RAISE(ABORT, 'review batches are append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS review_batches_finished_immutable
+BEFORE UPDATE ON review_batches
+WHEN OLD.finished_at IS NOT NULL
+   OR NEW.batch_id IS NOT OLD.batch_id OR NEW.kind IS NOT OLD.kind
+   OR NEW.scope_json IS NOT OLD.scope_json
+   OR NEW.inventory_sha256 IS NOT OLD.inventory_sha256
+   OR NEW.started_at IS NOT OLD.started_at
+BEGIN
+    SELECT RAISE(ABORT, 'finished review batch or its scope is immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS ai_assessments (
+    assessment_id INTEGER PRIMARY KEY,
+    batch_id TEXT NOT NULL REFERENCES review_batches(batch_id) ON DELETE RESTRICT,
+    subject_kind TEXT NOT NULL CHECK (subject_kind IN ('quarantine_op', 'file_pair')),
+    operation_id INTEGER REFERENCES operations(operation_id) ON DELETE RESTRICT,
+    left_file_id TEXT NOT NULL REFERENCES files(file_id) ON DELETE RESTRICT,
+    right_file_id TEXT NOT NULL REFERENCES files(file_id) ON DELETE RESTRICT,
+    left_raw_sha256 TEXT NOT NULL {_sha("left_raw_sha256", nullable=False)},
+    right_raw_sha256 TEXT NOT NULL {_sha("right_raw_sha256", nullable=False)},
+    verdict TEXT NOT NULL CHECK (verdict IN {AI_ASSESSMENT_VERDICTS}),
+    legacy_route TEXT CHECK (
+        legacy_route IS NULL OR legacy_route IN ('human', 'preserve', 'ai_followup', 'resolved')
+    ),
+    preferred_file_id TEXT REFERENCES files(file_id) ON DELETE RESTRICT,
+    reason TEXT NOT NULL CHECK (TRIM(reason) <> ''),
+    read_ranges_json TEXT,
+    machine_evidence_sha256 TEXT {_sha("machine_evidence_sha256")},
+    evidence_path TEXT,
+    evidence_sha256 TEXT {_sha("evidence_sha256")},
+    policy_version TEXT NOT NULL,
+    tool_version TEXT NOT NULL,
+    legacy_json TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK (left_file_id != right_file_id),
+    CHECK (subject_kind != 'quarantine_op' OR operation_id IS NOT NULL),
+    CHECK ((verdict = 'legacy_route') = (legacy_route IS NOT NULL)),
+    CHECK (preferred_file_id IS NULL OR preferred_file_id IN (left_file_id, right_file_id))
+);
+
+CREATE INDEX IF NOT EXISTS ai_assessments_pair
+ON ai_assessments(left_file_id, right_file_id);
+
+CREATE INDEX IF NOT EXISTS ai_assessments_operation
+ON ai_assessments(operation_id) WHERE operation_id IS NOT NULL;
+
+CREATE TRIGGER IF NOT EXISTS ai_assessments_no_update
+BEFORE UPDATE ON ai_assessments
+BEGIN
+    SELECT RAISE(ABORT, 'AI assessments are append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS ai_assessments_no_delete
+BEFORE DELETE ON ai_assessments
+BEGIN
+    SELECT RAISE(ABORT, 'AI assessments are append-only');
+END;
+
+CREATE TABLE IF NOT EXISTS quarantine_evidence (
+    operation_id INTEGER PRIMARY KEY REFERENCES operations(operation_id) ON DELETE RESTRICT,
+    discard_file_id TEXT NOT NULL REFERENCES files(file_id) ON DELETE RESTRICT,
+    keep_file_id TEXT REFERENCES files(file_id) ON DELETE RESTRICT,
+    discard_fingerprint_id INTEGER NOT NULL
+        REFERENCES fingerprints(fingerprint_id) ON DELETE RESTRICT,
+    keep_fingerprint_id INTEGER REFERENCES fingerprints(fingerprint_id) ON DELETE RESTRICT,
+    discard_raw_sha256 TEXT {_sha("discard_raw_sha256")},
+    keep_raw_sha256 TEXT {_sha("keep_raw_sha256")},
+    classification TEXT,
+    auditor_version TEXT,
+    configuration_hash TEXT,
+    pair_policy_version TEXT,
+    coordinate_mode TEXT,
+    keep_selection_policy TEXT,
+    forward_coverage_ppm INTEGER
+        CHECK (forward_coverage_ppm IS NULL OR forward_coverage_ppm BETWEEN 0 AND 1000000),
+    forward_max_gap_chars INTEGER CHECK (forward_max_gap_chars IS NULL OR forward_max_gap_chars >= 0),
+    reverse_coverage_ppm INTEGER
+        CHECK (reverse_coverage_ppm IS NULL OR reverse_coverage_ppm BETWEEN 0 AND 1000000),
+    reverse_max_gap_chars INTEGER CHECK (reverse_max_gap_chars IS NULL OR reverse_max_gap_chars >= 0),
+    copy_selection_version TEXT,
+    copy_selection_action TEXT,
+    gaps_json TEXT CHECK (gaps_json IS NULL OR LENGTH(gaps_json) <= 65536),
+    evidence_source TEXT NOT NULL
+        CHECK (evidence_source IN ('commit', 'review_items', 'pair_cache', 'none')),
+    evidence_sha256 TEXT NOT NULL {_sha("evidence_sha256", nullable=False)},
+    completeness TEXT NOT NULL
+        CHECK (completeness IN ('full', 'one_direction', 'backfilled', 'missing')),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TRIGGER IF NOT EXISTS quarantine_evidence_operation_guard
+BEFORE INSERT ON quarantine_evidence
+BEGIN
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1 FROM operations
+            WHERE operation_id = NEW.operation_id
+              AND action IN {QUARANTINE_OPERATION_ACTIONS}
+              AND file_id = NEW.discard_file_id
+              AND keep_file_id IS NEW.keep_file_id
+              AND expected_fingerprint_id = NEW.discard_fingerprint_id
+        )
+        THEN RAISE(ABORT, 'quarantine evidence differs from its operation')
+    END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS quarantine_evidence_no_update
+BEFORE UPDATE ON quarantine_evidence
+BEGIN
+    SELECT RAISE(ABORT, 'quarantine evidence is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS quarantine_evidence_no_delete
+BEFORE DELETE ON quarantine_evidence
+BEGIN
+    SELECT RAISE(ABORT, 'quarantine evidence is immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS quarantine_item_events (
+    event_id INTEGER PRIMARY KEY,
+    operation_id INTEGER NOT NULL REFERENCES operations(operation_id) ON DELETE RESTRICT,
+    from_state TEXT CHECK (from_state IS NULL OR from_state IN {QUARANTINE_ITEM_STATES}),
+    to_state TEXT NOT NULL CHECK (to_state IN {QUARANTINE_ITEM_STATES}),
+    reason TEXT NOT NULL CHECK (TRIM(reason) <> ''),
+    batch_id TEXT REFERENCES review_batches(batch_id) ON DELETE RESTRICT,
+    actor TEXT NOT NULL CHECK (actor IN {QUARANTINE_EVENT_ACTORS}),
+    related_operation_id INTEGER REFERENCES operations(operation_id) ON DELETE RESTRICT,
+    assessment_id INTEGER REFERENCES ai_assessments(assessment_id) ON DELETE RESTRICT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS quarantine_item_events_operation
+ON quarantine_item_events(operation_id, event_id);
+
+CREATE TRIGGER IF NOT EXISTS quarantine_item_events_no_update
+BEFORE UPDATE ON quarantine_item_events
+BEGIN
+    SELECT RAISE(ABORT, 'quarantine item events are append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS quarantine_item_events_no_delete
+BEFORE DELETE ON quarantine_item_events
+BEGIN
+    SELECT RAISE(ABORT, 'quarantine item events are append-only');
+END;
+
+CREATE TABLE IF NOT EXISTS quarantine_items (
+    operation_id INTEGER PRIMARY KEY REFERENCES operations(operation_id) ON DELETE RESTRICT,
+    state TEXT NOT NULL CHECK (state IN {QUARANTINE_ITEM_STATES}),
+    state_reason TEXT,
+    current_keep_file_id TEXT REFERENCES files(file_id) ON DELETE RESTRICT,
+    lineage_json TEXT,
+    last_assessment_id INTEGER REFERENCES ai_assessments(assessment_id) ON DELETE RESTRICT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS quarantine_items_state
+ON quarantine_items(state);
+
+-- Every projection row and state change must be preceded by its event.
+CREATE TRIGGER IF NOT EXISTS quarantine_items_insert_event
+BEFORE INSERT ON quarantine_items
+BEGIN
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1 FROM operations
+            WHERE operation_id = NEW.operation_id
+              AND action IN {QUARANTINE_OPERATION_ACTIONS}
+        )
+        THEN RAISE(ABORT, 'quarantine item requires a quarantine operation')
+        WHEN NOT EXISTS (
+            SELECT 1 FROM quarantine_item_events
+            WHERE event_id = (
+                SELECT MAX(event_id) FROM quarantine_item_events
+                WHERE operation_id = NEW.operation_id
+            )
+              AND from_state IS NULL AND to_state = NEW.state
+        )
+        THEN RAISE(ABORT, 'quarantine item insert requires an initial event')
+    END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS quarantine_items_state_event
+BEFORE UPDATE OF state ON quarantine_items
+WHEN NEW.state IS NOT OLD.state
+BEGIN
+    SELECT CASE
+        WHEN OLD.state IN {QUARANTINE_TERMINAL_STATES}
+        THEN RAISE(ABORT, 'terminal quarantine item state is immutable')
+        WHEN NOT EXISTS (
+            SELECT 1 FROM quarantine_item_events
+            WHERE event_id = (
+                SELECT MAX(event_id) FROM quarantine_item_events
+                WHERE operation_id = NEW.operation_id
+            )
+              AND from_state = OLD.state AND to_state = NEW.state
+        )
+        THEN RAISE(ABORT, 'quarantine item state change requires its event')
+    END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS quarantine_items_identity_immutable
+BEFORE UPDATE OF operation_id, created_at ON quarantine_items
+BEGIN
+    SELECT RAISE(ABORT, 'quarantine item identity is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS quarantine_items_no_delete
+BEFORE DELETE ON quarantine_items
+BEGIN
+    SELECT RAISE(ABORT, 'quarantine items are never deleted');
+END;
+
+CREATE TABLE IF NOT EXISTS recall_watermarks (
+    scope TEXT PRIMARY KEY CHECK (scope IN ('incremental_recall', 'full_sweep')),
+    detection_policy_version TEXT NOT NULL,
+    last_batch_id TEXT REFERENCES review_batches(batch_id) ON DELETE RESTRICT,
+    covered_ingest_operation_id INTEGER
+        REFERENCES operations(operation_id) ON DELETE RESTRICT,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TRIGGER IF NOT EXISTS recall_watermarks_monotonic
+BEFORE UPDATE ON recall_watermarks
+WHEN NEW.detection_policy_version = OLD.detection_policy_version
+ AND COALESCE(NEW.covered_ingest_operation_id, 0) < COALESCE(OLD.covered_ingest_operation_id, 0)
+BEGIN
+    SELECT RAISE(ABORT, 'recall watermark cannot move backwards under one policy');
+END;
+
+CREATE INDEX IF NOT EXISTS operations_parent
+ON operations(parent_operation_id) WHERE parent_operation_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS operations_file_action
+ON operations(file_id, action);
+
+CREATE INDEX IF NOT EXISTS operations_keep_file
+ON operations(keep_file_id) WHERE keep_file_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS review_items_pair
+ON review_items(candidate_file_id, reference_file_id);
+"""
+QUARANTINE_PIPELINE_TABLES = frozenset({
+    "review_batches",
+    "ai_assessments",
+    "quarantine_evidence",
+    "quarantine_item_events",
+    "quarantine_items",
+    "recall_watermarks",
+})
 
 
 SCHEMA_SQL = f"""
@@ -639,6 +960,8 @@ ON operations(operation_group_id, state);
 {FILE_ANALYSIS_SCHEMA_SQL}
 
 {CATALOG_SCHEMA_SQL}
+
+{QUARANTINE_PIPELINE_SCHEMA_SQL}
 
 INSERT INTO settings(key, value) VALUES ('actual_mutation_enabled', '0');
 PRAGMA user_version = {SCHEMA_VERSION};

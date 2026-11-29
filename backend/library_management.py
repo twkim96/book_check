@@ -647,7 +647,25 @@ def preferred_copy_preview(
     return plan
 
 
-def _restore_quarantine_file(conn, *, plan: Mapping[str, object], run_id: str) -> dict:
+def _approval_evidence(approval: Mapping[str, object] | None) -> dict:
+    """Batch approval of a stage-2 cleanup plan: who approved and from which AI opinion."""
+    if not approval:
+        return {"actor": "local_user"}
+    missing = {"assessment_id", "batch_id", "cleanup_plan_sha256"} - set(approval)
+    if missing:
+        raise ValueError(f"cleanup approval is incomplete: {sorted(missing)}")
+    return {
+        "actor": "user_approval",
+        "assessment_id": int(approval["assessment_id"]),
+        "batch_id": str(approval["batch_id"]),
+        "cleanup_plan_sha256": str(approval["cleanup_plan_sha256"]),
+    }
+
+
+def _restore_quarantine_file(
+    conn, *, plan: Mapping[str, object], run_id: str,
+    approval: Mapping[str, object] | None = None,
+) -> dict:
     preferred_copy = plan.get("kind") == "audited_preferred_copy_restore"
     if plan.get("kind") not in {"quarantine_restore", "audited_preferred_copy_restore"}:
         raise ValueError("unsupported quarantine restore disposition")
@@ -757,6 +775,7 @@ def _restore_quarantine_file(conn, *, plan: Mapping[str, object], run_id: str) -
                      "actor": "local_user", "human_disposition": "user_selected_restore",
                      "origin_operation_id": origin["operation_id"],
                      "plan_sha256": plan["plan_sha256"],
+                     **_approval_evidence(approval),
                  }, ensure_ascii=False, sort_keys=True)),
             ).lastrowid
             decision_id = decision_store.apply_decision(
@@ -771,6 +790,7 @@ def _restore_quarantine_file(conn, *, plan: Mapping[str, object], run_id: str) -
                     "actor": "local_user", "source": "quarantine_restore",
                     "origin_operation_id": origin["operation_id"],
                     "plan_sha256": plan["plan_sha256"],
+                    **_approval_evidence(approval),
                 }, ensure_ascii=False, sort_keys=True), decision_id),
             )
         decision_store.transition_operation(conn, operation_id, "db_done")
@@ -785,8 +805,10 @@ def apply_restore(
     operation_id: int, reference_file_id: str | None, verdict: str, note: str,
     confirm_count: int, confirm_plan_sha256: str, progress=None,
     destination_rel: str | None = None,
+    approval: Mapping[str, object] | None = None,
 ) -> dict:
     from library_review import _refresh_review_index
+    _approval_evidence(approval)
     with mutation_lock_for_roots(house_dir, temp_dir, "quarantine-restore-1.3.2"):
         plan = restore_preview(
             state_db, house_dir=house_dir, operation_id=operation_id,
@@ -813,7 +835,7 @@ def apply_restore(
         try:
             conn = decision_store.connect_state_db(state_db)
             try:
-                result = _restore_quarantine_file(conn, plan=plan, run_id=run_id)
+                result = _restore_quarantine_file(conn, plan=plan, run_id=run_id, approval=approval)
                 decision_store.finish_actual_run(conn, run_id, success=True)
             finally:
                 conn.close()
@@ -836,6 +858,81 @@ def apply_restore(
                      "warning": f"복원은 완료됐지만 index 갱신에 실패했습니다: {exc}"}
         return {**result, "run_id": run_id, "manifest_path": manifest_path,
                 "backup_path": str(backup), **index}
+
+
+def apply_preferred_copy(
+    state_db: Path, *, house_dir: Path, temp_dir: Path, index_path: Path,
+    operation_id: int, reference_file_id: str, destination_rel: str,
+    source_sha256: str, reference_sha256: str, evidence_sha256: str, note: str,
+    confirm_plan_sha256: str,
+    displaced_dir_name: str = "replaced_after_ai_audit",
+) -> dict:
+    """Run the documented audited preferred-copy replacement end to end.
+
+    Composition of the existing managed steps only: ``preferred_copy_preview``
+    pins both SHAs and the review evidence, ``_restore_quarantine_file``
+    journals ``user_quarantine_restore`` and ``user_quarantine`` preserves the
+    displaced house copy with the restore as its keep origin. Nothing is
+    overwritten or permanently deleted, and no relation decision is created.
+    """
+    from library_review import _refresh_review_index
+    with mutation_lock_for_roots(house_dir, temp_dir, "preferred-copy"):
+        plan = preferred_copy_preview(
+            state_db, house_dir=house_dir, operation_id=operation_id,
+            reference_file_id=reference_file_id, destination_rel=destination_rel,
+            source_sha256=source_sha256, reference_sha256=reference_sha256,
+            evidence_sha256=evidence_sha256, note=note,
+        )
+        if not plan["apply_available"]:
+            raise RuntimeError("preferred-copy plan is blocked: " + ",".join(plan["blocked_reasons"]))
+        if confirm_plan_sha256 != plan["plan_sha256"]:
+            raise RuntimeError("preferred-copy confirmation is stale")
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            issues = decision_store.doctor_issues(conn)
+            if issues:
+                raise RuntimeError(f"doctor failed before preferred copy: {issues[0]['kind']}")
+            backup = decision_store.backup_state_db(conn, _backup_path(state_db, "preferred_copy"))
+            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
+        finally:
+            conn.close()
+        run_id, manifest_path = decision_store.prepare_actual_run(
+            state_db, house_dir, temp_dir,
+            manifest_paths=[plan["quarantine_path"], plan["reference"]["canonical_path"]],
+        )
+        try:
+            conn = decision_store.connect_state_db(state_db)
+            try:
+                with mutation_lock(conn, f"preferred_copy:{run_id}", run_id=run_id):
+                    adopted = _restore_quarantine_file(conn, plan=plan, run_id=run_id)
+                    origin = _quarantine_origin(conn, int(operation_id))
+                    displaced = user_quarantine(
+                        conn, source_file_id=reference_file_id, keep_file_id=origin["file_id"],
+                        quarantine_dir=Path(temp_dir) / "trash_bin" / displaced_dir_name,
+                        run_id=run_id, keep_origin_operation_id=adopted["operation_id"],
+                        reason="audited_preferred_copy",
+                    )
+                decision_store.finish_actual_run(conn, run_id, success=True)
+            finally:
+                conn.close()
+        except BaseException as exc:
+            conn = decision_store.connect_state_db(state_db)
+            try:
+                decision_store.finish_actual_run(conn, run_id, success=False, error=str(exc))
+            finally:
+                conn.close()
+            raise
+        try:
+            index = _refresh_review_index(
+                state_db=state_db, house_dir=house_dir, index_path=index_path, temp_dir=temp_dir,
+            )
+        except Exception as exc:
+            index = {"index_updated": False, "house_index_synced": False,
+                     "warning": f"교체는 완료됐지만 index 갱신에 실패했습니다: {exc}"}
+        return {"restore_operation_id": adopted["operation_id"], "adopted_path": adopted["dest_path"],
+                "displaced_operation_id": displaced["operation_id"],
+                "displaced_path": displaced["dest_path"], "run_id": run_id,
+                "manifest_path": manifest_path, "backup_path": str(backup), **index}
 
 
 def purge_preview(state_db: Path, *, operation_ids: Sequence[int]) -> dict:

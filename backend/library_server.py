@@ -521,6 +521,8 @@ def _ensure_server_schema(config: LibraryServerConfig) -> Path | None:
             "first use a compatible staged upgrader to reach schema 17; "
             "migrate_fingerprint_payloads.py accepts only schema 17/18"
         )
+    elif version == 19:
+        guidance = "stop writers and run migrate_quarantine_pipeline.py --run"
     else:
         guidance = "stop writers and run migrate_fingerprint_payloads.py --run"
     raise RuntimeError(

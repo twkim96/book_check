@@ -1743,11 +1743,15 @@ def recover_folder_quarantine_group(conn, group_id: int) -> str:
     ).fetchone()[0]
     if matches(destination) and not source.exists() and active == 0 and quarantined > 0:
         with decision_store.transaction(conn):
-            conn.execute(
-                "UPDATE operations SET state = 'committed', updated_at = CURRENT_TIMESTAMP "
-                "WHERE run_id = ? AND action = ? AND state = 'db_done'",
-                (group["run_id"], FOLDER_QUARANTINE_ITEM_ACTION),
-            )
+            resumed = [
+                row[0] for row in conn.execute(
+                    "SELECT operation_id FROM operations "
+                    "WHERE run_id = ? AND action = ? AND state = 'db_done'",
+                    (group["run_id"], FOLDER_QUARANTINE_ITEM_ACTION),
+                )
+            ]
+            for operation_id in resumed:
+                decision_store.transition_operation(conn, operation_id, "committed")
             decision_store.transition_operation_group(conn, group_id, "committed")
         return "committed"
     with decision_store.transaction(conn):

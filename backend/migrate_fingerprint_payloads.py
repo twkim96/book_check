@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Plan, apply, and resume the guarded schema-v19 payload migration."""
+"""Plan, apply, and resume the guarded schema-v19 payload migration.
+
+The same writer transaction then applies the schema 19 -> 20 quarantine
+pipeline step, so a schema 17/18 DB ends at the current schema.
+"""
 
 from __future__ import annotations
 
@@ -23,7 +27,10 @@ from build_info import resolve_build_info
 from fingerprint_payloads import canonical_anchor_payload
 from mutation_io import mutation_lock_for_roots
 from project_paths import HOUSE_DIR, PROJECT_ROOT, STATE_DB, TEMP_DIR
-from state_repository import _migrate_anchor_payload_schema_connection
+from state_repository import (
+    _migrate_anchor_payload_schema_connection,
+    _migrate_quarantine_pipeline_schema_connection,
+)
 
 
 TARGET_VERSION = "1.5.2"
@@ -1056,6 +1063,13 @@ def apply_migration(
                     current_version,
                     legacy_anchor_expectations=expectations,
                     activate_writer_gate=True,
+                )
+                # Schema 19 is an intermediate state of this transaction; the
+                # quarantine pipeline step brings it to the current schema.
+                migration["quarantine_pipeline"] = (
+                    _migrate_quarantine_pipeline_schema_connection(
+                        lock_conn, migration_id=journal["migration_id"]
+                    )
                 )
                 if (
                     int(lock_conn.execute(

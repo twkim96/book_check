@@ -128,6 +128,8 @@ def run(
                     "first use a compatible staged upgrader to reach schema 17; "
                     "the payload migrator accepts only schema 17/18"
                 )
+            elif original_schema == 19:
+                guidance = "run migrate_quarantine_pipeline.py --run first"
             else:
                 guidance = "run migrate_fingerprint_payloads.py --run first"
             raise RuntimeError(

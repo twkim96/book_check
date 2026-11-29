@@ -111,7 +111,7 @@ def test_dedicated_migration_preflight_and_report_are_idempotent(tmp_path):
         state_db, house_dir=house, temp_dir=temp, allow_dirty=True
     )
     assert result["status"] == "succeeded"
-    assert result["schema_after"] == 19
+    assert result["schema_after"] == 20
     assert Path(result["backup_path"]).is_file()
     assert Path(result["report_path"]).is_file()
     journal = json.loads(
@@ -151,7 +151,7 @@ def test_migration_resumes_after_logical_commit_without_new_backup(
 
     probe = decision_store.connect_state_db(state_db)
     try:
-        assert probe.execute("PRAGMA user_version").fetchone()[0] == 19
+        assert probe.execute("PRAGMA user_version").fetchone()[0] == 20
         assert probe.execute(
             "SELECT value FROM settings "
             "WHERE key = 'fingerprint_payload_migration_gate'"

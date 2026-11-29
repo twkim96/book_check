@@ -1302,8 +1302,13 @@ def user_quarantine(
     run_id,
     reason="user_approved_discard",
     keep_origin_operation_id=None,
+    quarantine_evidence=None,
 ):
     """Journal an explicit user-approved discard without asserting byte equality.
+
+    ``quarantine_evidence`` is the caller's machine proof (an evidence summary
+    in discard→keep terms); it is stored as the immutable schema-20 evidence
+    row in the same transaction as the commit.
 
     This is intentionally separate from ``exact_quarantine`` and
     ``same_content`` decisions.  It records a file-level disposition while
@@ -1493,7 +1498,9 @@ def user_quarantine(
             )
             decision_store.transition_operation(conn, operation_id, "db_done")
         with decision_store.transaction(conn):
-            decision_store.transition_operation(conn, operation_id, "committed")
+            decision_store.transition_operation(
+                conn, operation_id, "committed", quarantine_evidence=quarantine_evidence
+            )
         return {
             "operation_id": operation_id,
             "action": "user_quarantine",
@@ -2070,6 +2077,36 @@ def apply_contained_upgrade(
     }
 
 
+def _ordered_body_commit_evidence(proof, reverse_proof, *, classification, coordinate_mode):
+    """Summarize the pinned-descriptor proof in discard→keep terms."""
+    from dataclasses import asdict
+    import quarantine_review
+    from duplicate_auditor import AUDITOR_VERSION, PAIR_POLICY_VERSION
+
+    copy = proof.copy_selection or {
+        "version": "copy-selection-v2", "action": "normalized_equal", "preferred_side": None,
+    }
+    payload = {
+        "classification": classification,
+        "copy_selection": copy,
+        "ordered_body_coverage": asdict(proof.coverage),
+        "ordered_body_direction": "left_to_right",
+        "ordered_body_coordinate": {"mode": coordinate_mode},
+        "pair_policy_version": PAIR_POLICY_VERSION,
+        "left_normalized_sha256": proof.source_normalized_sha256,
+        "right_normalized_sha256": proof.target_normalized_sha256,
+    }
+    summary = quarantine_review.summarize_evidence(payload, discard_side="left", source="commit")
+    summary["pair_policy_version"] = PAIR_POLICY_VERSION
+    summary["auditor_version"] = AUDITOR_VERSION
+    if reverse_proof is not None and summary.get("reverse_coverage") is None:
+        summary["reverse_coverage"] = {
+            "coverage_ppm": reverse_proof.coverage.coverage_ppm,
+            "max_unmatched_chars": reverse_proof.coverage.max_unmatched_chars,
+        }
+    return summary
+
+
 def apply_ordered_body_quarantine(
     conn,
     *,
@@ -2456,6 +2493,10 @@ def apply_ordered_body_quarantine(
         keep_file_id=keep_file_id,
         quarantine_dir=quarantine_dir,
         run_id=run_id,
+        quarantine_evidence=_ordered_body_commit_evidence(
+            proof, reverse_proof, classification=classification,
+            coordinate_mode=coordinate_mode,
+        ),
         reason=(
             "near_identical_house_bidirectional_99_auto_duplicate"
             if classification == "near_identical"

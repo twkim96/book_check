@@ -232,7 +232,7 @@ def test_v15_migration_retires_legacy_title_real_path(tmp_path):
 
     migrated = _upgrade_legacy_schema(fixture["state_db"], tmp_path)
     try:
-        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 19
+        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 20
         old = migrated.execute(
             "SELECT canonical_path, active FROM files WHERE file_id = ?",
             (fixture["old_file_id"],),

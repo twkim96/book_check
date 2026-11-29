@@ -1,0 +1,497 @@
+"""Schema-20 quarantine pipeline records: evidence, item states, AI opinions.
+
+These helpers only append to the schema-20 tables (and move the
+``quarantine_items`` projection through its event log). They never touch
+files, fingerprints, operations or human ``decisions``. Callers own the
+transaction: every helper requires ``conn.in_transaction``.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+
+from state_schema import QUARANTINE_ITEM_STATES, QUARANTINE_OPERATION_ACTIONS
+
+PIPELINE_VERSION = "quarantine-pipeline-1"
+LEGACY_ASSESSMENT_POLICY = "legacy-review-routing-1"
+LEGACY_ASSESSMENT_TOOL = "review_routing-v1"
+MAX_GAPS_JSON_CHARS = 65_536
+FOLDER_STATES = {
+    "user_approved_discard": ("cleared", "backfill:user_approved_discard_folder"),
+    "AI_followup_originals": ("hold_merge", "backfill:ai_followup_originals_folder"),
+}
+_DISPOSAL = {"quarantine_purge": "purged", "user_quarantine_restore": "restored"}
+_EVIDENCE_FIELDS = (
+    "operation_id", "discard_file_id", "keep_file_id", "discard_fingerprint_id",
+    "keep_fingerprint_id", "discard_raw_sha256", "keep_raw_sha256", "classification",
+    "auditor_version", "configuration_hash", "pair_policy_version", "coordinate_mode",
+    "keep_selection_policy", "forward_coverage_ppm", "forward_max_gap_chars",
+    "reverse_coverage_ppm", "reverse_max_gap_chars", "copy_selection_version",
+    "copy_selection_action", "gaps_json", "evidence_source", "completeness",
+)
+
+
+def _require_transaction(conn):
+    if not conn.in_transaction:
+        raise RuntimeError("quarantine pipeline writes require the caller's transaction")
+
+
+def canonical_sha256(value) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    ).hexdigest()
+
+
+def new_batch_id(kind: str) -> str:
+    return f"{kind}-{uuid.uuid4().hex}"
+
+
+def create_batch(conn, *, kind, tool_version, policy_version, scope=None, inventory_sha256=None,
+                 db_identity=None, code_commit=None, batch_id=None) -> str:
+    _require_transaction(conn)
+    batch_id = batch_id or new_batch_id(kind)
+    conn.execute(
+        "INSERT INTO review_batches(batch_id, kind, scope_json, inventory_sha256, db_schema, "
+        "db_identity_json, code_commit, tool_version, policy_version) "
+        "VALUES (?, ?, ?, ?, (SELECT user_version FROM pragma_user_version), ?, ?, ?, ?)",
+        (batch_id, kind, json.dumps(scope or {}, sort_keys=True, ensure_ascii=False),
+         inventory_sha256, json.dumps(db_identity, sort_keys=True) if db_identity else None,
+         code_commit, tool_version, policy_version),
+    )
+    return batch_id
+
+
+def finish_batch(conn, batch_id, *, result, report_path=None):
+    _require_transaction(conn)
+    cursor = conn.execute(
+        "UPDATE review_batches SET finished_at = CURRENT_TIMESTAMP, result_json = ?, report_path = ? "
+        "WHERE batch_id = ? AND finished_at IS NULL",
+        (json.dumps(result, sort_keys=True, ensure_ascii=False), report_path, batch_id),
+    )
+    if cursor.rowcount != 1:
+        raise RuntimeError(f"review batch is missing or already finished: {batch_id}")
+
+
+def _event(conn, operation_id, from_state, to_state, *, reason, actor, batch_id=None,
+           related_operation_id=None, assessment_id=None):
+    conn.execute(
+        "INSERT INTO quarantine_item_events(operation_id, from_state, to_state, reason, batch_id, "
+        "actor, related_operation_id, assessment_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (operation_id, from_state, to_state, reason, batch_id, actor, related_operation_id, assessment_id),
+    )
+
+
+def insert_item(conn, operation_id, state, *, reason, actor, batch_id=None,
+                related_operation_id=None, current_keep_file_id=None, lineage=None,
+                last_assessment_id=None, state_reason=None):
+    """Create the projection row for one quarantine operation (event first)."""
+    _require_transaction(conn)
+    if state not in QUARANTINE_ITEM_STATES:
+        raise ValueError(f"invalid quarantine item state: {state}")
+    _event(conn, operation_id, None, state, reason=reason, actor=actor, batch_id=batch_id,
+           related_operation_id=related_operation_id, assessment_id=last_assessment_id)
+    conn.execute(
+        "INSERT INTO quarantine_items(operation_id, state, state_reason, current_keep_file_id, "
+        "lineage_json, last_assessment_id) VALUES (?, ?, ?, ?, ?, ?)",
+        (operation_id, state, state_reason or reason, current_keep_file_id,
+         json.dumps(lineage, ensure_ascii=False) if lineage is not None else None,
+         last_assessment_id),
+    )
+
+
+def transition_item(conn, operation_id, to_state, *, reason, actor, batch_id=None,
+                    related_operation_id=None, assessment_id=None, expected_from=None,
+                    current_keep_file_id=None):
+    """Move one item to ``to_state``; returns the previous state.
+
+    A missing projection row (an operation committed before schema 20 that
+    the backfill could not see) fails closed rather than inventing history.
+    """
+    _require_transaction(conn)
+    if to_state not in QUARANTINE_ITEM_STATES:
+        raise ValueError(f"invalid quarantine item state: {to_state}")
+    row = conn.execute(
+        "SELECT state FROM quarantine_items WHERE operation_id = ?", (operation_id,)
+    ).fetchone()
+    if row is None:
+        raise RuntimeError(f"quarantine item is missing for operation {operation_id}")
+    current = row[0]
+    if expected_from is not None and current not in (
+        (expected_from,) if isinstance(expected_from, str) else tuple(expected_from)
+    ):
+        raise RuntimeError(
+            f"quarantine item {operation_id} is {current}, expected {expected_from}"
+        )
+    if current == to_state:
+        if batch_id is not None or assessment_id is not None:
+            # Re-affirmed by a batch/opinion: log it without a state change.
+            _event(conn, operation_id, current, current, reason=reason, actor=actor, batch_id=batch_id,
+                   related_operation_id=related_operation_id, assessment_id=assessment_id)
+            if assessment_id is not None:
+                conn.execute(
+                    "UPDATE quarantine_items SET last_assessment_id = ?, updated_at = CURRENT_TIMESTAMP "
+                    "WHERE operation_id = ?", (assessment_id, operation_id),
+                )
+        return current
+    _event(conn, operation_id, current, to_state, reason=reason, actor=actor, batch_id=batch_id,
+           related_operation_id=related_operation_id, assessment_id=assessment_id)
+    conn.execute(
+        "UPDATE quarantine_items SET state = ?, state_reason = ?, "
+        "current_keep_file_id = COALESCE(?, current_keep_file_id), "
+        "last_assessment_id = COALESCE(?, last_assessment_id), updated_at = CURRENT_TIMESTAMP "
+        "WHERE operation_id = ?",
+        (to_state, reason, current_keep_file_id, assessment_id, operation_id),
+    )
+    return current
+
+
+def _bounded_gaps_json(gaps):
+    if not gaps:
+        return None
+    kept = list(gaps)
+    while kept:
+        text = json.dumps(kept, sort_keys=True, ensure_ascii=False)
+        if len(text) <= MAX_GAPS_JSON_CHARS:
+            return text
+        kept = kept[: len(kept) // 2]
+    return json.dumps([{"truncated": True, "gap_count": len(gaps)}])
+
+
+def evidence_row(operation, *, keep_raw_sha256, summary=None, source=None, completeness=None):
+    """Build one immutable evidence row from an operation and evidence summary."""
+    summary = summary or {}
+    # A review row that only carries a human/AI note is not machine evidence.
+    if not (summary.get("machine_record") or summary.get("forward_coverage")
+            or summary.get("reverse_coverage") or summary.get("copy_selection_version")
+            or summary.get("normalized_equal")):
+        summary = {}
+    forward = summary.get("forward_coverage") or {}
+    reverse = summary.get("reverse_coverage") or {}
+    has_machine = bool(summary)
+    if source is None:
+        source = summary.get("source") if summary.get("source") in ("review_items", "pair_cache") else (
+            "commit" if summary else "none")
+    classification = summary.get("classification")
+    if operation["action"] == "exact_quarantine" and not classification:
+        classification = "exact_raw_sha256"
+    if completeness is None:
+        completeness = "backfilled" if has_machine or operation["action"] == "exact_quarantine" else "missing"
+    elif completeness == "auto":
+        completeness = completeness_for(summary)
+    row = {
+        "operation_id": operation["operation_id"],
+        "discard_file_id": operation["file_id"],
+        "keep_file_id": operation["keep_file_id"],
+        "discard_fingerprint_id": operation["expected_fingerprint_id"],
+        "keep_fingerprint_id": operation["expected_keep_fingerprint_id"],
+        "discard_raw_sha256": operation["source_sha256"],
+        "keep_raw_sha256": keep_raw_sha256,
+        "classification": classification,
+        "auditor_version": summary.get("auditor_version"),
+        "configuration_hash": summary.get("configuration_hash"),
+        "pair_policy_version": summary.get("ordered_body_version") or summary.get("pair_policy_version"),
+        "coordinate_mode": summary.get("coordinate_mode"),
+        "keep_selection_policy": summary.get("keep_selection_policy"),
+        "forward_coverage_ppm": forward.get("coverage_ppm"),
+        "forward_max_gap_chars": forward.get("max_unmatched_chars"),
+        "reverse_coverage_ppm": reverse.get("coverage_ppm"),
+        "reverse_max_gap_chars": reverse.get("max_unmatched_chars"),
+        "copy_selection_version": summary.get("copy_selection_version"),
+        "copy_selection_action": summary.get("copy_selection_action"),
+        "gaps_json": _bounded_gaps_json(summary.get("gaps")),
+        "evidence_source": source,
+        "completeness": completeness,
+    }
+    return row
+
+
+def record_evidence(conn, row):
+    _require_transaction(conn)
+    values = {key: row.get(key) for key in _EVIDENCE_FIELDS}
+    values["evidence_sha256"] = canonical_sha256(values)
+    columns = list(values)
+    conn.execute(
+        f"INSERT INTO quarantine_evidence({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
+        [values[c] for c in columns],
+    )
+    return values["evidence_sha256"]
+
+
+def insert_assessment(conn, *, batch_id, subject_kind, left_file_id, right_file_id,
+                      left_raw_sha256, right_raw_sha256, verdict, reason, policy_version,
+                      tool_version, operation_id=None, preferred_file_id=None,
+                      read_ranges=None, machine_evidence_sha256=None, evidence_path=None,
+                      evidence_sha256=None, legacy_route=None, legacy=None, created_at=None):
+    _require_transaction(conn)
+    cursor = conn.execute(
+        "INSERT INTO ai_assessments(batch_id, subject_kind, operation_id, left_file_id, right_file_id, "
+        "left_raw_sha256, right_raw_sha256, verdict, legacy_route, preferred_file_id, reason, "
+        "read_ranges_json, machine_evidence_sha256, evidence_path, evidence_sha256, policy_version, "
+        "tool_version, legacy_json, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))",
+        (batch_id, subject_kind, operation_id, left_file_id, right_file_id, left_raw_sha256,
+         right_raw_sha256, verdict, legacy_route, preferred_file_id, reason,
+         json.dumps(read_ranges, ensure_ascii=False) if read_ranges is not None else None,
+         machine_evidence_sha256, evidence_path, evidence_sha256, policy_version, tool_version,
+         json.dumps(legacy, sort_keys=True, ensure_ascii=False) if legacy is not None else None,
+         created_at),
+    )
+    return cursor.lastrowid
+
+
+def completeness_for(summary):
+    """Commit-time completeness: both directions plus copy selection is full."""
+    if not summary:
+        return "missing"
+    forward = (summary.get("forward_coverage") or {}).get("coverage_ppm")
+    reverse = (summary.get("reverse_coverage") or {}).get("coverage_ppm")
+    if forward is not None and reverse is not None and (
+        summary.get("copy_selection_version") or summary.get("normalized_equal")
+    ):
+        return "full"
+    return "one_direction" if forward is not None or reverse is not None else "missing"
+
+
+def quarantine_folder(path):
+    parts = str(path or "").split("/")
+    if "trash_bin" in parts:
+        index = parts.index("trash_bin")
+        if index + 1 < len(parts) - 1:
+            return parts[index + 1]
+    return None
+
+
+def initial_state(operation, *, revalidated=False, lineage_broken=False):
+    """Processing state of a quarantine operation before any AI read.
+
+    The folder is only a hint taken from the journaled destination; once the
+    item exists its state is the source of truth.
+    """
+    if lineage_broken:
+        return "blocked", "lineage_broken"
+    if revalidated:
+        return "cleared", "user_approved_purge_revalidation"
+    folder_state = FOLDER_STATES.get(quarantine_folder(operation.get("quarantine_path")))
+    if folder_state:
+        return folder_state[0], folder_state[1].split(":", 1)[1]
+    if not operation.get("keep_file_id"):
+        # Explicit user discards (management delete, review action, folder
+        # quarantine) have no keep for an AI to compare against.
+        return "cleared", "user_discard_without_keep"
+    return "pending_ai", "awaiting_ai_review"
+
+
+_CHILD_TRANSITIONS = {
+    "quarantine_purge": "purged",
+    "user_quarantine_restore": "restored",
+    "user_approved_purge_revalidation": "cleared",
+}
+
+
+def pipeline_enabled(conn) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'quarantine_items'"
+    ).fetchone() is not None
+
+
+def _record_committed_quarantine(conn, op, quarantine_evidence):
+    if conn.execute(
+        "SELECT 1 FROM quarantine_items WHERE operation_id = ?", (op["operation_id"],)
+    ).fetchone():
+        return {"operation_id": op["operation_id"], "created": False}
+    keep_fp = conn.execute(
+        "SELECT raw_sha256 FROM fingerprints WHERE fingerprint_id = ?",
+        (op["expected_keep_fingerprint_id"],),
+    ).fetchone() if op["expected_keep_fingerprint_id"] is not None else None
+    keep_raw = keep_fp[0] if keep_fp else None
+    if op["action"] == "exact_quarantine":
+        # _exact_quarantine proves raw equality against the keep before the
+        # move; the journal pins both SHAs.
+        equal = bool(keep_raw) and op["source_sha256"] == keep_raw
+        row = evidence_row(op, keep_raw_sha256=keep_raw, summary=quarantine_evidence,
+                           source="commit", completeness="full" if equal else "missing")
+    elif quarantine_evidence:
+        row = evidence_row(op, keep_raw_sha256=keep_raw, summary=quarantine_evidence,
+                           source="commit", completeness="auto")
+    else:
+        import quarantine_review
+
+        # Derived from earlier auditor records, not proved at this commit.
+        summary = quarantine_review.operation_pair_evidence(conn, op, keep_raw_sha256=keep_raw)
+        row = evidence_row(op, keep_raw_sha256=keep_raw, summary=summary)
+    evidence_sha256 = record_evidence(conn, row)
+    state, reason = initial_state(op)
+    insert_item(conn, op["operation_id"], state, reason=f"writer:{reason}", actor="writer",
+                current_keep_file_id=op["keep_file_id"], lineage=[])
+    # Items that deferred to the file just quarantined now defer to its keep.
+    if op["keep_file_id"]:
+        conn.execute(
+            "UPDATE quarantine_items SET current_keep_file_id = ?, updated_at = CURRENT_TIMESTAMP "
+            "WHERE current_keep_file_id = ? AND state NOT IN ('purged', 'restored') "
+            "AND operation_id != ?",
+            (op["keep_file_id"], op["file_id"], op["operation_id"]),
+        )
+    return {"operation_id": op["operation_id"], "created": True, "state": state,
+            "completeness": row["completeness"], "evidence_sha256": evidence_sha256}
+
+
+def on_operation_committed(conn, operation_id, *, quarantine_evidence=None):
+    """Keep the schema-20 projection in step with one committed operation.
+
+    Called by ``decision_store.transition_operation`` inside the same
+    transaction as the ``committed`` state change, so a quarantine cannot
+    commit without its evidence and item, including recovery resumes.
+    """
+    _require_transaction(conn)
+    if not pipeline_enabled(conn):
+        return None
+    op = conn.execute("SELECT * FROM operations WHERE operation_id = ?", (operation_id,)).fetchone()
+    if op is None:
+        raise KeyError(operation_id)
+    op = dict(op)
+    if op["action"] in QUARANTINE_OPERATION_ACTIONS:
+        return _record_committed_quarantine(conn, op, quarantine_evidence)
+    to_state = _CHILD_TRANSITIONS.get(op["action"])
+    if to_state is None or op["parent_operation_id"] is None:
+        return None
+    parent = conn.execute(
+        "SELECT action FROM operations WHERE operation_id = ?", (op["parent_operation_id"],)
+    ).fetchone()
+    if parent is None or parent[0] not in QUARANTINE_OPERATION_ACTIONS:
+        return None
+    previous = transition_item(
+        conn, op["parent_operation_id"], to_state, reason=f"writer:{op['action']}",
+        actor="writer", related_operation_id=operation_id,
+    )
+    return {"operation_id": op["parent_operation_id"], "from": previous, "to": to_state}
+
+
+# ------------------------------------------------------------- backfill
+
+def _is_sha(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _backfill_legacy_assessments(conn, batch_id, quarantine_ops):
+    """Copy review_items.evidence_json.ai_review_assessment opinions verbatim."""
+    by_pair = {}
+    for op in quarantine_ops.values():
+        if op["keep_file_id"]:
+            by_pair.setdefault((op["file_id"], op["keep_file_id"]), []).append(op["operation_id"])
+    known_files = {row[0] for row in conn.execute("SELECT file_id FROM files")}
+    copied = skipped = 0
+    latest_by_operation = {}
+    for row in conn.execute(
+        "SELECT review_id, candidate_file_id, reference_file_id, classification, state, "
+        "evidence_json, updated_at FROM review_items "
+        "WHERE evidence_json LIKE '%ai_review_assessment%' ORDER BY review_id"
+    ).fetchall():
+        try:
+            assessment = json.loads(row["evidence_json"]).get("ai_review_assessment")
+        except (TypeError, ValueError, AttributeError):
+            assessment = None
+        if not isinstance(assessment, dict):
+            continue
+        left, right = row["candidate_file_id"], row["reference_file_id"]
+        shas = assessment.get("raw_sha256_by_file_id") or {}
+        route = assessment.get("disposition")
+        if (not _is_sha(shas.get(left)) or not _is_sha(shas.get(right))
+                or route not in ("human", "preserve", "ai_followup", "resolved")
+                or left not in known_files or right not in known_files):
+            skipped += 1
+            continue
+        operations = by_pair.get((left, right)) or by_pair.get((right, left)) or []
+        operation_id = max(operations) if operations else None
+        evidence_sha = assessment.get("evidence_sha256")
+        assessment_id = insert_assessment(
+            conn, batch_id=batch_id,
+            subject_kind="quarantine_op" if operation_id else "file_pair",
+            operation_id=operation_id, left_file_id=left, right_file_id=right,
+            left_raw_sha256=shas[left], right_raw_sha256=shas[right],
+            verdict="legacy_route", legacy_route=route,
+            reason=str(assessment.get("reason") or assessment.get("classification") or route),
+            evidence_path=assessment.get("evidence_path"),
+            evidence_sha256=evidence_sha if _is_sha(evidence_sha) else None,
+            policy_version=LEGACY_ASSESSMENT_POLICY, tool_version=LEGACY_ASSESSMENT_TOOL,
+            legacy={
+                "review_id": row["review_id"], "review_state": row["state"],
+                "review_classification": row["classification"],
+                "classification": assessment.get("classification"),
+                "run_id": assessment.get("run_id"),
+                "inherited_from_review_id": assessment.get("inherited_from_review_id"),
+                "files": assessment.get("files"),
+            },
+            created_at=row["updated_at"],
+        )
+        copied += 1
+        if operation_id:
+            latest_by_operation[operation_id] = assessment_id
+    return copied, skipped, latest_by_operation
+
+
+def backfill(conn, *, batch_id):
+    """Create items for every committed quarantine operation and evidence for
+    the undisposed ones, inside the caller's migration transaction."""
+    import quarantine_review
+
+    _require_transaction(conn)
+    quarantine_ops = {
+        row["operation_id"]: dict(row) for row in conn.execute(
+            "SELECT * FROM operations WHERE state = 'committed' AND action IN (?, ?) "
+            "ORDER BY operation_id", QUARANTINE_OPERATION_ACTIONS,
+        )
+    }
+    children = {}
+    for row in conn.execute(
+        "SELECT operation_id, parent_operation_id, action FROM operations "
+        "WHERE parent_operation_id IS NOT NULL AND state = 'committed' ORDER BY operation_id"
+    ):
+        children.setdefault(row["parent_operation_id"], []).append(dict(row))
+
+    copied, skipped, latest_assessment = _backfill_legacy_assessments(conn, batch_id, quarantine_ops)
+
+    _, items = quarantine_review.build_items(conn, hash_files=False)
+    undisposed = {item["operation_id"]: item for item in items}
+    counts = {state: 0 for state in QUARANTINE_ITEM_STATES}
+    evidence_counts = {}
+    for op_id, op in quarantine_ops.items():
+        kids = children.get(op_id, ())
+        disposal = next((c for c in kids if c["action"] in _DISPOSAL), None)
+        item = undisposed.get(op_id)
+        lineage = None
+        keep = None
+        if disposal is not None:
+            state, reason = _DISPOSAL[disposal["action"]], f"backfill:{disposal['action']}"
+        elif item is None:  # pragma: no cover - build_items covers every undisposed op
+            raise RuntimeError(f"undisposed quarantine operation was not analysed: {op_id}")
+        else:
+            state, reason = initial_state(
+                op, revalidated=item["purge_revalidated"],
+                lineage_broken=bool({"lineage_broken", "lineage_cycle"} & set(item["reasons"])),
+            )
+            reason = f"backfill:{reason}"
+            lineage = item["lineage"]
+            keep = (item.get("current_keep") or {}).get("file_id")
+        insert_item(
+            conn, op_id, state, reason=reason, actor="migration", batch_id=batch_id,
+            related_operation_id=disposal["operation_id"] if disposal else None,
+            current_keep_file_id=keep, lineage=lineage,
+            last_assessment_id=latest_assessment.get(op_id),
+        )
+        counts[state] += 1
+        if item is not None:
+            keep_raw = item["keep"].get("recorded_raw_sha256")
+            row = evidence_row(op, keep_raw_sha256=keep_raw, summary=item.get("recorded_keep_evidence"))
+            record_evidence(conn, row)
+            evidence_counts[row["completeness"]] = evidence_counts.get(row["completeness"], 0) + 1
+    return {
+        "quarantine_operation_count": len(quarantine_ops),
+        "item_count": len(quarantine_ops),
+        "item_states": {k: v for k, v in counts.items() if v},
+        "undisposed_count": len(undisposed),
+        "evidence_count": sum(evidence_counts.values()),
+        "evidence_completeness": evidence_counts,
+        "legacy_assessments_copied": copied,
+        "legacy_assessments_skipped": skipped,
+    }

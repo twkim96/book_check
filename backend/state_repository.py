@@ -24,6 +24,7 @@ from state_schema import (
     ANCHOR_PAYLOAD_STRICT_SCHEMA_SQL,
     CATALOG_SCHEMA_SQL,
     FILE_ANALYSIS_SCHEMA_SQL,
+    QUARANTINE_PIPELINE_SCHEMA_SQL,
     REQUIRED_TABLES,
     REQUIRED_VIEWS,
     SCHEMA_SQL,
@@ -245,6 +246,49 @@ def _migrate_anchor_payload_schema_connection(
     validate_anchor_payload_storage(conn, verify_payloads=True)
     return migration
 
+
+
+def _migrate_quarantine_pipeline_schema_connection(
+    conn: sqlite3.Connection,
+    *,
+    migration_id: str,
+) -> dict:
+    """Upgrade schema 19 to 20 inside the caller's writer transaction.
+
+    Adds the quarantine pipeline tables and journal indexes, re-arms the
+    fingerprint writer guard for the new writer version, and backfills
+    ``quarantine_items`` for every committed quarantine operation, evidence
+    for the undisposed ones and the legacy AI opinions. Existing rows are
+    only read. The caller holds ``BEGIN IMMEDIATE`` from its verified backup
+    through the commit.
+    """
+    if not conn.in_transaction:
+        raise RuntimeError("quarantine pipeline migration requires an active transaction")
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version != 19:
+        raise RuntimeError(
+            f"quarantine pipeline migration requires schema 19, got {version}"
+        )
+    # The schema-19 guard pins the writer version to 19; re-create it so that
+    # schema-20 writers may append fingerprints and older writers fail closed.
+    conn.execute("DROP TRIGGER IF EXISTS fingerprints_insert_storage_guard")
+    conn.execute("DROP TRIGGER IF EXISTS fingerprint_anchor_refs_expected_hash")
+    _execute_sql_script(conn, ANCHOR_PAYLOAD_STRICT_SCHEMA_SQL)
+    _execute_sql_script(conn, QUARANTINE_PIPELINE_SCHEMA_SQL)
+    import quarantine_pipeline
+
+    batch_id = quarantine_pipeline.create_batch(
+        conn,
+        kind="migration_backfill",
+        batch_id=f"migration_backfill-{migration_id}",
+        tool_version=quarantine_pipeline.PIPELINE_VERSION,
+        policy_version="schema-20-backfill",
+        scope={"source_schema": 19},
+    )
+    result = quarantine_pipeline.backfill(conn, batch_id=batch_id)
+    quarantine_pipeline.finish_batch(conn, batch_id, result=result)
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    return {"batch_id": batch_id, **result}
 
 
 def connect_state_db_readonly(
@@ -800,6 +844,12 @@ def initialize_state_db(
         raise RuntimeError(
             "schema 17/18 fingerprint payload migration is accepted only by "
             "migrate_fingerprint_payloads.py --run"
+        )
+    if version == 19:
+        conn.close()
+        raise RuntimeError(
+            "schema 19 quarantine pipeline migration is accepted only by "
+            "migrate_quarantine_pipeline.py --run"
         )
     schema_validator(conn, check_integrity=check_integrity)
     return conn

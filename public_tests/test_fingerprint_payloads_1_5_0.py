@@ -133,7 +133,7 @@ def test_schema_v19_migrates_v17_anchors_without_changing_fingerprint_ids(tmp_pa
     )
     migrated = decision_store.initialize_state_db(state_db)
     try:
-        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 19
+        assert migrated.execute("PRAGMA user_version").fetchone()[0] == 20
         assert [
             row[0] for row in migrated.execute(
                 "SELECT fingerprint_id FROM fingerprints ORDER BY fingerprint_id"
