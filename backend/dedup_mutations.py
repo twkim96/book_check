@@ -1443,6 +1443,10 @@ def user_quarantine(
                 source_ctime_ns=source_evidence.ctime_ns,
                 source_sha256=source_evidence.sha256,
             )
+            if quarantine_item_state:
+                import quarantine_pipeline
+                # Durable before the move, so a recovery resume keeps the approval.
+                quarantine_pipeline.record_item_state_intent(conn, operation_id, quarantine_item_state)
 
         def guard():
             decision_store.assert_active_actual_run(conn, run_id)
@@ -2107,6 +2111,7 @@ def _ordered_body_commit_evidence(proof, reverse_proof, *, classification, coord
         summary["reverse_coverage"] = {
             "coverage_ppm": reverse_proof.coverage.coverage_ppm,
             "max_unmatched_chars": reverse_proof.coverage.max_unmatched_chars,
+            "source_chars": reverse_proof.coverage.source_chars,
         }
     return summary
 

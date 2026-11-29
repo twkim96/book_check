@@ -60,6 +60,7 @@ REQUIRED_TABLES = frozenset({
     "quarantine_item_events",
     "quarantine_items",
     "recall_watermarks",
+    "quarantine_intents",
 })
 REQUIRED_VIEWS = frozenset({
     "catalog_title_metrics",
@@ -131,9 +132,10 @@ BEGIN
     SELECT CASE
         WHEN COALESCE((
             SELECT value FROM settings
-            WHERE key = 'fingerprint_payload_migration_gate'
+            WHERE key IN ('fingerprint_payload_migration_gate', 'quarantine_pipeline_migration_gate')
+              AND value = 'active'
         ), '') = 'active'
-        THEN RAISE(ABORT, 'fingerprint payload migration is active')
+        THEN RAISE(ABORT, 'state migration is active')
     END;
     SELECT CASE
         WHEN NEW.front_anchor IS NOT NULL OR NEW.tail_anchor IS NOT NULL
@@ -441,12 +443,15 @@ CREATE TABLE IF NOT EXISTS quarantine_evidence (
     keep_selection_policy TEXT,
     forward_coverage_ppm INTEGER
         CHECK (forward_coverage_ppm IS NULL OR forward_coverage_ppm BETWEEN 0 AND 1000000),
+    forward_source_chars INTEGER CHECK (forward_source_chars IS NULL OR forward_source_chars >= 0),
     forward_max_gap_chars INTEGER CHECK (forward_max_gap_chars IS NULL OR forward_max_gap_chars >= 0),
     reverse_coverage_ppm INTEGER
         CHECK (reverse_coverage_ppm IS NULL OR reverse_coverage_ppm BETWEEN 0 AND 1000000),
+    reverse_source_chars INTEGER CHECK (reverse_source_chars IS NULL OR reverse_source_chars >= 0),
     reverse_max_gap_chars INTEGER CHECK (reverse_max_gap_chars IS NULL OR reverse_max_gap_chars >= 0),
     copy_selection_version TEXT,
     copy_selection_action TEXT,
+    copy_selection_status TEXT,
     copy_selection_preferred_role TEXT
         CHECK (copy_selection_preferred_role IS NULL OR copy_selection_preferred_role IN ('discard', 'keep')),
     gaps_json TEXT CHECK (gaps_json IS NULL OR LENGTH(gaps_json) <= 65536),
@@ -661,6 +666,43 @@ BEGIN
     SELECT RAISE(ABORT, 'recall watermark cannot move backwards under one policy');
 END;
 
+-- Durable intent recorded before a managed step, so a crash between its
+-- journals can be finished with the same approval: the initial item state
+-- of a quarantine about to commit, or a preferred-copy replacement whose
+-- second move (quarantining the displaced keep) is still owed.
+CREATE TABLE IF NOT EXISTS quarantine_intents (
+    intent_id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('item_state', 'replacement')),
+    operation_id INTEGER NOT NULL REFERENCES operations(operation_id) ON DELETE RESTRICT,
+    batch_id TEXT REFERENCES review_batches(batch_id) ON DELETE RESTRICT,
+    assessment_id INTEGER REFERENCES ai_assessments(assessment_id) ON DELETE RESTRICT,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS quarantine_intents_operation
+ON quarantine_intents(kind, operation_id);
+
+CREATE TRIGGER IF NOT EXISTS quarantine_intents_no_replace
+BEFORE INSERT ON quarantine_intents
+WHEN NEW.intent_id IS NOT NULL
+ AND EXISTS (SELECT 1 FROM quarantine_intents WHERE intent_id = NEW.intent_id)
+BEGIN
+    SELECT RAISE(ABORT, 'quarantine intents are append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS quarantine_intents_no_update
+BEFORE UPDATE ON quarantine_intents
+BEGIN
+    SELECT RAISE(ABORT, 'quarantine intents are append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS quarantine_intents_no_delete
+BEFORE DELETE ON quarantine_intents
+BEGIN
+    SELECT RAISE(ABORT, 'quarantine intents are append-only');
+END;
+
 CREATE INDEX IF NOT EXISTS operations_parent
 ON operations(parent_operation_id) WHERE parent_operation_id IS NOT NULL;
 
@@ -682,13 +724,15 @@ QUARANTINE_PIPELINE_TRIGGERS = frozenset({
     "quarantine_items_identity_immutable", "quarantine_items_no_delete",
     "recall_watermarks_no_replace", "recall_watermarks_no_delete", "recall_watermarks_scope_immutable",
     "recall_watermarks_monotonic",
+    "quarantine_intents_no_replace", "quarantine_intents_no_update", "quarantine_intents_no_delete",
 })
 QUARANTINE_PIPELINE_INDEXES = frozenset({
     "ai_assessments_pair", "ai_assessments_operation", "quarantine_item_events_operation",
     "quarantine_items_state", "operations_parent", "operations_file_action", "operations_keep_file",
-    "review_items_pair",
+    "review_items_pair", "quarantine_intents_operation",
 })
 QUARANTINE_PIPELINE_TABLES = frozenset({
+    "quarantine_intents",
     "review_batches",
     "ai_assessments",
     "quarantine_evidence",
@@ -1065,5 +1109,7 @@ ON operations(operation_group_id, state);
 {QUARANTINE_PIPELINE_SCHEMA_SQL}
 
 INSERT INTO settings(key, value) VALUES ('actual_mutation_enabled', '0');
+-- A database created at this schema has no pre-patch history: every decision is post-patch.
+INSERT INTO settings(key, value) VALUES ('quarantine_pipeline_cutoff', '{{"decision_id": 0, "operation_id": 0}}');
 PRAGMA user_version = {SCHEMA_VERSION};
 """

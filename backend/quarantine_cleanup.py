@@ -86,11 +86,16 @@ def _validate_assessment(entry, item):
         raise QuarantineReviewError(f"{op_id}: blocked ({', '.join(item['reasons'])})")
     if item["category"] == "sweep_deferred":
         raise QuarantineReviewError(f"{op_id}: deferred to the stage-3 sweep (decision 5)")
+    if item["category"] == "human_decided" or {"human_relation_conflict", "human_relation_linked"} & set(item["reasons"]):
+        raise QuarantineReviewError(f"{op_id}: a post-patch human decision takes precedence (decision 6)")
     if not item["inventory"]["current_keep_file_id"]:
         raise QuarantineReviewError(f"{op_id}: no current keep to judge against")
     verdict = entry.get("verdict")
     if verdict not in AI_ASSESSMENT_VERDICTS or verdict == "legacy_route":
         raise QuarantineReviewError(f"{op_id}: invalid verdict {verdict!r}")
+    if item.get("human_same_content") and VERDICT_STATES.get(verdict) == "restore_planned":
+        raise QuarantineReviewError(
+            f"{op_id}: a post-patch human same_content decision forbids {verdict} (decision 6)")
     if not str(entry.get("reason") or "").strip():
         raise QuarantineReviewError(f"{op_id}: reason is required")
     inventory = item["inventory"]
@@ -248,10 +253,59 @@ def _restore_destination(source_path, keep_path, house_dir):
     return None, str(candidate)
 
 
+_ACTION_KEYS = ("resume_replace", "purge", "restore", "replace")
+
+
+def _action_count(plan):
+    return sum(len(plan.get(key) or ()) for key in _ACTION_KEYS)
+
+
 def _actionable_sha(plan):
     return quarantine_pipeline.canonical_sha256({
-        key: plan[key] for key in ("batch_id", "include_cleared", "purge", "restore", "replace")
+        key: plan.get(key) for key in ("batch_id", "include_cleared", *_ACTION_KEYS, "purge_preview_sha256")
     })
+
+
+def _plan_resume(plan, resume, files, human_files=frozenset()):
+    """An approved replacement whose second move is still owed.
+
+    Re-checked against the disk (identity and bytes), protection/management
+    state and post-patch human decisions, like any other actionable entry.
+    """
+    import os
+    from mutation_io import inspect_regular_file
+
+    displaced, adopted = files.get(resume["keep_file_id"]), files.get(resume["discard_file_id"])
+    entry = {"intent_id": resume["intent_id"], "operation_id": resume["operation_id"],
+             "assessment_id": resume["assessment_id"],
+             "displaced_file_id": resume["keep_file_id"], "displaced_raw_sha256": resume["keep_raw_sha256"],
+             "adopted_file_id": resume["discard_file_id"], "adopted_raw_sha256": resume["discard_raw_sha256"]}
+    reasons = []
+    for name, file_id, row, sha in (("displaced", resume["keep_file_id"], displaced, resume["keep_raw_sha256"]),
+                                    ("adopted", resume["discard_file_id"], adopted, resume["discard_raw_sha256"])):
+        if not row or not row["active"] or row["source"] != "house":
+            reasons.append(f"resume_{name}_not_active_in_house")
+            continue
+        if row["raw_sha256"] != sha:
+            reasons.append(f"resume_{name}_changed")
+            continue
+        try:
+            info = os.stat(row["canonical_path"], follow_symlinks=False)
+            if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != (
+                    row["dev"], row["ino"], row["size"], row["mtime_ns"]):
+                reasons.append(f"resume_{name}_identity_changed")
+            elif inspect_regular_file(row["canonical_path"]).sha256 != sha:
+                reasons.append(f"resume_{name}_changed")
+        except (OSError, RuntimeError, ValueError):
+            reasons.append(f"resume_{name}_unreadable")
+        if row["protected"] or row["representative"] or row["variant_id"] is not None:
+            reasons.append(f"resume_{name}_managed_or_protected")
+        if file_id in human_files:
+            reasons.append(f"resume_{name}_human_relation")
+    if reasons:
+        _block(plan, entry, "restored", reasons)
+    else:
+        plan["resume_replace"].append(entry)
 
 
 def _note(entry):
@@ -305,8 +359,28 @@ def build_plan(state_db, batch_id, *, house_dir, include_cleared=False):
                 f"assessment_id IN ({','.join('?' * len(last_ids)) or 'NULL'}))", (batch_id, *last_ids),
             )
         }
+        # Same in-memory copy selection as `assess --compute`, so an item it
+        # auto-cleared is judged by the same evidence here.
         _, items = quarantine_review.build_items(
-            conn, hash_files=True, operation_ids=sorted(selected)) if selected else (None, [])
+            conn, hash_files=True, operation_ids=sorted(selected),
+            compute_copy_selection=True) if selected else (None, [])
+        resumes = quarantine_pipeline.unfinished_replacements(conn, batch_id)
+        resume_files, resume_human = {}, set()
+        cutoff = quarantine_pipeline.pipeline_cutoff(conn)
+        for resume in resumes:
+            for file_id in (resume["keep_file_id"], resume["discard_file_id"]):
+                row = conn.execute(
+                    "SELECT f.canonical_path, f.active, f.source, f.protected, f.variant_id, "
+                    "f.dev, f.ino, f.size, f.mtime_ns, fp.raw_sha256, "
+                    "EXISTS (SELECT 1 FROM representatives r WHERE r.file_id = f.file_id) AS representative "
+                    "FROM files f LEFT JOIN fingerprints fp ON fp.fingerprint_id = f.current_fingerprint_id "
+                    "WHERE f.file_id = ?", (file_id,)).fetchone()
+                resume_files[file_id] = dict(row) if row else None
+                for decision in conn.execute(
+                    "SELECT decision_id, evidence_json FROM decisions WHERE active = 1 "
+                    "AND (left_file_id = ? OR right_file_id = ?)", (file_id, file_id)):
+                    if quarantine_pipeline.is_human_decision(decision, cutoff):
+                        resume_human.add(file_id)
         # Files that unresolved quarantines still defer to as their keep.
         keep_of = {}
         for r in conn.execute(
@@ -320,8 +394,10 @@ def build_plan(state_db, batch_id, *, house_dir, include_cleared=False):
         conn.close()
 
     plan = {"kind": "quarantine_cleanup_plan", "batch_id": batch_id, "include_cleared": bool(include_cleared),
-            "purge": [], "restore": [], "replace": [], "hold": [], "human": [], "blocked": [],
-            "sweep_deferred": [], "policy_version": POLICY_VERSION}
+            "resume_replace": [], "purge": [], "restore": [], "replace": [], "hold": [], "human": [],
+            "blocked": [], "sweep_deferred": [], "human_decided": [], "policy_version": POLICY_VERSION}
+    for resume in resumes:
+        _plan_resume(plan, resume, resume_files, resume_human)
     for item in sorted(items, key=lambda i: i["operation_id"]):
         row = selected[item["operation_id"]]
         assessment = assessments.get(row["last_assessment_id"])
@@ -335,6 +411,8 @@ def build_plan(state_db, batch_id, *, house_dir, include_cleared=False):
                 "assessment_id": assessment["assessment_id"] if assessment else None}
         blockers = [r for r in item["reasons"] if r in quarantine_review.BLOCKING_REASONS]
         blockers += [f"execution:{n}" for n in item.get("execution_notes", ())]
+        # Post-patch human relations take precedence over every action (decision 6).
+        blockers += [r for r in item["reasons"] if r in ("human_relation_conflict", "human_relation_linked")]
         if assessment is not None and (
             assessment["left_file_id"] != inv["discard_file_id"]
             or assessment["left_raw_sha256"] != inv["discard_raw_sha256"]
@@ -354,15 +432,15 @@ def build_plan(state_db, batch_id, *, house_dir, include_cleared=False):
             if assessment is None and reason == "queue:auto_clear" and item["category"] != "auto_clear":
                 # The machine proof that cleared it no longer holds.
                 blockers.append("auto_clear_stale")
-            # Human relations and managed variants always need a person.
-            blockers += [r for r in item["reasons"]
-                         if r in ("human_relation_conflict", "human_relation_linked", "variant_mismatch")]
-            if assessment is None:
+            # An old AI hold never outweighs a post-patch human discard.
+            if assessment is None and not reason.endswith("human_decision"):
                 blockers += [r for r in item["reasons"] if r == "prior_ai_hold"]
             if blockers:
                 _block(plan, base, state, blockers)
             else:
                 plan["purge"].append({**base, "basis": reason})
+                if reason.endswith("human_decision"):
+                    plan["human_decided"].append(item["operation_id"])
         elif state == "restore_planned":
             if assessment is None:
                 blockers.append("restore_without_assessment")
@@ -370,6 +448,9 @@ def build_plan(state_db, batch_id, *, house_dir, include_cleared=False):
                 blockers.append("restore_verdict_unknown")
             elif assessment["verdict"] == "keep_direction_wrong" and not assessment["evidence_sha256"]:
                 blockers.append("replacement_evidence_missing")
+            if item.get("human_same_content"):
+                # A person decided same_content after the AI read it (decision 6).
+                blockers.append("human_same_content")
             problem, destination = (None, None)
             if not blockers:
                 problem, destination = _restore_destination(
@@ -395,10 +476,11 @@ def build_plan(state_db, batch_id, *, house_dir, include_cleared=False):
     _cross_item_rules(plan, keep_of)
     _managed_previews(plan, state_db, house_dir, library_management)
 
-    plan["action_count"] = len(plan["purge"]) + len(plan["restore"]) + len(plan["replace"])
+    plan["action_count"] = _action_count(plan)
     plan["purge_bytes"] = sum(entry["size"] or 0 for entry in plan["purge"])
     plan["counts"] = {key: len(plan[key]) for key in (
-        "purge", "restore", "replace", "hold", "human", "blocked", "sweep_deferred")}
+        "resume_replace", "purge", "restore", "replace", "hold", "human", "blocked", "sweep_deferred",
+        "human_decided")}
     plan["plan_sha256"] = _actionable_sha(plan)
     plan["confirm"] = (
         f"--confirm-count {plan['action_count']} --confirm-plan-sha256 {plan['plan_sha256']}"
@@ -412,14 +494,19 @@ def _cross_item_rules(plan, keep_of):
     replace_keeps = {}
     for entry in plan["replace"]:
         replace_keeps.setdefault(entry["keep_file_id"], []).append(entry)
+    resumed_keeps = {entry["displaced_file_id"] for entry in plan["resume_replace"]}
     kept = []
     for entry in plan["replace"]:
         if len(replace_keeps[entry["keep_file_id"]]) > 1:
             _block(plan, entry, "restore_planned", ["keep_replaced_twice"])
+        elif entry["keep_file_id"] in resumed_keeps:
+            # A resumed replacement displaces that keep in this same plan.
+            _block(plan, entry, "restore_planned", ["keep_replaced_in_plan"])
         else:
             kept.append(entry)
     plan["replace"] = kept
-    replaced_keeps = {entry["keep_file_id"] for entry in plan["replace"]}
+    replaced_keeps = ({entry["keep_file_id"] for entry in plan["replace"]}
+                      | {entry["displaced_file_id"] for entry in plan["resume_replace"]})
     # One destination per plan.
     destinations = {}
     for entry in plan["replace"] + plan["restore"]:
@@ -497,6 +584,17 @@ def _managed_previews(plan, state_db, house_dir, library_management):
         else:
             kept.append(entry)
     plan["purge"] = kept
+    # Pin the managed purge previews of the exact chunks apply will submit.
+    plan["purge_preview_sha256"] = []
+    for chunk in _purge_chunks(plan["purge"], library_management.MAX_PURGE_BATCH):
+        preview = library_management.purge_preview(state_db, operation_ids=[e["operation_id"] for e in chunk])
+        if not preview["apply_available"]:
+            raise QuarantineReviewError("purge preview changed while planning; build the plan again")
+        plan["purge_preview_sha256"].append(preview["plan_sha256"])
+
+
+def _purge_chunks(entries, size):
+    return [entries[start:start + size] for start in range(0, len(entries), size)]
 
 
 # ------------------------------------------------------------------- apply
@@ -508,8 +606,7 @@ def _still_planned(state_db, house_dir, submitted, key, entries):
     current = {entry["operation_id"]: entry for entry in fresh[key]}
     for entry in entries:
         now = current.get(entry["operation_id"])
-        if now is None or any(now.get(k) != entry.get(k) for k in (
-                "discard_raw_sha256", "keep_file_id", "keep_raw_sha256", "assessment_id", "preview_sha256")):
+        if now is None or any(now.get(k) != v for k, v in entry.items()):
             raise QuarantineReviewError(
                 f"{entry['operation_id']}: no longer in the approved {key} plan; build a new plan")
 
@@ -528,7 +625,7 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
         raise QuarantineReviewError("plan kind must be 'quarantine_cleanup_plan'")
     if _actionable_sha(submitted) != submitted.get("plan_sha256"):
         raise QuarantineReviewError("plan file content does not match its plan SHA")
-    action_count = len(submitted["purge"]) + len(submitted["restore"]) + len(submitted["replace"])
+    action_count = _action_count(submitted)
     if confirm_count != action_count or confirm_plan_sha256 != submitted["plan_sha256"]:
         raise QuarantineReviewError("confirmation count or plan SHA does not match the plan")
     # Re-derive from the current DB and files immediately before any change
@@ -538,13 +635,25 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
     if current["plan_sha256"] != submitted["plan_sha256"]:
         raise QuarantineReviewError("state changed since the plan was made; build a new plan")
     batch_id = submitted["batch_id"]
-    done = {"replaced": [], "restored": [], "purged": []}
+    done = {"resumed": [], "replaced": [], "restored": [], "purged": []}
     error = None
 
     def check(key, entries):
         return lambda _managed_plan: _still_planned(state_db, house_dir, submitted, key, entries)
 
+    displaced_state = {"state": "cleared", "reason": "user_approval:replaced_by_preferred_copy",
+                       "actor": "user_approval", "batch_id": batch_id}
     try:
+        for entry in submitted.get("resume_replace") or ():
+            # Finish an approved replacement interrupted between its moves.
+            result = library_management.complete_preferred_copy(
+                state_db, house_dir=house_dir, temp_dir=temp_dir, index_path=index_path,
+                displaced_file_id=entry["displaced_file_id"], displaced_sha256=entry["displaced_raw_sha256"],
+                adopted_file_id=entry["adopted_file_id"], adopted_sha256=entry["adopted_raw_sha256"],
+                displaced_item_state=displaced_state, revalidate=check("resume_replace", [entry]),
+            )
+            done["resumed"].append({"operation_id": entry["operation_id"],
+                                    "displaced_operation_id": result["displaced_operation_id"]})
         for entry in submitted["replace"]:
             result = library_management.apply_preferred_copy(
                 state_db, house_dir=house_dir, temp_dir=temp_dir, index_path=index_path,
@@ -554,9 +663,12 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
                 note=_note(entry), confirm_plan_sha256=entry["preview_sha256"],
                 # The displaced copy was judged the worse one in this approved
                 # plan; its item starts cleared in the same commit.
-                displaced_item_state={"state": "cleared", "reason": "user_approval:replaced_by_preferred_copy",
-                                      "actor": "user_approval", "batch_id": batch_id},
+                displaced_item_state=displaced_state,
                 revalidate=check("replace", [entry]),
+                # Recorded with the restore operation inside the managed
+                # lock, so a crash between the two moves is finished by the
+                # next plan of this batch.
+                replacement_intent={"entry": entry, "batch_id": batch_id},
             )
             done["replaced"].append({"operation_id": entry["operation_id"], **{
                 k: result[k] for k in ("restore_operation_id", "displaced_operation_id", "run_id")}})
@@ -576,13 +688,14 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
                                      "decision_id": result.get("decision_id"), "run_id": result["run_id"]})
             if progress:
                 progress("restore", entry["operation_id"])
-        entries = submitted["purge"]
-        for start in range(0, len(entries), library_management.MAX_PURGE_BATCH):
-            chunk = entries[start:start + library_management.MAX_PURGE_BATCH]
+        pinned = list(submitted.get("purge_preview_sha256") or [])
+        for index, chunk in enumerate(_purge_chunks(submitted["purge"], library_management.MAX_PURGE_BATCH)):
             ids = [entry["operation_id"] for entry in chunk]
             preview = library_management.purge_preview(state_db, operation_ids=ids)
             if not preview["apply_available"]:
                 raise QuarantineReviewError("purge revalidation blocked: " + ",".join(preview["blocked_reasons"]))
+            if index >= len(pinned) or preview["plan_sha256"] != pinned[index]:
+                raise QuarantineReviewError("purge preview differs from the approved plan")
             result = library_management.apply_purge(
                 state_db, house_dir=house_dir, temp_dir=temp_dir, operation_ids=ids,
                 confirm_count=preview["item_count"], confirm_plan_sha256=preview["plan_sha256"],

@@ -35,6 +35,7 @@ from migrate_fingerprint_payloads import (
 from mutation_io import mutation_lock_for_roots
 from project_paths import HOUSE_DIR, STATE_DB, TEMP_DIR
 import quarantine_pipeline
+from fingerprint_payloads import validate_anchor_payload_storage
 from state_repository import QUARANTINE_PIPELINE_MIGRATION_GATE, _migrate_quarantine_pipeline_schema_connection
 from state_schema import QUARANTINE_OPERATION_ACTIONS
 
@@ -55,8 +56,11 @@ def _journal_path(state_db: Path) -> Path:
     return state_db.parent / "reports" / f"{JOURNAL_PREFIX}_{stem}_{identity}_journal.json"
 
 
-def _artifact_paths(state_db: Path, migration_id: str) -> tuple[Path, Path]:
-    backup = state_db.parent / "backups" / f"before_quarantine_pipeline_v20_{migration_id}.sqlite3"
+def _artifact_paths(state_db: Path, migration_id: str, epoch: int = 1) -> tuple[Path, Path]:
+    # One backup per writer epoch: a later epoch never reuses or deletes an
+    # earlier one (the DB may have been restored from it).
+    suffix = "" if epoch == 1 else f"_e{epoch}"
+    backup = state_db.parent / "backups" / f"before_quarantine_pipeline_v20_{migration_id}{suffix}.sqlite3"
     report = state_db.parent / "reports" / f"quarantine_pipeline_migration_v20_{migration_id}.json"
     return backup, report
 
@@ -84,7 +88,7 @@ def _validate_journal_identity(journal: dict, state_db: Path) -> None:
     migration_id = journal.get("migration_id")
     if not isinstance(migration_id, str) or not re.fullmatch(r"[0-9a-f]{32}", migration_id):
         raise RuntimeError("migration journal ID is invalid")
-    backup, report = _artifact_paths(state_db, migration_id)
+    backup, report = _artifact_paths(state_db, migration_id, int(journal.get("writer_epoch", 1)))
     if (journal.get("backup_path") != str(backup)
             or journal.get("backup_partial_path") != str(backup) + ".partial"
             or journal.get("report_path") != str(report)):
@@ -145,6 +149,7 @@ def _plan_from_connection(conn, state_db: Path, *, allow_dirty: bool) -> dict:
     if version == SOURCE_SCHEMA and integrity == "ok" and not foreign_keys:
         blockers.extend(
             f"doctor:{issue.get('kind', 'unknown')}"
+            + (f":{issue['detail']}" if issue.get("kind") == "schema" and issue.get("detail") else "")
             for issue in decision_store.doctor_issues(
                 conn, verify_files=True, check_integrity=False, _allow_previous_schema=True,
             )
@@ -258,15 +263,15 @@ def _create_verified_backup(state_db: Path, partial: Path, final: Path, plan: di
     return final, _sha256(final)
 
 
-def _discard_precommit_backup(journal: dict) -> None:
+def _discard_partial_backup(journal: dict) -> None:
+    """Remove only an unfinished ``.partial`` copy; finished backups are kept."""
     parent = Path(journal["backup_path"]).parent
     parent.mkdir(parents=True, exist_ok=True)
-    for key in ("backup_partial_path", "backup_path"):
-        for suffix in ("", "-wal", "-shm", "-journal"):
-            try:
-                Path(journal[key] + suffix).unlink()
-            except FileNotFoundError:
-                continue
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            Path(journal["backup_partial_path"] + suffix).unlink()
+        except FileNotFoundError:
+            continue
     _fsync_directory(parent)
 
 
@@ -473,15 +478,24 @@ def apply_migration(state_db: Path, *, house_dir: Path = HOUSE_DIR, temp_dir: Pa
                         "created_at": datetime.now(timezone.utc).isoformat(),
                     }, "preparing")
                 else:
-                    # The previous writer epoch ended before commit; its backup
-                    # cannot be tied to this epoch, so take a fresh one.
+                    # The previous writer epoch ended before its journal saw a
+                    # commit. The DB may still have committed and since been
+                    # restored from that backup, so keep every finished
+                    # backup and take a fresh one under a new epoch name.
+                    _discard_partial_backup(journal)
                     journal = dict(journal)
+                    previous = list(journal.get("previous_backups") or [])
+                    if Path(journal["backup_path"]).is_file():
+                        previous.append({"path": journal["backup_path"],
+                                         "sha256": journal.get("backup_sha256"),
+                                         "epoch": int(journal.get("writer_epoch", 1))})
                     for key in ("backup_sha256", "backfill", "verified"):
                         journal.pop(key, None)
-                    journal["plan"] = plan
-                    journal["writer_epoch"] = int(journal.get("writer_epoch", 1)) + 1
+                    epoch = int(journal.get("writer_epoch", 1)) + 1
+                    backup, _report = _artifact_paths(state_db, journal["migration_id"], epoch)
+                    journal.update(plan=plan, writer_epoch=epoch, previous_backups=previous,
+                                   backup_path=str(backup), backup_partial_path=str(backup) + ".partial")
                     journal = _write_journal(journal_path, journal, "preparing", resumed_precommit=True)
-                    _discard_precommit_backup(journal)
                 backup, backup_sha = _create_verified_backup(
                     state_db, Path(journal["backup_partial_path"]), Path(journal["backup_path"]), plan,
                 )
@@ -495,9 +509,15 @@ def apply_migration(state_db: Path, *, house_dir: Path = HOUSE_DIR, temp_dir: Pa
                 if backfill["item_count"] != plan["quarantine_operation_count"] or \
                         backfill["evidence_count"] != plan["undisposed_quarantine_count"]:
                     raise RuntimeError("backfill counts differ from the plan")
+                # Full schema-20 structure (including every pre-existing
+                # schema-19 object) and payload storage, before commit: a
+                # defect rolls back and leaves the DB at 19 without a gate.
+                decision_store.validate_schema(conn, check_integrity=False, allow_active_migration_gate=True)
+                validate_anchor_payload_storage(conn, verify_payloads=True)
                 _record_marker(conn, journal)
                 _migration_failpoint("before_commit")
                 conn.commit()
+                _migration_failpoint("after_commit")
                 journal = _write_journal(journal_path, journal, "logical_committed", backfill=backfill)
                 _migration_failpoint("logical_committed")
             except Exception:

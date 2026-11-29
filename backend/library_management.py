@@ -665,6 +665,7 @@ def _approval_evidence(approval: Mapping[str, object] | None) -> dict:
 def _restore_quarantine_file(
     conn, *, plan: Mapping[str, object], run_id: str,
     approval: Mapping[str, object] | None = None,
+    replacement_intent: Mapping[str, object] | None = None,
 ) -> dict:
     preferred_copy = plan.get("kind") == "audited_preferred_copy_restore"
     if plan.get("kind") not in {"quarantine_restore", "audited_preferred_copy_restore"}:
@@ -709,6 +710,15 @@ def _restore_quarantine_file(
             source_ino=source_evidence.ino, source_ctime_ns=source_evidence.ctime_ns,
             source_sha256=source_evidence.sha256,
         )
+        if replacement_intent:
+            import quarantine_pipeline
+            # Bound to this restore operation, inside the managed lock and
+            # after every preview/Doctor check: only this restore can owe
+            # the second move of the replacement.
+            quarantine_pipeline.record_replacement_intent(
+                conn, {**replacement_intent["entry"], "restore_operation_id": operation_id},
+                batch_id=replacement_intent["batch_id"],
+            )
     def restore_guard():
         decision_store.assert_active_actual_run(conn, run_id)
         current_origin = _quarantine_origin(conn, int(plan["operation_id"]))
@@ -873,6 +883,7 @@ def apply_preferred_copy(
     displaced_dir_name: str = "replaced_after_ai_audit",
     displaced_item_state: Mapping[str, object] | None = None,
     revalidate=None,
+    replacement_intent: Mapping[str, object] | None = None,
 ) -> dict:
     """Run the documented audited preferred-copy replacement end to end.
 
@@ -913,7 +924,8 @@ def apply_preferred_copy(
             conn = decision_store.connect_state_db(state_db)
             try:
                 with mutation_lock(conn, f"preferred_copy:{run_id}", run_id=run_id):
-                    adopted = _restore_quarantine_file(conn, plan=plan, run_id=run_id)
+                    adopted = _restore_quarantine_file(
+                        conn, plan=plan, run_id=run_id, replacement_intent=replacement_intent)
                     origin = _quarantine_origin(conn, int(operation_id))
                     displaced = user_quarantine(
                         conn, source_file_id=reference_file_id, keep_file_id=origin["file_id"],
@@ -943,6 +955,78 @@ def apply_preferred_copy(
                 "displaced_operation_id": displaced["operation_id"],
                 "displaced_path": displaced["dest_path"], "run_id": run_id,
                 "manifest_path": manifest_path, "backup_path": str(backup), **index}
+
+
+def complete_preferred_copy(
+    state_db: Path, *, house_dir: Path, temp_dir: Path, index_path: Path,
+    displaced_file_id: str, displaced_sha256: str, adopted_file_id: str, adopted_sha256: str,
+    displaced_item_state: Mapping[str, object] | None = None, revalidate=None,
+    displaced_dir_name: str = "replaced_after_ai_audit",
+) -> dict:
+    """Finish an approved replacement whose adopted copy was already restored.
+
+    The second move of ``apply_preferred_copy`` (preserving the displaced
+    house copy with ``user_quarantine``) is run on its own, after both copies
+    are re-checked by SHA. Nothing is overwritten or permanently deleted.
+    """
+    from library_review import _refresh_review_index
+    with mutation_lock_for_roots(house_dir, temp_dir, "preferred-copy-resume"):
+        conn = decision_store.connect_state_db_readonly(state_db)
+        try:
+            displaced = _file_row(conn, displaced_file_id, active=True)
+            adopted = _file_row(conn, adopted_file_id, active=True)
+        finally:
+            conn.close()
+        for row, sha in ((displaced, displaced_sha256), (adopted, adopted_sha256)):
+            if row["source"] != "house" or inspect_regular_file(row["canonical_path"]).sha256 != sha:
+                raise RuntimeError("preferred-copy resume: a copy changed since the approved plan")
+            if row["protected"] or row["representative"] or row["variant_id"] is not None:
+                # Same rule as preferred_copy_preview: never displace managed copies.
+                raise RuntimeError("preferred-copy resume: a copy became managed or protected")
+        if revalidate is not None:
+            revalidate({"displaced_file_id": displaced_file_id, "adopted_file_id": adopted_file_id})
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            issues = decision_store.doctor_issues(conn)
+            if issues:
+                raise RuntimeError(f"doctor failed before preferred-copy resume: {issues[0]['kind']}")
+            backup = decision_store.backup_state_db(conn, _backup_path(state_db, "preferred_copy_resume"))
+            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
+        finally:
+            conn.close()
+        run_id, manifest_path = decision_store.prepare_actual_run(
+            state_db, house_dir, temp_dir,
+            manifest_paths=[displaced["canonical_path"], adopted["canonical_path"]],
+        )
+        try:
+            conn = decision_store.connect_state_db(state_db)
+            try:
+                with mutation_lock(conn, f"preferred_copy_resume:{run_id}", run_id=run_id):
+                    result = user_quarantine(
+                        conn, source_file_id=displaced_file_id, keep_file_id=adopted_file_id,
+                        quarantine_dir=Path(temp_dir) / "trash_bin" / displaced_dir_name,
+                        run_id=run_id, reason="audited_preferred_copy",
+                        quarantine_item_state=dict(displaced_item_state) if displaced_item_state else None,
+                    )
+                decision_store.finish_actual_run(conn, run_id, success=True)
+            finally:
+                conn.close()
+        except BaseException as exc:
+            conn = decision_store.connect_state_db(state_db)
+            try:
+                decision_store.finish_actual_run(conn, run_id, success=False, error=str(exc))
+            finally:
+                conn.close()
+            raise
+        try:
+            index = _refresh_review_index(
+                state_db=state_db, house_dir=house_dir, index_path=index_path, temp_dir=temp_dir,
+            )
+        except Exception as exc:
+            index = {"index_updated": False, "house_index_synced": False,
+                     "warning": f"교체 마무리는 완료됐지만 index 갱신에 실패했습니다: {exc}"}
+        return {"displaced_operation_id": result["operation_id"], "displaced_path": result["dest_path"],
+                "run_id": run_id, "manifest_path": manifest_path, "backup_path": str(backup), **index}
 
 
 def purge_preview(state_db: Path, *, operation_ids: Sequence[int]) -> dict:

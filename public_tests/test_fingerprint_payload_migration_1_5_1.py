@@ -28,7 +28,9 @@ def _v17_fixture(tmp_path):
             DROP TABLE quarantine_evidence;
             DROP TABLE ai_assessments;
             DROP TABLE recall_watermarks;
+            DROP TABLE quarantine_intents;
             DROP TABLE review_batches;
+            DELETE FROM settings WHERE key = 'quarantine_pipeline_cutoff';
             DROP INDEX operations_parent;
             DROP INDEX operations_file_action;
             DROP INDEX operations_keep_file;

@@ -153,7 +153,7 @@ def test_plan_apply_purges_restores_with_relation_and_finishes_batch(tmp_path):
     summary = _apply(state_db, plan, path, house, temp, tmp_path)
 
     assert summary["status"] == "succeeded", summary["error"]
-    assert summary["done"] == {"replaced": 0, "restored": 1, "purged": 1}
+    assert summary["done"] == {"resumed": 0, "replaced": 0, "restored": 1, "purged": 1}
     assert summary["false_positive_count"] == 1 and summary["auto_cleared_count"] == 1
     assert summary["ai_read_pairs"] == 3
     assert not Path(paths["exact"]).exists()
@@ -261,30 +261,41 @@ def test_restored_both_preserve_pair_is_vetoed_for_stage_1(tmp_path):
     assert (restored["active"], restored["source"]) == (1, "house")
 
 
-def test_user_approved_discard_folder_waits_for_the_stage_3_sweep(tmp_path):
+def _folder_quarantine(state_db, ids, paths, house, temp, tmp_path, name):
     from dedup_mutations import user_quarantine
 
-    state_db, ids, ops, paths, house, temp = _setup(tmp_path)
-    approved = house / "작품 1-400 승인 폐기.txt"
+    approved = house / name
     approved.write_text(Path(paths["keep"]).read_text(encoding="utf-8") + "끝\n", encoding="utf-8")
     conn = decision_store.connect_state_db(state_db)
     try:
         with decision_store.transaction(conn):
             row = decision_store.reconcile_file_metadata(conn, approved, source="house")
         _ensure_intake_fingerprint(conn, _file_state(conn, row["file_id"]))
-        backup = decision_store.backup_state_db(conn, tmp_path / "before-approved.sqlite3")
+        backup = decision_store.backup_state_db(conn, tmp_path / f"before-{name}.sqlite3")
         decision_store.issue_actual_run_token(conn, str(backup), house_dir=house, temp_dir=temp)
     finally:
         conn.close()
     run_id, _ = decision_store.prepare_actual_run(state_db, house, temp, manifest_paths=[approved, paths["keep"]])
     conn = decision_store.connect_state_db(state_db)
     try:
-        folder_op = user_quarantine(conn, source_file_id=row["file_id"], keep_file_id=ids["keep"],
-                                    quarantine_dir=temp / "trash_bin" / "user_approved_discard",
-                                    run_id=run_id)["operation_id"]
+        op = user_quarantine(conn, source_file_id=row["file_id"], keep_file_id=ids["keep"],
+                             quarantine_dir=temp / "trash_bin" / "user_approved_discard",
+                             run_id=run_id)["operation_id"]
         decision_store.finish_actual_run(conn, run_id, success=True)
     finally:
         conn.close()
+    return op
+
+
+def test_user_approved_discard_folder_waits_for_the_stage_3_sweep(tmp_path):
+    """Pre-patch folder approvals (backfilled) are read by the stage-3 sweep."""
+    import migrate_quarantine_pipeline
+    from test_quarantine_pipeline_migration import _downgrade_to_schema_19
+
+    state_db, ids, ops, paths, house, temp = _setup(tmp_path)
+    folder_op = _folder_quarantine(state_db, ids, paths, house, temp, tmp_path, "작품 1-400 승인 폐기.txt")
+    _downgrade_to_schema_19(state_db)
+    migrate_quarantine_pipeline.apply_migration(state_db, house_dir=house, temp_dir=temp, allow_dirty=True)
     assert _state(state_db, folder_op) == "cleared"
 
     result = _assess(tmp_path, state_db, house, temp, {})
@@ -318,6 +329,20 @@ def test_user_approved_discard_folder_waits_for_the_stage_3_sweep(tmp_path):
         conn.close()
     plan, _ = _plan(tmp_path, state_db, house, result["batch_id"], name="plan2.json", include_cleared=True)
     assert folder_op in [e["operation_id"] for e in plan["purge"]]
+
+
+def test_post_patch_human_discard_is_purged_without_ai_and_never_overridden(tmp_path):
+    state_db, ids, ops, paths, house, temp = _setup(tmp_path)
+    folder_op = _folder_quarantine(state_db, ids, paths, house, temp, tmp_path, "작품 사람이 지움.txt")
+    assert _state(state_db, folder_op) == "cleared"
+    items = {i["operation_id"]: i for i in quarantine_review.queue_report(state_db)["items"]}
+    assert items[folder_op]["category"] == "human_decided"
+    with pytest.raises(quarantine_review.QuarantineReviewError, match="human decision takes precedence"):
+        _assess(tmp_path, state_db, house, temp, {folder_op: "both_preserve_variant"})
+    result = _assess(tmp_path, state_db, house, temp, {})
+    plan, _ = _plan(tmp_path, state_db, house, result["batch_id"], include_cleared=True)
+    assert folder_op in [e["operation_id"] for e in plan["purge"]]
+    assert folder_op in plan["human_decided"]
 
 
 def test_chained_keeps_and_managed_rejections_are_blocked_in_the_plan(tmp_path):
@@ -424,3 +449,293 @@ def test_assess_refuses_a_changed_inventory(tmp_path):
     batch.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(quarantine_review.QuarantineReviewError, match="inventory changed"):
         quarantine_cleanup.assess(state_db, batch, house_dir=house, temp_dir=temp)
+
+
+def test_interrupted_replacement_is_finished_by_the_next_plan(tmp_path, monkeypatch):
+    import library_management
+
+    state_db, ids, ops, paths, house, temp = _setup(tmp_path)
+    evidence = tmp_path / "audit.json"
+    evidence.write_text("{}", encoding="utf-8")
+    digest = hashlib.sha256(evidence.read_bytes()).hexdigest()
+    keep_bytes = Path(paths["keep"]).read_bytes()
+    result = _assess(tmp_path, state_db, house, temp, {ops["body"]: "keep_direction_wrong"},
+                     extra={ops["body"]: {"evidence_path": str(evidence), "evidence_sha256": digest}})
+    plan, path = _plan(tmp_path, state_db, house, result["batch_id"])
+
+    def crash(*_args, **_kwargs):
+        raise RuntimeError("crash between the two moves")
+    monkeypatch.setattr(library_management, "user_quarantine", crash)
+    summary = _apply(state_db, plan, path, house, temp, tmp_path)
+    assert summary["status"] == "failed"
+    assert _state(state_db, ops["body"]) == "restored"
+    assert _rows(state_db, "SELECT active FROM files WHERE file_id = ?", (ids["keep"],))[0]["active"] == 1
+    monkeypatch.undo()
+
+    resume, resume_path = _plan(tmp_path, state_db, house, result["batch_id"], name="plan-resume.json")
+    assert [e["operation_id"] for e in resume["resume_replace"]] == [ops["body"]]
+    summary = _apply(state_db, resume, resume_path, house, temp, tmp_path)
+    assert summary["status"] == "succeeded", summary["error"]
+    displaced = summary["details"]["resumed"][0]["displaced_operation_id"]
+    assert _state(state_db, displaced) == "cleared"
+    moved = _rows(state_db, "SELECT canonical_path, active FROM files WHERE file_id = ?", (ids["keep"],))[0]
+    assert moved["active"] == 0 and Path(moved["canonical_path"]).read_bytes() == keep_bytes
+
+
+def _large_pair(tmp_path, quarantine_evidence=None):
+    """House keep + quarantined copy differing by one line, >100k chars."""
+    from dedup_mutations import user_quarantine
+
+    house, temp = tmp_path / "house", tmp_path / "temp"
+    house.mkdir()
+    (temp / "trash_bin").mkdir(parents=True)
+    lines = [f"{n}화 대용량 본문 {n} 번째 줄은 각자 다른 문장으로 길게 이어진다 {n * 7919 % 100003}\n" for n in range(1, 5001)]
+    keep, copy = house / "대용량 1-5000 완.txt", house / "대용량 1-5000.txt"
+    keep.write_text("".join(lines), encoding="utf-8")
+    lines[2500] = "2501화 한 줄만 고친 판본\n"
+    copy.write_text("".join(lines), encoding="utf-8")
+    state_db = tmp_path / ".state" / "dedup.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        keep_id = _register(conn, keep)
+        copy_id = _register(conn, copy)
+        backup = decision_store.backup_state_db(conn, state_db.parent / "b.sqlite3")
+        decision_store.issue_actual_run_token(conn, str(backup), house_dir=house, temp_dir=temp)
+    finally:
+        conn.close()
+    run_id, _ = decision_store.prepare_actual_run(state_db, house, temp, manifest_paths=[keep, copy])
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        op = user_quarantine(conn, source_file_id=copy_id, keep_file_id=keep_id,
+                             quarantine_dir=temp / "trash_bin" / "ordered_body_duplicates", run_id=run_id,
+                             quarantine_evidence=quarantine_evidence)
+        decision_store.finish_actual_run(conn, run_id, success=True)
+    finally:
+        conn.close()
+    return state_db, house, temp, op["operation_id"]
+
+
+def _register(conn, path):
+    with decision_store.transaction(conn):
+        row = decision_store.reconcile_file_metadata(conn, path, source="house")
+    _ensure_intake_fingerprint(conn, _file_state(conn, row["file_id"]))
+    return row["file_id"]
+
+
+def test_computed_auto_clear_stays_clear_in_the_plan(tmp_path):
+    state_db, house, temp, op = _large_pair(tmp_path)
+    batch = tmp_path / "empty.json"
+    batch.write_text('{"kind": "quarantine_assessments", "assessments": []}', encoding="utf-8")
+    result = quarantine_cleanup.assess(state_db, batch, house_dir=house, temp_dir=temp, compute_copy_selection=True)
+    assert result["auto_cleared"] == [op]
+    plan = quarantine_cleanup.build_plan(state_db, result["batch_id"], house_dir=house)
+    assert [e["operation_id"] for e in plan["purge"]] == [op]
+    assert len(plan["purge_preview_sha256"]) == 1
+
+
+def _human_decision(state_db, left, right, verdict):
+    """Insert an active post-patch human decision (fresh DB: cutoff 0)."""
+    conn = sqlite3.connect(str(state_db))
+    try:
+        ids = sorted((left, right))
+        fps = [conn.execute("SELECT current_fingerprint_id FROM files WHERE file_id = ?", (f,)).fetchone()[0]
+               for f in ids]
+        works = [conn.execute("INSERT INTO works(display_title) VALUES ('w')").lastrowid for _ in ids]
+        variants = [conn.execute("INSERT INTO variants(work_bucket_id) VALUES (?)", (w,)).lastrowid for w in works]
+        conn.execute(
+            "INSERT INTO decisions(left_work_id, left_variant_id, right_work_id, right_variant_id, "
+            "left_file_id, right_file_id, left_fingerprint_id, right_fingerprint_id, verdict, evidence_json) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (works[0], variants[0], works[1], variants[1], ids[0], ids[1], fps[0], fps[1], verdict,
+             '{"actor": "local_user"}'))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_post_patch_human_relation_blocks_restores_and_ai_rejudging(tmp_path):
+    state_db, ids, ops, paths, house, temp = _setup(tmp_path)
+    result = _assess(tmp_path, state_db, house, temp, {ops["body"]: "both_preserve_variant"})
+    _human_decision(state_db, ids["body"], ids["keep"], "distinct_work")
+    plan, _ = _plan(tmp_path, state_db, house, result["batch_id"])
+    blocked = {e["operation_id"]: e["blocked_reasons"] for e in plan["blocked"]}
+    assert "human_relation_conflict" in blocked[ops["body"]]
+    assert plan["restore"] == []
+    with pytest.raises(quarantine_review.QuarantineReviewError, match="human decision takes precedence"):
+        _assess(tmp_path, state_db, house, temp, {ops["body"]: "one_copy_ok"}, extra=None)
+
+
+def test_human_discard_with_matching_same_content_and_old_ai_hold_is_purged(tmp_path):
+    state_db, ids, ops, paths, house, temp = _setup(tmp_path)
+    folder_op = _folder_quarantine(state_db, ids, paths, house, temp, tmp_path, "사람 확인 폐기.txt")
+    discard = _rows(state_db, "SELECT file_id FROM operations WHERE operation_id = ?", (folder_op,))[0]["file_id"]
+    _human_decision(state_db, discard, ids["keep"], "same_content")
+    inv = {r["operation_id"]: r for r in quarantine_review.queue_report(state_db)["inventory"]}[folder_op]
+    conn = sqlite3.connect(str(state_db))
+    try:   # an old AI "preserve" opinion for these exact bytes
+        fps = [conn.execute("SELECT current_fingerprint_id FROM files WHERE file_id = ?", (f,)).fetchone()[0]
+               for f in (discard, ids["keep"])]
+        assessment = {"version": 1, "actor": "ai", "disposition": "preserve", "classification": "x",
+                      "reason": "old", "evidence_path": "/x", "evidence_sha256": "0" * 64, "run_id": "r",
+                      "raw_sha256_by_file_id": {discard: inv["discard_raw_sha256"],
+                                                ids["keep"]: inv["current_keep_raw_sha256"]}}
+        conn.execute("INSERT INTO review_items(candidate_file_id, reference_file_id, left_fingerprint_id, "
+                     "right_fingerprint_id, classification, state, evidence_json) VALUES (?,?,?,?,?,?,?)",
+                     (discard, ids["keep"], fps[0], fps[1], "x", "superseded",
+                      json.dumps({"ai_review_assessment": assessment})))
+        conn.commit()
+    finally:
+        conn.close()
+    item = {i["operation_id"]: i for i in quarantine_review.queue_report(state_db)["items"]}[folder_op]
+    assert item["category"] == "human_decided"
+    assert "prior_ai_hold" in item["reasons"]
+    assert not {"human_relation_conflict", "human_relation_linked"} & set(item["reasons"])
+    result = _assess(tmp_path, state_db, house, temp, {})
+    plan, _ = _plan(tmp_path, state_db, house, result["batch_id"], include_cleared=True)
+    assert folder_op in [e["operation_id"] for e in plan["purge"]]
+
+
+def test_replacement_failing_before_its_first_move_leaves_nothing_to_resume(tmp_path, monkeypatch):
+    state_db, ids, ops, paths, house, temp = _setup(tmp_path)
+    evidence = tmp_path / "audit.json"
+    evidence.write_text("{}", encoding="utf-8")
+    digest = hashlib.sha256(evidence.read_bytes()).hexdigest()
+    result = _assess(tmp_path, state_db, house, temp, {ops["body"]: "keep_direction_wrong"},
+                     extra={ops["body"]: {"evidence_path": str(evidence), "evidence_sha256": digest}})
+    plan, path = _plan(tmp_path, state_db, house, result["batch_id"])
+
+    def refuse(*_args, **_kwargs):
+        raise quarantine_review.QuarantineReviewError("re-check failed in the lock")
+    monkeypatch.setattr(quarantine_cleanup, "_still_planned", refuse)
+    assert _apply(state_db, plan, path, house, temp, tmp_path)["status"] == "failed"
+    monkeypatch.undo()
+    assert _rows(state_db, "SELECT COUNT(*) AS n FROM quarantine_intents WHERE kind = 'replacement'")[0]["n"] == 0
+    again, _ = _plan(tmp_path, state_db, house, result["batch_id"], name="plan-again.json")
+    assert again["resume_replace"] == [] and [e["operation_id"] for e in again["replace"]] == [ops["body"]]
+
+
+def test_resume_is_blocked_when_the_displaced_copy_changed_on_disk(tmp_path, monkeypatch):
+    import library_management
+
+    state_db, ids, ops, paths, house, temp = _setup(tmp_path)
+    evidence = tmp_path / "audit.json"
+    evidence.write_text("{}", encoding="utf-8")
+    digest = hashlib.sha256(evidence.read_bytes()).hexdigest()
+    result = _assess(tmp_path, state_db, house, temp, {ops["body"]: "keep_direction_wrong"},
+                     extra={ops["body"]: {"evidence_path": str(evidence), "evidence_sha256": digest}})
+    plan, path = _plan(tmp_path, state_db, house, result["batch_id"])
+    monkeypatch.setattr(library_management, "user_quarantine",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("crash")))
+    assert _apply(state_db, plan, path, house, temp, tmp_path)["status"] == "failed"
+    monkeypatch.undo()
+    Path(paths["keep"]).write_text("디스크에서만 바뀐 보관본", encoding="utf-8")
+    resume, _ = _plan(tmp_path, state_db, house, result["batch_id"], name="plan-resume.json")
+    assert resume["resume_replace"] == []
+    reasons = [r for e in resume["blocked"] for r in e["blocked_reasons"]]
+    assert any(r.startswith("resume_displaced_") for r in reasons)
+
+
+def test_commit_evidence_keeps_status_and_lengths():
+    import quarantine_pipeline
+
+    op = {"operation_id": 1, "action": "user_quarantine", "file_id": "D", "keep_file_id": "K",
+          "expected_fingerprint_id": 1, "expected_keep_fingerprint_id": 2, "source_sha256": "d" * 64}
+
+    def round_trip(copy):
+        summary = quarantine_review.summarize_evidence({"copy_selection": copy}, discard_side="left", source="commit")
+        row = quarantine_pipeline.evidence_row(op, keep_raw_sha256="k" * 64, summary=summary,
+                                               source="commit", completeness="auto")
+        restored = quarantine_review.summary_from_evidence_row(
+            {**row, "evidence_sha256": "e" * 64, "copy_selection_preferred_role": row["copy_selection_preferred_role"]})
+        return row, quarantine_review._evidence_reasons(restored)
+
+    ok = {"coverage_ppm": 990_000, "source_chars": 200_000, "max_unmatched_chars": 100}
+    uncompared = {"version": "copy-selection-v2", "action": "policy_default", "status": "character_refinement_only",
+                  "left_to_right": ok, "right_to_left": ok}
+    row, reasons = round_trip(uncompared)
+    assert row["completeness"] != "full" and "copy_selection_uncompared" in reasons
+    wide_reverse = {"version": "copy-selection-v2", "action": "prefer_copy", "preferred_side": "right",
+                    "status": "compared", "left_to_right": ok,
+                    "right_to_left": {"coverage_ppm": 960_000, "source_chars": 200_000, "max_unmatched_chars": 8_000}}
+    row, reasons = round_trip(wide_reverse)
+    assert row["completeness"] == "one_direction" and "one_direction_evidence" in reasons
+
+
+def test_post_patch_human_same_content_forbids_ai_restore(tmp_path):
+    state_db, ids, ops, paths, house, temp = _setup(tmp_path)
+    # The AI asked for a restore before the person decided.
+    result = _assess(tmp_path, state_db, house, temp, {ops["body"]: "both_preserve_variant"})
+    _human_decision(state_db, ids["body"], ids["keep"], "same_content")
+    item = {i["operation_id"]: i for i in quarantine_review.queue_report(state_db)["items"]}[ops["body"]]
+    assert item["human_same_content"]
+    assert not {"human_relation_conflict", "human_relation_linked"} & set(item["reasons"])
+    plan, _ = _plan(tmp_path, state_db, house, result["batch_id"])
+    blocked = {e["operation_id"]: e["blocked_reasons"] for e in plan["blocked"]}
+    assert "human_same_content" in blocked[ops["body"]]
+    assert plan["restore"] == [] and plan["replace"] == []
+    for verdict in ("both_preserve_variant", "distinct_work", "keep_direction_wrong"):
+        with pytest.raises(quarantine_review.QuarantineReviewError, match="forbids"):
+            _assess(tmp_path, state_db, house, temp, {ops["body"]: verdict},
+                    extra={ops["body"]: {"evidence_path": "/x", "evidence_sha256": "0" * 64}})
+    # Keeping one copy agrees with the person.
+    agreed = _assess(tmp_path, state_db, house, temp, {ops["body"]: "one_copy_ok"})
+    assert _state(state_db, ops["body"]) == "cleared"
+    plan, _ = _plan(tmp_path, state_db, house, agreed["batch_id"], name="plan-agreed.json")
+    assert ops["body"] in [e["operation_id"] for e in plan["purge"]]
+
+
+def test_resume_follows_only_the_latest_intent_and_its_own_restore(tmp_path, monkeypatch):
+    import library_management
+
+    state_db, ids, ops, paths, house, temp = _setup(tmp_path)
+    evidence = tmp_path / "audit.json"
+    evidence.write_text("{}", encoding="utf-8")
+    digest = hashlib.sha256(evidence.read_bytes()).hexdigest()
+    result = _assess(tmp_path, state_db, house, temp, {ops["body"]: "keep_direction_wrong"},
+                     extra={ops["body"]: {"evidence_path": str(evidence), "evidence_sha256": digest}})
+    plan, path = _plan(tmp_path, state_db, house, result["batch_id"])
+    monkeypatch.setattr(library_management, "user_quarantine",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("crash")))
+    assert _apply(state_db, plan, path, house, temp, tmp_path)["status"] == "failed"
+    monkeypatch.undo()
+    control, _ = _plan(tmp_path, state_db, house, result["batch_id"], name="plan-control.json")
+    assert [e["operation_id"] for e in control["resume_replace"]] == [ops["body"]]
+    # A newer intent whose restore is not this replacement's own (e.g. the
+    # item was later restored by hand) supersedes the old one: no resume.
+    conn = sqlite3.connect(str(state_db))
+    try:
+        row = conn.execute("SELECT batch_id, assessment_id, payload_json FROM quarantine_intents "
+                           "WHERE kind = 'replacement' ORDER BY intent_id DESC LIMIT 1").fetchone()
+        payload = {**json.loads(row[2]), "restore_operation_id": ops["body"]}
+        conn.execute("INSERT INTO quarantine_intents(kind, operation_id, batch_id, assessment_id, payload_json) "
+                     "VALUES ('replacement', ?, ?, ?, ?)", (ops["body"], row[0], row[1], json.dumps(payload)))
+        conn.commit()
+    finally:
+        conn.close()
+    again, _ = _plan(tmp_path, state_db, house, result["batch_id"], name="plan-again.json")
+    assert again["resume_replace"] == []
+
+
+def test_replace_aimed_at_a_resumed_keep_is_blocked():
+    entry = {"operation_id": 2, "discard_file_id": "B", "keep_file_id": "K", "destination_rel": "b.txt"}
+    plan = {"replace": [entry], "restore": [], "purge": [], "blocked": [],
+            "resume_replace": [{"operation_id": 1, "displaced_file_id": "K"}]}
+    quarantine_cleanup._cross_item_rules(plan, {})
+    assert plan["replace"] == []
+    assert plan["blocked"][0]["blocked_reasons"] == ["keep_replaced_in_plan"]
+
+
+def test_uncompared_commit_proof_survives_sqlite_and_is_not_auto_cleared(tmp_path):
+    ok = {"coverage_ppm": 990_000, "source_chars": 200_000, "max_unmatched_chars": 100}
+    summary = quarantine_review.summarize_evidence(
+        {"copy_selection": {"version": "copy-selection-v2", "action": "policy_default",
+                            "status": "character_refinement_only", "left_to_right": ok, "right_to_left": ok}},
+        discard_side="left", source="commit")
+    state_db, house, temp, op_id = _large_pair(tmp_path, quarantine_evidence=summary)
+    row = _rows(state_db, "SELECT evidence_source, completeness, copy_selection_status, forward_source_chars, "
+                          "reverse_source_chars FROM quarantine_evidence WHERE operation_id = ?", (op_id,))[0]
+    assert row["evidence_source"] == "commit" and row["completeness"] != "full"
+    assert row["copy_selection_status"] == "character_refinement_only"
+    assert row["forward_source_chars"] == 200_000 and row["reverse_source_chars"] == 200_000
+    item = {i["operation_id"]: i for i in quarantine_review.queue_report(state_db)["items"]}[op_id]
+    assert item["category"] == "needs_ai" and "copy_selection_uncompared" in item["reasons"]

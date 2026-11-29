@@ -9,7 +9,7 @@
 | 단계 | 주기·주체 | 범위 | AI 역할 |
 | --- | --- | --- | --- |
 | 1. 입고 점검 | 새 도서마다, 사용자 실행 | 신규 입력 × 서재 | 없음. raw 동일은 exact 격리 뒤 영구 삭제 대상, [판정 기준](../SPEC/duplicate-policy.md)을 통과한 본문 중복은 복구 가능한 격리, 경계 사례는 review/warning으로 남긴다. |
-| 2. 격리 정리 | 격리가 충분히 쌓였을 때 사용자 요청 | 처분되지 않은 격리 operation 전체. 선택적으로 이번 기간 입고 파일의 제목 독립 후보 | 읽기 전 분류에서 걸러진 항목만 읽고 판정한다. 승인된 목록을 영구 삭제·교체·복원한다. |
+| 2. 격리 정리 | 격리가 충분히 쌓였을 때 사용자 요청 | 처분되지 않은 격리 operation 전체. 증분 회수(`recall`, 미구현)는 구현되면 기본으로 켜고 이번 입고 범위로 제한한다 | 읽기 전 분류에서 걸러진 항목만 읽고 판정한다. 승인된 목록을 영구 삭제·교체·복원한다. |
 | 3. 정기 sweep | 비정기. 탐지 규칙·정책 버전이 바뀌었을 때나 긴 간격으로 | 활성 서재 전체 쌍과 AI 판정이 없는 `user_approved_discard` 폴더 격리 | 1단계가 후보로 만들지 않은 관계(제목 독립·다른 core·과거 정책) 중 유효한 이전 판정이 없는 쌍과, 2단계가 영구 삭제를 미룬 폴더 승인 격리를 판정한다. |
 
 3단계 결과는 즉시 처분하지 않는다. 중복으로 판정된 쌍은 승인 뒤 관리형 격리로 보내 2단계와 같은 정리 절차를 거친다. 아래 절차를 자동화할 큐·근거·판정 기록 도구와 DB 관계는 [격리 정리 파이프라인 재설계](../design/quarantine-review-pipeline.md)에 있다. `queue`·`packet`·`assess`·`plan`·`apply`가 구현됐다. 판정 기록 이후 명령은 운영 DB가 schema 20으로 변환된 뒤에 쓰고, 변환 전에는 `queue`·`packet`만 쓴다. 증분 회수(`recall`)와 정기 sweep은 아직 없다.
@@ -26,12 +26,12 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py plan --batch <b
 PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py apply --plan <비공개 경로>/plan.json --confirm-count <N> --confirm-plan-sha256 <SHA>
 ```
 
-`--db`를 생략하면 운영 DB를 읽기 전용(`mode=ro`·`query_only`)으로 연다. 서버가 떠 있어도 DB 파일과 `-wal`을 바꾸지 않지만 긴 작업은 backup API 사본을 쓴다. 출력에는 개인 경로·본문 발췌가 있으므로 비공개 감사 영역에만 저장한다. 분류·발췌 규칙은 [재설계의 구현 세부](../design/quarantine-review-pipeline.md#구현된-queuepacket의-세부-규칙)를 따른다.
+명령별 쓰기 범위: `queue`·`packet`·`plan`은 읽기 전용이다(`mode=ro`·`query_only`). 서버가 떠 있어도 DB 파일과 `-wal`을 바꾸지 않지만 긴 작업은 backup API 사본을 쓴다. `assess`는 DB에만 쓴다(root lock, batch당 backup 1회). `apply`는 관리형 경로를 통해 파일과 DB를 바꾼다. `--db`를 생략하면 운영 DB를 대상으로 한다. 출력에는 개인 경로·본문 발췌가 있으므로 비공개 감사 영역에만 저장한다. 분류·발췌 규칙은 [재설계의 구현 세부](../design/quarantine-review-pipeline.md#구현된-queuepacket의-세부-규칙)를 따른다.
 
 ## 격리 정리 절차 (2단계)
 
 1. **사전 확인.** 진행 중 입고, Doctor, 미완료 operation/group, 승인·활성 actual run이 모두 없어야 한다. 문제가 있으면 정리를 시작하지 않고 상태부터 보고한다.
-2. **대상 고정.** committed `user_quarantine`·`exact_quarantine` 중 자식 operation에 purge·restore가 없는 것이 대상이다. 각 대상의 operation ID, 격리 경로와 현재 identity·SHA, keep과 현재 활성 keep까지의 계보를 inventory로 고정한다(`queue`의 `inventory_sha256`). 운영 DB 전체 사본은 장시간 기계 비교가 필요할 때만 만든다.
+2. **대상 고정.** committed `user_quarantine`·`exact_quarantine`·`human_quarantine` 중 처분되지 않은 것이 대상이다. schema 20에서는 `quarantine_items`의 상태가 `purged`·`restored`가 아닌 것이다. 각 대상의 operation ID, 격리 경로와 현재 identity·SHA, keep과 현재 활성 keep까지의 계보를 inventory로 고정한다(`queue`의 `inventory_sha256`). 운영 DB 전체 사본은 장시간 기계 비교가 필요할 때만 만든다.
 3. **읽기 전 분류.** 파일 본문을 AI가 읽기 전에 기록만으로 나눈다(`queue`의 `auto_clear`·`needs_ai`·`blocked`와 `reasons`).
    - 3단계로 넘김: `user_approved_discard` 폴더의 격리. 사용자가 이미 폐기를 승인했으므로 2단계에서 AI가 읽지 않지만 영구 삭제도 하지 않는다(`plan`의 `sweep_deferred`). 3단계 sweep에서 AI가 읽고 판정한 뒤 영구 삭제한다.
    - 바로 정리 가능: exact이고 현재 keep이 활성이며 양쪽 raw SHA가 다시 같다. 또는 본문 격리이고 양방향 근거와 copy_selection 결과가 `policy_default`·`prefer_copy`이며 keep 활성, 보호·대표·판본·사람 관계와 충돌이 없다.
@@ -43,17 +43,18 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py apply --plan <�
 7. **실행.** 영구 삭제는 [웹 관리의 선택 삭제](review.md#웹-관리-선택-대상과-계획-확인), 교체는 [보관본 교체](review.md#검토한-같은-작품의-보관본-교체), 복원은 [관리형 복원](review.md#복원), 합본은 [합본 반영](review.md#검증한-합본의-서재-반영)을 따른다.
 8. **완료 확인.** 파일·journal, Doctor, 미완료 작업, 프로젝트·house·확장 index를 확인하고 대상 수, 바로 정리한 수, AI가 읽은 쌍 수, 오탐 수, 보류 수를 따로 보고한다.
 
-### 현재 DB에서 확인할 위치
+### DB에서 확인할 위치
 
-| 확인 항목 | 위치 |
-| --- | --- |
-| 격리 사실·대상·keep·SHA | `operations`의 `file_id`, `keep_file_id`, `expected_fingerprint_id`, `expected_keep_fingerprint_id`, `source_sha256`, `quarantine_path` |
-| 처리 여부 | `parent_operation_id`가 이 operation인 `quarantine_purge`·`user_approved_purge_revalidation`·`user_quarantine_restore` 유무. 인덱스가 없으므로 한 번 읽어 메모리에서 대조한다. |
-| 처리 대기 상태 | 현재는 `trash_bin/` 하위 폴더명(`user_approved_discard`, `AI_followup_originals` 등)만으로 구분된다. |
-| 판정 근거 | 같은 파일 쌍의 `review_items.evidence_json`(superseded 포함), 없으면 격리 시각 이전의 `pair_cache`. 판정 정책 버전은 기록돼 있지 않다. |
-| 계보 | keep이 비활성이면 그 파일의 격리 operation `keep_file_id`를 따라 활성 파일까지 간다. 끊기면 보류한다. |
-| 보호·관계 | `files.protected`, variant·대표, `decisions`의 활성 관계 |
-| 이전 AI 판정 | `review_items.evidence_json.ai_review_assessment`와 감사 기록. 현재 SHA가 같은 것만 재사용한다. |
+`queue`·`packet`이 아래를 모아 준다. 직접 볼 때의 위치다.
+
+| 확인 항목 | schema 20 | schema 19(변환 전) |
+| --- | --- | --- |
+| 격리 사실·대상·keep·SHA | `operations`의 `file_id`, `keep_file_id`, `expected_fingerprint_id`, `expected_keep_fingerprint_id`, `source_sha256`, `quarantine_path` | 같음 |
+| 처리 상태 | `quarantine_items.state`와 `quarantine_item_events`(이벤트마다 batch·actor·자식 operation). 폴더명은 물리 배치일 뿐이다. | 자식 operation(`quarantine_purge`·`user_approved_purge_revalidation`·`user_quarantine_restore`) 유무와 `trash_bin/` 폴더명 |
+| 판정 근거 | `quarantine_evidence`(격리 commit 시점, 불변)와 같은 쌍의 `review_items`·`pair_cache`. 현재 바이트에 묶인 기록만 쓴다. | 같은 쌍의 `review_items.evidence_json`, 격리 시각 이전 `pair_cache`. 정책 버전 기록 없음 |
+| 계보 | keep이 비활성이면 그 파일의 격리 operation `keep_file_id`를 따라 활성 파일까지. 끊기면 보류 | 같음 |
+| 보호·관계 | `files.protected`, variant·대표, `decisions`의 활성 관계. 패치 이후 사람 decision은 우선한다(결정 사항 6). | 같음(우선 규칙 없음) |
+| 이전 AI 판정 | `ai_assessments`(비-legacy, 가장 최근 1건, 양쪽 SHA·현재 keep·정책 주 버전 일치 시 재사용). legacy는 `verdict=legacy_route` | `review_items.evidence_json.ai_review_assessment`와 감사 기록 |
 
 ## 오탐 처리
 
@@ -68,7 +69,7 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py apply --plan <�
 | 다른 작품 혼입 | 해당 부분을 원문 그대로 분리한다([상보적 누락과 합본 후보](#상보적-누락과-합본-후보)). | 분리 결과는 새 입고로 처리한다. |
 | 판단 불가·취향 선택 | 사람 검토로 넘기고 묻는 이유와 선택지를 남긴다. | 결정 전에는 처분하지 않는다. |
 
-관계는 AI 의견만으로 만들지 않는다. 사용자가 batch 실행 목록의 수량·plan SHA를 1회 승인하면, 그 목록의 "둘 다 보존"·"다른 작품" 항목에 대해 기존 복원 경로가 복원과 함께 관계를 저장한다(`actor=user_approval`, `assessment_id`, `batch_id`). 항목별 사람 판정은 요구하지 않는다. [재설계의 결정 사항](../design/quarantine-review-pipeline.md#결정-사항-2026-11-29-확정) 참고.
+패치 이전의 사람 관계(그 상당수는 AI 판단이 사람 판단으로 기록된 것)는 AI가 다시 판단하고, 그 결과에 따른 복원·정리도 batch 승인에 포함된다. 패치 이후의 사람 판단은 우선한다([결정 사항 6](../design/quarantine-review-pipeline.md#결정-사항-2026-11-29-확정)). 관계는 AI 의견만으로 만들지 않는다. 사용자가 batch 실행 목록의 수량·plan SHA를 1회 승인하면, 그 목록의 "둘 다 보존"·"다른 작품" 항목에 대해 기존 복원 경로가 복원과 함께 관계를 저장한다(`actor=user_approval`, `assessment_id`, `batch_id`). 항목별 사람 판정은 요구하지 않는다. [재설계의 결정 사항](../design/quarantine-review-pipeline.md#결정-사항-2026-11-29-확정) 참고.
 
 ## 요청 범위와 준비
 

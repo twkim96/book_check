@@ -133,7 +133,9 @@ def test_failed_evidence_write_keeps_the_operation_uncommitted_and_resume_record
         decision_store.finish_actual_run(conn, run_id, success=True)
     finally:
         conn.close()
-    assert _item(state_db, op["operation_id"])["state"] == "pending_ai"
+    # A post-patch review-inbox discard is a human decision (decision 6).
+    item = _item(state_db, op["operation_id"])
+    assert (item["state"], item["state_reason"]) == ("cleared", "writer:human_decision")
     assert _evidence(state_db, op["operation_id"]) is not None
 
 
@@ -200,3 +202,57 @@ def test_ordered_body_auto_quarantine_stores_its_pinned_proof(tmp_path):
     assert evidence["pair_policy_version"]
     assert evidence["completeness"] in ("full", "one_direction")
     assert _item(state_db, op["operation_id"])["state"] == "pending_ai"
+
+
+def test_approved_initial_state_survives_a_recovery_resume(tmp_path, monkeypatch):
+    state_db, ids, ops, paths, _ = _quarantine_fixture(tmp_path)
+    house, temp = tmp_path / "house", tmp_path / "temp"
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with decision_store.transaction(conn):
+            batch = quarantine_pipeline.create_batch(conn, kind="quarantine_cleanup", tool_version="t",
+                                                     policy_version="quarantine-cleanup-1.0")
+        backup = decision_store.backup_state_db(conn, state_db.parent / "before-intent.sqlite3")
+        decision_store.issue_actual_run_token(conn, str(backup), house_dir=house, temp_dir=temp)
+    finally:
+        conn.close()
+    run_id, _ = decision_store.prepare_actual_run(state_db, house, temp, manifest_paths=[paths["new_keep"], paths["keep"]])
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("crash at commit")
+    monkeypatch.setattr(quarantine_pipeline, "record_evidence", broken)
+    approved = {"state": "cleared", "reason": "user_approval:replaced_by_preferred_copy",
+                "actor": "user_approval", "batch_id": batch}
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with pytest.raises(RuntimeError, match="crash at commit"):
+            user_quarantine(conn, source_file_id=ids["new_keep"], keep_file_id=ids["keep"],
+                            quarantine_dir=temp / "trash_bin" / "replaced_after_ai_audit", run_id=run_id,
+                            quarantine_item_state=approved)
+        [op] = conn.execute("SELECT operation_id FROM operations WHERE file_id = ? AND state = 'db_done'",
+                            (ids["new_keep"],)).fetchall()
+        monkeypatch.undo()
+        # Recovery commits without knowing the caller's approval.
+        with decision_store.transaction(conn):
+            decision_store.transition_operation(conn, op[0], "committed")
+        decision_store.finish_actual_run(conn, run_id, success=True)
+    finally:
+        conn.close()
+    events = _rows(state_db, "SELECT to_state, actor, batch_id FROM quarantine_item_events WHERE operation_id = ?", (op[0],))
+    assert [(e["to_state"], e["actor"], e["batch_id"]) for e in events] == [("cleared", "user_approval", batch)]
+
+
+def test_pre_and_post_patch_decisions():
+    cutoff = {"decision_id": 10, "operation_id": 100}
+    pre = {"decision_id": 7, "evidence_json": '{"actor": "local_user"}'}
+    post_human = {"decision_id": 11, "evidence_json": '{"actor": "local_user"}'}
+    post_pipeline = {"decision_id": 12, "evidence_json": '{"actor": "user_approval", "batch_id": "b"}'}
+    assert not quarantine_pipeline.is_human_decision(pre, cutoff)
+    assert quarantine_pipeline.is_human_decision(post_human, cutoff)
+    assert not quarantine_pipeline.is_human_decision(post_pipeline, cutoff)
+    for folder in ("user_approved_discard", "user_discard_quarantine", "human_quarantine"):
+        op = {"keep_file_id": "k", "quarantine_path": f"/t/trash_bin/{folder}/a.txt", "action": "user_quarantine"}
+        assert quarantine_pipeline.initial_state(op, writer=True) == ("cleared", "human_decision")
+    auto = {"keep_file_id": "k", "quarantine_path": "/t/trash_bin/ordered_body_duplicates/a.txt",
+            "action": "user_quarantine"}
+    assert quarantine_pipeline.initial_state(auto, writer=True)[0] == "pending_ai"

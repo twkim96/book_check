@@ -27,6 +27,7 @@ def _downgrade_to_schema_19(state_db):
         conn.execute("DROP TRIGGER IF EXISTS fingerprint_anchor_refs_expected_hash")
         conn.executescript(ANCHOR_PAYLOAD_STRICT_SCHEMA_SQL.replace(
             f"!= {SCHEMA_VERSION}", "!= 19"))
+        conn.execute("DELETE FROM settings WHERE key = 'quarantine_pipeline_cutoff'")
         conn.execute("PRAGMA user_version = 19")
         conn.commit()
     finally:
@@ -335,3 +336,90 @@ def test_active_authorization_blocks_without_changes(tmp_path):
     assert _version(state_db) == 19
     assert _journal_rows_digest(state_db) == before
     assert not list((state_db.parent / "backups").glob("before_quarantine_pipeline_v20_*"))
+
+
+def test_schema_19_defects_are_refused_before_commit(tmp_path):
+    state_db, ids, ops, house, temp = _schema19_fixture(tmp_path)
+    conn = sqlite3.connect(str(state_db))
+    try:
+        conn.execute("DROP TRIGGER fingerprints_no_delete")
+        conn.commit()
+    finally:
+        conn.close()
+    # The read-only plan already reports it, before any backup is taken.
+    plan = migration.build_plan(state_db, allow_dirty=True)
+    assert not plan["apply_available"]
+    assert any("fingerprints_no_delete" in b for b in plan["blockers"])
+    with pytest.raises(RuntimeError, match="fingerprints_no_delete"):
+        _run(state_db, house, temp)
+    assert _version(state_db) == 19
+    assert not list((state_db.parent / "backups").glob("before_quarantine_pipeline_v20_*"))
+    conn = sqlite3.connect(str(state_db))
+    try:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM settings WHERE key LIKE 'quarantine_pipeline_migration_%'").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_commit_lost_before_its_journal_never_deletes_a_backup(tmp_path, monkeypatch):
+    import shutil
+
+    state_db, ids, ops, house, temp = _schema19_fixture(tmp_path)
+
+    def crash(name):
+        if name == "after_commit":
+            raise RuntimeError("crash")
+    monkeypatch.setattr(migration, "_migration_failpoint", crash)
+    with pytest.raises(RuntimeError, match="crash"):
+        _run(state_db, house, temp)
+    journal = json.loads(migration._journal_path(state_db).read_text())
+    assert journal["phase"] == "prepared" and _version(state_db) == 20
+    first_backup = Path(journal["backup_path"])
+    first_sha = hashlib.sha256(first_backup.read_bytes()).hexdigest()
+    # The operator rolls back to schema 19 from that backup.
+    for suffix in ("-wal", "-shm"):
+        Path(f"{state_db}{suffix}").unlink(missing_ok=True)
+    shutil.copyfile(first_backup, state_db)
+    assert _version(state_db) == 19
+
+    monkeypatch.setattr(migration, "_migration_failpoint", lambda name: None)
+    result = _run(state_db, house, temp)
+    assert result["status"] == "succeeded"
+    assert first_backup.is_file() and hashlib.sha256(first_backup.read_bytes()).hexdigest() == first_sha
+    assert Path(result["backup_path"]) != first_backup
+    journal = json.loads(migration._journal_path(state_db).read_text())
+    assert journal["previous_backups"][0]["path"] == str(first_backup)
+
+
+def test_gate_blocks_fingerprint_writes_and_cutoff_is_required(tmp_path):
+    import quarantine_pipeline
+
+    state_db, ids, ops, house, temp = _schema19_fixture(tmp_path)
+    _run(state_db, house, temp)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        conn.execute("INSERT INTO settings(key, value) VALUES ('quarantine_pipeline_migration_gate', 'active')")
+        with pytest.raises(sqlite3.DatabaseError, match="state migration is active"):
+            conn.execute(
+                "INSERT INTO fingerprints(file_id, canonical_path, size, mtime_ns, normalizer_version, "
+                "fingerprint_version, status) VALUES (?, '/x', 1, 1, 'n', 'f', 'ok')", (ids["keep"],))
+        conn.rollback()
+        conn.execute("BEGIN")
+        conn.execute("DELETE FROM settings WHERE key = 'quarantine_pipeline_cutoff'")
+        with pytest.raises(RuntimeError, match="cutoff is not recorded"):
+            quarantine_pipeline.verify_projection(conn)
+        conn.rollback()
+    finally:
+        conn.close()
+
+
+def test_fresh_schema_20_database_has_a_zero_cutoff(tmp_path):
+    import quarantine_pipeline
+
+    conn = decision_store.initialize_state_db(tmp_path / "fresh.sqlite3")
+    try:
+        quarantine_pipeline.verify_projection(conn)
+        assert quarantine_pipeline.pipeline_cutoff(conn) == {"decision_id": 0, "operation_id": 0}
+    finally:
+        conn.close()

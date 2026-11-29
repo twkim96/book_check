@@ -26,6 +26,7 @@ from state_schema import (
     FILE_ANALYSIS_SCHEMA_SQL,
     QUARANTINE_PIPELINE_INDEXES,
     QUARANTINE_PIPELINE_SCHEMA_SQL,
+    QUARANTINE_PIPELINE_TABLES,
     QUARANTINE_PIPELINE_TRIGGERS,
     REQUIRED_TABLES,
     REQUIRED_VIEWS,
@@ -289,6 +290,7 @@ def _migrate_quarantine_pipeline_schema_connection(
         db_schema=SCHEMA_VERSION,
     )
     result = quarantine_pipeline.backfill(conn, batch_id=batch_id)
+    result["cutoff"] = quarantine_pipeline.record_cutoff(conn)
     quarantine_pipeline.finish_batch(conn, batch_id, result=result)
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     quarantine_pipeline.verify_projection(conn)
@@ -921,8 +923,12 @@ def validate_schema(
     *,
     check_integrity: bool = True,
     allow_active_migration_gate: bool = False,
+    previous_schema: bool = False,
 ) -> None:
     """Validate the state DB schema and, by default, its full integrity.
+
+    ``previous_schema`` validates a schema-19 source of the 19 -> 20
+    migration: every object except the schema-20 pipeline ones.
 
     Mutation and recovery callers keep the fail-closed full integrity check.
     Read-only UI previews may skip that expensive scan after validating the
@@ -930,8 +936,12 @@ def validate_schema(
     with the default before it is allowed to mutate anything.
     """
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version != SCHEMA_VERSION:
-        raise RuntimeError(f"schema version mismatch: expected={SCHEMA_VERSION}, actual={version}")
+    expected_version = SCHEMA_VERSION - 1 if previous_schema else SCHEMA_VERSION
+    if version != expected_version:
+        raise RuntimeError(f"schema version mismatch: expected={expected_version}, actual={version}")
+    pipeline_tables = QUARANTINE_PIPELINE_TABLES if previous_schema else frozenset()
+    pipeline_indexes = QUARANTINE_PIPELINE_INDEXES if previous_schema else frozenset()
+    pipeline_triggers = QUARANTINE_PIPELINE_TRIGGERS if previous_schema else frozenset()
     if not allow_active_migration_gate:
         assert_fingerprint_payload_migration_complete(conn)
 
@@ -939,7 +949,7 @@ def validate_schema(
         "SELECT name FROM sqlite_master WHERE type = 'table'"
     ).fetchall()
     tables = {row[0] for row in rows}
-    missing = REQUIRED_TABLES - tables
+    missing = (REQUIRED_TABLES - pipeline_tables) - tables
     if missing:
         raise RuntimeError(f"schema tables missing: {sorted(missing)}")
     required_columns = {
@@ -1013,7 +1023,7 @@ def validate_schema(
         "fingerprint_anchor_refs_payload_hash",
         *QUARANTINE_PIPELINE_INDEXES,
     }
-    missing_indexes = required_indexes - indexes
+    missing_indexes = (required_indexes - pipeline_indexes) - indexes
     if missing_indexes:
         raise RuntimeError(f"schema indexes missing: {sorted(missing_indexes)}")
     views = {
@@ -1041,7 +1051,7 @@ def validate_schema(
         "fingerprint_anchor_refs_expected_hash",
         *QUARANTINE_PIPELINE_TRIGGERS,
     }
-    missing_triggers = required_triggers - triggers
+    missing_triggers = (required_triggers - pipeline_triggers) - triggers
     if missing_triggers:
         raise RuntimeError(f"schema triggers missing: {sorted(missing_triggers)}")
 

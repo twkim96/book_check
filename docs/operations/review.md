@@ -61,7 +61,7 @@ house 복원은 관계를 distinct/variant로 닫고 원래 빈 경로로 복원
 
 ## 격리와 영구 삭제
 
-자동 중복 격리는 bytes를 복구할 수 있는 단계다. 영구 삭제의 파일 검증과 journal은 공통이지만, 대상 선택·계획 확인·새 backup/manifest 생성은 실행 경로에 따라 다르다. **선택한 대상만 삭제하고 수량·용량·계획 SHA를 확인해야 하는 작업은 웹 관리의 격리 보관함을 사용한다.**
+자동 중복 격리는 bytes를 복구할 수 있는 단계다. 영구 삭제의 파일 검증과 journal은 공통이지만, 대상 선택·계획 확인·새 backup/manifest 생성은 실행 경로에 따라 다르다. **선택한 대상만 삭제하고 수량·용량·계획 SHA를 확인해야 하는 작업은 웹 관리의 격리 보관함을 사용한다.** 격리 정리 2단계의 `quarantine_review.py apply`도 같은 관리형 경로(`purge_preview`·`apply_purge`)를 쓴다. 승인한 cleanup plan의 미리보기 SHA와 일치해야 하고, 경로의 root lock 안에서 새 계획과 다시 대조한 뒤 실행한다([AI 직접 검토 운영](ai-review.md#격리-정리-절차-2단계)).
 
 ### 공통 안전 검증과 journal
 

@@ -28,10 +28,10 @@ _EVIDENCE_FIELDS = (
     "operation_id", "discard_file_id", "keep_file_id", "discard_fingerprint_id",
     "keep_fingerprint_id", "discard_raw_sha256", "keep_raw_sha256", "classification",
     "auditor_version", "configuration_hash", "pair_policy_version", "coordinate_mode",
-    "keep_selection_policy", "forward_coverage_ppm", "forward_max_gap_chars",
-    "reverse_coverage_ppm", "reverse_max_gap_chars", "copy_selection_version",
-    "copy_selection_action", "copy_selection_preferred_role", "gaps_json", "evidence_source",
-    "completeness",
+    "keep_selection_policy", "forward_coverage_ppm", "forward_max_gap_chars", "forward_source_chars",
+    "reverse_coverage_ppm", "reverse_max_gap_chars", "reverse_source_chars", "copy_selection_version",
+    "copy_selection_action", "copy_selection_status", "copy_selection_preferred_role", "gaps_json",
+    "evidence_source", "completeness",
 )
 
 
@@ -202,10 +202,13 @@ def evidence_row(operation, *, keep_raw_sha256, summary=None, source=None, compl
         "keep_selection_policy": summary.get("keep_selection_policy"),
         "forward_coverage_ppm": forward.get("coverage_ppm"),
         "forward_max_gap_chars": forward.get("max_unmatched_chars"),
+        "forward_source_chars": forward.get("source_chars"),
         "reverse_coverage_ppm": reverse.get("coverage_ppm"),
         "reverse_max_gap_chars": reverse.get("max_unmatched_chars"),
+        "reverse_source_chars": reverse.get("source_chars"),
         "copy_selection_version": summary.get("copy_selection_version"),
         "copy_selection_action": summary.get("copy_selection_action"),
+        "copy_selection_status": summary.get("copy_selection_status"),
         "copy_selection_preferred_role": summary.get("preferred_role"),
         "gaps_json": _bounded_gaps_json(summary.get("gaps")),
         "evidence_source": source,
@@ -249,16 +252,22 @@ def insert_assessment(conn, *, batch_id, subject_kind, left_file_id, right_file_
 
 
 def completeness_for(summary):
-    """Commit-time completeness: both directions plus copy selection is full."""
+    """Commit-time completeness.
+
+    ``full`` only when both directions pass the ordered-body identity rule
+    and the copy selection actually compared (or the bodies are equal);
+    otherwise ``one_direction`` (some coverage) or ``missing``.
+    """
+    import quarantine_review
+
     if not summary:
         return "missing"
-    forward = (summary.get("forward_coverage") or {}).get("coverage_ppm")
-    reverse = (summary.get("reverse_coverage") or {}).get("coverage_ppm")
-    if forward is not None and reverse is not None and (
-        summary.get("copy_selection_version") or summary.get("normalized_equal")
-    ):
+    forward = summary.get("forward_coverage")
+    reverse = summary.get("reverse_coverage")
+    if (quarantine_review._bidirectional(summary)
+            and quarantine_review._valid_copy_selection(summary)):
         return "full"
-    return "one_direction" if forward is not None or reverse is not None else "missing"
+    return "one_direction" if forward or reverse else "missing"
 
 
 def quarantine_folder(path):
@@ -270,17 +279,70 @@ def quarantine_folder(path):
     return None
 
 
-def initial_state(operation, *, revalidated=False, lineage_broken=False):
+# Where explicit human discards land (web management, review inbox, human
+# same-content quarantine). After the schema-20 cutoff these are human
+# decisions that take precedence over any AI judgment.
+HUMAN_DISCARD_FOLDERS = frozenset({"user_approved_discard", "user_discard_quarantine", "human_quarantine"})
+CUTOFF_SETTING = "quarantine_pipeline_cutoff"
+
+
+def record_cutoff(conn):
+    """Mark the patch boundary: decisions/operations up to here are pre-patch.
+
+    Pre-patch human relations (many were AI calls recorded as human) are
+    re-judged by the AI like any other evidence; later human decisions win.
+    """
+    _require_transaction(conn)
+    cutoff = {
+        "decision_id": int(conn.execute("SELECT COALESCE(MAX(decision_id), 0) FROM decisions").fetchone()[0]),
+        "operation_id": int(conn.execute("SELECT COALESCE(MAX(operation_id), 0) FROM operations").fetchone()[0]),
+    }
+    conn.execute(
+        "INSERT INTO settings(key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) "
+        "ON CONFLICT(key) DO NOTHING",
+        (CUTOFF_SETTING, json.dumps(cutoff, sort_keys=True)),
+    )
+    return pipeline_cutoff(conn)
+
+
+def pipeline_cutoff(conn):
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (CUTOFF_SETTING,)).fetchone()
+    try:
+        value = json.loads(row[0]) if row else {}
+    except (TypeError, ValueError):
+        value = {}
+    return {"decision_id": int(value.get("decision_id") or 0), "operation_id": int(value.get("operation_id") or 0)}
+
+
+def is_human_decision(decision, cutoff):
+    """A post-patch decision made by a person (not a pipeline batch approval)."""
+    if int(decision["decision_id"]) <= cutoff["decision_id"]:
+        return False
+    try:
+        evidence = json.loads(decision["evidence_json"] or "{}")
+    except (TypeError, ValueError):
+        evidence = {}
+    return not (isinstance(evidence, dict) and evidence.get("actor") == "user_approval")
+
+
+def initial_state(operation, *, revalidated=False, lineage_broken=False, writer=False):
     """Processing state of a quarantine operation before any AI read.
 
-    The folder is only a hint taken from the journaled destination; once the
-    item exists its state is the source of truth.
+    ``writer`` marks a quarantine committed after the schema-20 cutoff: an
+    explicit human discard then starts ``cleared`` as a human decision. The
+    backfill (pre-patch) keeps the AI-judged rules. The folder is only a hint
+    from the journaled destination; once the item exists its state is the
+    source of truth.
     """
+    folder = quarantine_folder(operation.get("quarantine_path"))
+    if writer and (operation.get("action") == "human_quarantine" or folder in HUMAN_DISCARD_FOLDERS
+                   or not operation.get("keep_file_id")):
+        return "cleared", "human_decision"
     if lineage_broken:
         return "blocked", "lineage_broken"
     if revalidated:
         return "cleared", "user_approved_purge_revalidation"
-    folder_state = FOLDER_STATES.get(quarantine_folder(operation.get("quarantine_path")))
+    folder_state = FOLDER_STATES.get(folder)
     if folder_state:
         return folder_state[0], folder_state[1].split(":", 1)[1]
     if not operation.get("keep_file_id"):
@@ -301,6 +363,81 @@ def pipeline_enabled(conn) -> bool:
     return conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'quarantine_items'"
     ).fetchone() is not None
+
+
+def record_item_state_intent(conn, operation_id, item_state):
+    """Persist the approved initial state of a quarantine before it commits.
+
+    A crash between the move and the commit is resumed by recovery without
+    the caller; the commit hook then reads the state from here.
+    """
+    _require_transaction(conn)
+    conn.execute(
+        "INSERT INTO quarantine_intents(kind, operation_id, batch_id, assessment_id, payload_json) "
+        "VALUES ('item_state', ?, ?, ?, ?)",
+        (operation_id, item_state.get("batch_id"), item_state.get("assessment_id"),
+         json.dumps(dict(item_state), sort_keys=True, ensure_ascii=False)),
+    )
+
+
+def _item_state_intent(conn, operation_id):
+    row = conn.execute(
+        "SELECT payload_json FROM quarantine_intents WHERE kind = 'item_state' AND operation_id = ? "
+        "ORDER BY intent_id DESC LIMIT 1", (operation_id,),
+    ).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def record_replacement_intent(conn, entry, *, batch_id):
+    """Persist an approved preferred-copy replacement before its first move."""
+    _require_transaction(conn)
+    payload = {k: entry[k] for k in (
+        "operation_id", "discard_file_id", "discard_raw_sha256", "keep_file_id", "keep_raw_sha256",
+        "destination_rel", "evidence_sha256", "reason", "restore_operation_id")}
+    cursor = conn.execute(
+        "INSERT INTO quarantine_intents(kind, operation_id, batch_id, assessment_id, payload_json) "
+        "VALUES ('replacement', ?, ?, ?, ?)",
+        (entry["operation_id"], batch_id, entry.get("assessment_id"),
+         json.dumps(payload, sort_keys=True, ensure_ascii=False)),
+    )
+    return cursor.lastrowid
+
+
+def unfinished_replacements(conn, batch_id):
+    """Replacements of this batch whose restore committed but whose displaced
+    keep was never quarantined (crash between the two managed moves)."""
+    marks = _ACTION_MARKS
+    pending = []
+    # Only the latest intent per operation counts.
+    for row in conn.execute(
+        "SELECT q.intent_id, q.operation_id, q.assessment_id, q.payload_json, i.state FROM quarantine_intents q "
+        "JOIN quarantine_items i ON i.operation_id = q.operation_id "
+        "WHERE q.kind = 'replacement' AND q.batch_id = ? AND q.intent_id = ("
+        "  SELECT MAX(intent_id) FROM quarantine_intents l "
+        "  WHERE l.kind = 'replacement' AND l.operation_id = q.operation_id) "
+        "ORDER BY q.intent_id", (batch_id,),
+    ).fetchall():
+        payload = json.loads(row["payload_json"])
+        if row["state"] != "restored":
+            continue
+        # The item must have been restored by this replacement's own restore
+        # operation, not by a later manual (human) restore.
+        restore = conn.execute(
+            "SELECT 1 FROM operations WHERE operation_id = ? AND action = 'user_quarantine_restore' "
+            "AND state = 'committed' AND parent_operation_id = ?",
+            (payload.get("restore_operation_id"), row["operation_id"]),
+        ).fetchone()
+        if restore is None:
+            continue
+        done = conn.execute(
+            f"SELECT 1 FROM operations WHERE state = 'committed' AND action IN ({marks}) "
+            "AND file_id = ? AND keep_file_id = ? AND operation_id > ?",
+            (*QUARANTINE_OPERATION_ACTIONS, payload["keep_file_id"], payload["discard_file_id"],
+             payload["restore_operation_id"]),
+        ).fetchone()
+        if done is None:
+            pending.append({"intent_id": row["intent_id"], "assessment_id": row["assessment_id"], **payload})
+    return pending
 
 
 def _record_committed_quarantine(conn, op, quarantine_evidence, item_state=None):
@@ -329,13 +466,15 @@ def _record_committed_quarantine(conn, op, quarantine_evidence, item_state=None)
         summary = quarantine_review.operation_pair_evidence(conn, op, keep_raw_sha256=keep_raw)
         row = evidence_row(op, keep_raw_sha256=keep_raw, summary=summary)
     evidence_sha256 = record_evidence(conn, row)
+    if not item_state:
+        item_state = _item_state_intent(conn, op["operation_id"])
     if item_state:
         # The caller already holds the user's approval for this commit (e.g.
         # the copy displaced by an approved preferred-copy replacement).
         state, reason = item_state["state"], item_state["reason"]
         actor, batch_id = item_state.get("actor", "writer"), item_state.get("batch_id")
     else:
-        state, reason = initial_state(op)
+        state, reason = initial_state(op, writer=True)
         reason, actor, batch_id = f"writer:{reason}", "writer", None
     insert_item(conn, op["operation_id"], state, reason=reason, actor=actor, batch_id=batch_id,
                 current_keep_file_id=op["keep_file_id"], lineage=[])
@@ -393,6 +532,9 @@ def verify_projection(conn):
         "SELECT COUNT(*) FROM quarantine_items i WHERE i.state NOT IN ('purged', 'restored') "
         "AND NOT EXISTS (SELECT 1 FROM quarantine_evidence e WHERE e.operation_id = i.operation_id)"
     ).fetchone()[0]
+    if conn.execute("SELECT 1 FROM settings WHERE key = ?", (CUTOFF_SETTING,)).fetchone() is None:
+        # Without it every pre-patch decision would silently become human.
+        raise RuntimeError("quarantine pipeline cutoff is not recorded")
     if missing_items or missing_evidence:
         raise RuntimeError(
             f"quarantine projection incomplete: {missing_items} operations without item, "

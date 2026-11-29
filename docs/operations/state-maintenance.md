@@ -89,10 +89,29 @@ PYTHONPATH=backend .venv/bin/python backend/migrate_quarantine_pipeline.py
 - **계획**: `--run` 없는 계획은 `mode=ro` 연결로 읽어 WAL을 checkpoint하거나 바꾸지 않는다.
 - **차단 조건**: schema가 19가 아님, integrity/FK 실패, schema 19 Doctor(파일 identity 포함) 이슈, approved/active actual run, 미완료 operation/group, 미완료 payload gate, 공간 부족(DB extent×2+256MiB), build provenance(dirty면 `--allow-dirty` 필요).
 - **실행**: root lock 아래 `BEGIN IMMEDIATE`를 계획부터 commit까지 유지한다. 검증된 backup(`backups/before_quarantine_pipeline_v20_<id>.sqlite3`, rollback-journal 모드, integrity·FK·schema 19·행 수 대조) 뒤에 DDL과 backfill을 하고, DB settings에 `quarantine_pipeline_migration_*` marker(backup 경로·SHA, build)와 writer gate(`quarantine_pipeline_migration_gate`)를 같은 transaction에 남긴다. gate가 있는 동안에는 공용 transaction·writer·server startup·health가 막힌다(maintenance/503). 사후 Doctor·FK·행 수와 projection(모든 committed 격리에 item, 미처분 item에 근거)을 확인하고, report SHA를 marker에 기록한 뒤 gate를 지운다.
-- **backup 보호**: marker의 `quarantine_pipeline_migration_rollback_backup`과 `before_quarantine_pipeline_v20_*.sqlite3`는 backup retention과 cold archive의 보호 대상이다. commit 전 재개는 이전 epoch의 backup과 그 `-wal`·`-shm`·`-journal`을 모두 지우고 새로 만든다.
+- **commit 전 구조 검증**: DDL·backfill 뒤 commit 전에 같은 transaction에서 schema 20 전체 구조(기존 schema 19 객체 포함)와 payload 저장소를 검증한다. 실패하면 rollback되어 DB는 19 그대로이고 gate도 남지 않는다.
+- **backup 보호**: marker의 `quarantine_pipeline_migration_rollback_backup`과 `before_quarantine_pipeline_v20_*.sqlite3`는 backup retention과 cold archive의 보호 대상이다. backup은 writer epoch마다 따로 만든다(`..._<id>.sqlite3`, `..._<id>_e2.sqlite3` …). commit 전 재개는 미완성 `.partial`만 지우고 끝난 backup은 지우지 않는다. commit 뒤 journal 기록 전에 중단되고 운영자가 그 backup으로 19를 복원한 경우에도 원 backup이 남는다(journal `previous_backups`).
 - **journal**: `reports/quarantine_pipeline_migration_v20_*_journal.json`이 preparing → prepared → logical_committed → verified → reported를 fsync한다. commit 전 중단은 DB가 19 그대로이며, 재실행이 새 writer epoch로 backup을 다시 만든다. commit 뒤 중단은 같은 명령이 검증·보고를 마친다. rollback 뒤에는 `--reapply`로만 stale journal을 보관하고 다시 적용한다.
-- **backfill**: committed `user_quarantine`·`exact_quarantine` 전부에 `quarantine_items`와 최초 이벤트(`actor=migration`)를 만든다. 상태는 자식 operation(purge → `purged`, restore → `restored`), purge 재검증 → `cleared`, 폴더(`user_approved_discard` → `cleared`, `AI_followup_originals` → `hold_merge`), 계보 단절 → `blocked`, 그 밖 → `pending_ai`이다. 처분되지 않은 항목에만 `quarantine_evidence`를 `review_items`·`pair_cache`에서 채운다(기계 근거가 있으면 `backfilled`, 없으면 `missing`, exact는 `exact_raw_sha256`). 기존 `review_items.evidence_json.ai_review_assessment`는 행마다 `ai_assessments`(`verdict=legacy_route`, 원 disposition 보존)로 복사한다.
+- **backfill**: committed `user_quarantine`·`exact_quarantine`·`human_quarantine` 전부에 `quarantine_items`와 최초 이벤트(`actor=migration`)를 만든다. 상태는 자식 operation(purge → `purged`, restore → `restored`), purge 재검증 → `cleared`, 폴더(`user_approved_discard` → `cleared`, `AI_followup_originals` → `hold_merge`), 계보 단절 → `blocked`, 그 밖 → `pending_ai`이다. 처분되지 않은 항목에만 `quarantine_evidence`를 `review_items`·`pair_cache`에서 채운다(기계 근거가 있으면 `backfilled`, 없으면 `missing`, exact는 `exact_raw_sha256`). 기존 `review_items.evidence_json.ai_review_assessment`는 행마다 `ai_assessments`(`verdict=legacy_route`, 원 disposition 보존)로 복사한다. 변환 시점의 최대 decision·operation ID를 `settings.quarantine_pipeline_cutoff`에 남긴다. 이 이하가 패치 이전 기록이다(결정 사항 6). 새로 만든 schema 20 DB는 `{decision_id: 0, operation_id: 0}`으로 시작한다(모든 기록이 패치 이후).
 - **rollback**: writer를 멈추고 marker의 backup을 integrity/SHA·schema 19로 검증한 뒤 관리형 복원 절차로 되돌린다. schema 19에는 이 변경 이전 세대의 writer를 조합한다. schema 20 writer는 19 DB를 거부하고, 19 writer는 20 DB의 fingerprint 추가 trigger에서 거부된다.
+
+#### 운영 전환 순서
+
+1. **리허설**: 운영 DB의 backup API 사본으로 계획 → `--run` → schema 20 검증(`validate_schema`, Doctor, projection) → `queue` → 빈 판정 batch로 `assess`(plan은 cleanup batch가 있어야 한다) → `plan`까지 실행한다.
+   - 사본의 `files`는 운영 경로를 가리키므로 Doctor와 `queue`는 운영 파일을 읽기 전용으로 stat·hash한다. 리허설 중 운영 쓰기가 있으면 Doctor가 실패할 수 있다.
+   - `--house`/`--temp`는 root lock과 actual run 경로일 뿐이다. 사본에 대한 `--run`의 lock은 분리된 빈 디렉터리로 잡는다.
+   - `plan --house`에는 실제 house 경로를 준다. 미리보기는 읽기 전용이며, 분리 경로를 주면 복원·교체가 `keep_outside_house`로 차단된다.
+   - 사본에서는 `apply`를 실행하지 않는다.
+2. **writer 중지**: 서버(`book_check`)의 진행 중 작업을 비우고 서버·Folderling·카탈로그 등 이 DB를 여는 프로세스와 자동 재시작(pm2)을 멈춘다. 이미 열려 있는 schema 19 writer는 새 gate를 읽지 못하므로, 프로세스를 띄워 둔 채 변환하지 않는다. approved/active run과 미완료 operation/group이 없어야 한다.
+3. **Doctor**: 계획이 schema 19 Doctor(파일 identity 포함)를 실행한다. 활성 파일·관리 폴더의 device drift가 Doctor에 나오면 schema 19 빌드의 원버튼 rebind를 먼저 거친다. 비활성 격리본의 기록 `st_dev` drift는 Doctor가 아니라 `queue`의 `execution_notes`로 나오며 변환을 막지 않는다. 다만 관리형 영구 삭제는 그 항목을 거부하므로 2단계에서 차단된다(후속 과제).
+4. **계획과 승인**: 변환은 커밋된 clean checkout(schema 20 릴리스 커밋)에서 실행한다. dirty tree는 `build_provenance`로 차단된다(`--allow-dirty`는 명시 승인한 긴급 경우만). writer가 멈춘 상태에서 계획의 blockers·build를 확인하고 승인한다. schema 19 구조·payload 결함은 계획 단계의 Doctor가 `doctor:schema:<내용>`으로 보고한다. `--run`은 실행 시 계획을 다시 만든다. 승인과 실행 사이에 쓰기가 있었다면 계획부터 다시 본다.
+5. **실행·인수**: `--run` 뒤 report·backup SHA·projection과 gate 해제를 확인하고 schema 20 빌드의 서버를 시작한다. `/health`의 build commit·schema·migration 상태와 실제 조회를 확인한 뒤 Folderling을 다시 허용한다.
+6. **rollback 분기**:
+   - commit 전 실패: DB는 19 그대로다. 원인을 고치고 같은 명령으로 재시도한다(새 epoch backup, 이전 backup 보존).
+   - commit 뒤 보고 실패: writer를 계속 막은 채 같은 명령으로 재개한다.
+   - 19로 되돌리기: schema 20 writer에 작업을 허용하기 **전에** 결정한다. 모든 프로세스를 멈추고, journal·report·backup을 보존한 채 backup의 SHA와 schema 19를 확인한다. 운영 DB의 `-wal`·`-shm`은 보관 디렉터리로 옮긴다(복원본 옆에 schema 20의 WAL을 남기지 않는다). 그 뒤 backup을 DB 경로에 복사하고 schema 19 빌드로만 연다.
+   - 복원 뒤 다시 변환: journal이 `logical_committed`·`reported`이면 `--reapply`가 있어야 stale journal을 보관하고 새로 시작한다. `prepared`이면 같은 명령이 새 epoch로 진행한다.
+   - 쓰기를 연 뒤의 rollback은 DB 복원과 함께 파일·journal 대조가 필요하다.
 
 2026-11-29 운영 DB 사본(backup API 복제, 운영 파일 무변경)에서 실행한 결과: 약 15초, 격리 operation 24,483건 → item 24,483건(purged 24,378 · restored 42 · cleared 25 · hold_merge 17 · pending_ai 21), 근거 63건(backfilled 45 · missing 18), legacy AI 판정 383행(308쌍과 상속 사본), Doctor 0건. 운영 DB에는 아직 적용하지 않았다.
 

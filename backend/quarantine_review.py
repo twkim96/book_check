@@ -21,6 +21,7 @@ import sqlite3
 import sys
 import unicodedata
 
+import quarantine_pipeline
 from mutation_io import inspect_regular_file, opened_regular_file_nofollow
 from text_preview import (
     ORDERED_BODY_MATCH_THRESHOLD_PPM,
@@ -36,6 +37,7 @@ SUPPORTED_SCHEMA_VERSIONS = (19, 20)
 QUARANTINE_ACTIONS = ("user_quarantine", "exact_quarantine", "human_quarantine")
 # Items cleared only because they sit in trash_bin/user_approved_discard.
 SWEEP_DEFERRED_REASON = "user_approved_discard_folder"
+HUMAN_DECISION_REASON = "human_decision"
 DISPOSAL_ACTIONS = {
     "quarantine_purge": "purged",
     "user_quarantine_restore": "restored",
@@ -172,6 +174,8 @@ class _State:
         # names are only physical placement there.
         self.item_states = {}
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        self.cutoff = (quarantine_pipeline.pipeline_cutoff(conn) if "settings" in tables
+                       else {"decision_id": 0, "operation_id": 0})
         self.commit_evidence = {}
         if "quarantine_evidence" in tables:
             self.commit_evidence = {
@@ -546,8 +550,9 @@ def _evidence_rank(summary):
 
 def summary_from_evidence_row(row):
     """A schema-20 commit-time evidence row as a ranked candidate."""
-    def coverage(ppm, gap):
-        return None if ppm is None else {"coverage_ppm": ppm, "max_unmatched_chars": gap}
+    def coverage(ppm, gap, chars):
+        return None if ppm is None else {"coverage_ppm": ppm, "max_unmatched_chars": gap,
+                                         "source_chars": chars}
     try:
         gaps = json.loads(row["gaps_json"]) if row["gaps_json"] else []
     except (TypeError, ValueError):
@@ -556,13 +561,15 @@ def summary_from_evidence_row(row):
     return {
         "source": "commit", "machine_record": True, "side_by_sha": True, "against": "recorded_keep",
         "keep_file_id": row["keep_file_id"], "classification": row["classification"],
-        "forward_coverage": coverage(row["forward_coverage_ppm"], row["forward_max_gap_chars"]),
-        "reverse_coverage": coverage(row["reverse_coverage_ppm"], row["reverse_max_gap_chars"]),
+        "forward_coverage": coverage(row["forward_coverage_ppm"], row["forward_max_gap_chars"],
+                                     row["forward_source_chars"]),
+        "reverse_coverage": coverage(row["reverse_coverage_ppm"], row["reverse_max_gap_chars"],
+                                     row["reverse_source_chars"]),
         "normalized_equal": action == "normalized_equal",
         "coordinate_mode": row["coordinate_mode"], "keep_selection_policy": row["keep_selection_policy"],
         "ordered_body_version": row["pair_policy_version"],
         "copy_selection_kind": "selection" if row["copy_selection_version"] else None,
-        "copy_selection_status": None,
+        "copy_selection_status": row["copy_selection_status"],
         "copy_selection_version": row["copy_selection_version"], "copy_selection_action": action,
         "copy_selection_reason": None, "preferred_role": row["copy_selection_preferred_role"],
         "gaps": gaps if isinstance(gaps, list) else [], "uninspected_material_gaps": None,
@@ -907,14 +914,36 @@ def _build_item(conn, state, op, lineage, reviews, decisions, representatives, b
     for decision in decisions:
         ends = {decision["left_file_id"], decision["right_file_id"]}
         if op["file_id"] in ends:
-            related.append({k: decision[k] for k in ("decision_id", "left_file_id", "right_file_id", "verdict")})
+            related.append({
+                **{k: decision[k] for k in ("decision_id", "left_file_id", "right_file_id", "verdict")},
+                "human": quarantine_pipeline.is_human_decision(decision, state.cutoff),
+            })
     item["decisions"] = related
-    conflict = any(
-        d["verdict"] != "same_content" and {d["left_file_id"], d["right_file_id"]} <= pair_ids
-        for d in related
-    )
-    if related:
-        reasons.append("human_relation_conflict" if conflict else "human_relation_linked")
+    # Post-patch human decisions take precedence (block); pre-patch ones and
+    # pipeline batch approvals are evidence the AI re-judges (decision 6).
+    # same_content on this very pair agrees with the quarantine and is no
+    # obstacle; a different verdict on the pair conflicts; a relation to a
+    # third file links the discard to something a person decided.
+    def on_pair(d):
+        return {d["left_file_id"], d["right_file_id"]} <= pair_ids
+
+    def relation(d):
+        if on_pair(d) and d["verdict"] == "same_content":
+            return None
+        return "conflict" if on_pair(d) else "linked"
+    # A post-patch human same_content on this pair agrees with keeping one
+    # copy, so it never blocks a purge -- but it does forbid any AI verdict
+    # that would restore or swap the copies (enforced in assess and plan).
+    item["human_same_content"] = any(
+        d["human"] and d["verdict"] == "same_content" and on_pair(d) for d in related)
+    human = {relation(d) for d in related if d["human"]} - {None}
+    legacy = {relation(d) for d in related if not d["human"]} - {None}
+    if "conflict" in human:
+        reasons.append("human_relation_conflict")
+    elif "linked" in human:
+        reasons.append("human_relation_linked")
+    elif legacy:
+        reasons.append("legacy_relation")
     if keep_check and discard_row and discard_row["variant_id"] and keep_check["variant_id"] \
             and discard_row["variant_id"] != keep_check["variant_id"]:
         reasons.append("variant_mismatch")
@@ -983,6 +1012,10 @@ def _build_item(conn, state, op, lineage, reviews, decisions, representatives, b
     elif reused is not None:
         # Same bytes, same keep, same policy: the AI does not read it again.
         category = "assessed"
+    elif (item["state_hint"] == "cleared"
+          and str(item.get("state_reason") or "").endswith(HUMAN_DECISION_REASON)):
+        # A post-patch human discard: never sent to the AI.
+        category = "human_decided"
     elif (item["state_hint"] == "cleared"
           and str(item.get("state_reason") or "").endswith(SWEEP_DEFERRED_REASON)):
         # Decision 5: user-approved folder discards are read in the stage-3

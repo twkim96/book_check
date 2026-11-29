@@ -3062,24 +3062,12 @@ def doctor_issues(
     try:
         if _allow_previous_schema:
             # Source preflight of the schema 19 -> 20 quarantine pipeline
-            # migrator. Structure is the shipped schema 19; operational and
-            # file checks below are unchanged.
-            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-            if version != SCHEMA_VERSION - 1:
-                raise RuntimeError(
-                    "previous-schema Doctor requires schema "
-                    f"{SCHEMA_VERSION - 1}, got {version}"
-                )
-            assert_fingerprint_payload_migration_complete(conn)
-            if check_integrity:
-                integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
-                if integrity != "ok":
-                    raise RuntimeError(f"integrity_check failed: {integrity}")
-                foreign_keys = conn.execute("PRAGMA foreign_key_check").fetchall()
-                if foreign_keys:
-                    raise RuntimeError(
-                        f"foreign_key_check failed: {foreign_keys[0]}"
-                    )
+            # migrator: the full shipped schema-19 structure (all objects but
+            # the pipeline ones) plus payload storage; operational and file
+            # checks below are unchanged.
+            validate_schema(conn, check_integrity=check_integrity, previous_schema=True)
+            if not check_integrity:
+                validate_anchor_payload_storage(conn, verify_payloads=True)
         elif _allow_legacy_payload_schema:
             version = int(conn.execute("PRAGMA user_version").fetchone()[0])
             if version not in (17, 18):
