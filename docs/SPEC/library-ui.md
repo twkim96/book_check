@@ -1,0 +1,67 @@
+# 도서 관리 화면
+
+## 화면과 조회
+
+독립 Flask/Waitress 서버가 React 화면을 제공한다. 기본 주소·시작 방법은 [개발 안내](../development/setup.md), 요청 경계·endpoint는 [로컬 API](../integrations/library-api.md)에 있다.
+
+| 화면 | 역할 |
+| --- | --- |
+| 대시보드 | DB·입고 대기·검토·metadata 미확인·최근 실패와 운영 원버튼 |
+| `/services` | 대상 건수·읽기/쓰기 범위·preflight·실행 불가 이유·최근 job |
+| `/catalog` | 작품·파일·폴더·격리 탐색과 상세 확인 |
+| `/review/queue` | 사람 검토·AI 후속·보존·전체 이력 |
+| `/review/titles` | 제목 교정 preview·plan·apply |
+| `/review/volumes` | 시리즈 자동 가능·검토 필요·이미 한 폴더·제외와 구성/결과 트리 |
+| `/jobs`와 `/jobs/<job_id>` | persistent 작업 상태·event·결과·원본 log |
+| `/reports/dedup` | 과거 TXT와 새 구조화 JSON 보고서 조회·검색·내보내기 |
+| `/settings` | 색상·사용자 프리셋 |
+
+파일 목록은 활성/비활성·house/temp/queue, 좌표, work/variant, fingerprint·review·decision·operation을 보여준다. 폴더 목록은 DB projection을 사용하고 상세에서만 실제 도서·미등록 부속 파일을 구분한다. 격리는 committed journal과 실제 inventory를 대조해 보관·누락·미추적·삭제 이력을 구별한다. 퇴역 가상 경로와 이미 해소된 과거 destination을 현재 격리 파일로 세지 않는다. 기본은 실제 보관이며 삭제 이력은 명시 선택한다.
+
+목록은 SQLite read model의 페이지 조회를 사용한다. 폴더 projection은 실제 상태 갱신에서 새로 계산하고 실제 walk에는 상한이 있다. 대시보드 기본 통계와 서비스 preview는 독립 표시하며 화면을 열 때마다 full integrity/house identity를 재검사하지 않는다. 플랫폼 preview는 짧게 공유하지만 실제 mutation preflight와 사후 Doctor는 유지한다.
+
+## 관계 판정과 격리
+
+두 파일 비교는 core·작가·좌표·크기·raw/normalized SHA·기존 근거를 나란히 보여준다. 일반 관계 모달은 기본값 없이 `same_work_distinct_variant` 또는 `distinct_work`를 명시 선택한다. `same_content`는 전문·CLI 계약으로 유지하고 일반 모달에서는 숨긴다. 비교 화면은 사용자 승인 격리를 안내한다. 현재 fingerprint·identity·plan SHA를 확인하고 이전 decision을 supersedes 이력으로 보존한다. 공유되지 않은 최초 관계만 취소할 수 있다.
+
+사용자 승인 격리는 자동 동일성 판단과 별개이며 preview·backup·manifest·copy-verify-consume journal을 거친다. 대체 대표는 활성 managed 파일로 제한하며 적격 대표가 없으면 variant/work 퇴역 영향을 표시한다. fingerprint 없는 파일은 backup 이후 필요한 증거를 준비한다. 복원은 distinct 관계와 현재 증거를 확인하고 계획한 빈 목적지에만 적용한다. ctime을 제외한 identity와 device 차이 검증은 [상태 계약](state-and-index.md#identity와-ctime-보정)을 따른다.
+
+영구 삭제에는 선택 수량·용량과 별도 실행 확인이 필요하며 자동 날짜 삭제는 제공하지 않는다. [검토·삭제 운영](../operations/review.md)이 조건과 CLI 절차의 원본이다.
+
+## 파일·폴더와 작품 관리
+
+일반 이름·위치 정리는 현재 분석 core/readable/query/작가/좌표가 동일할 때 기존 file ID와 관계를 유지한다. 공식 제목 확인으로 검색 제목만 교정하는 경우와 core가 바뀌는 경우는 [제목 교정](titles-and-series.md#제목-교정과-재입고)의 조건을 따른다.
+
+관리 폴더를 생성하거나 현재 폴더를 `primary/edition/auxiliary`로 등록할 수 있다. 폴더 이동·전체 격리는 DB 도서·JPG/ZIP 등 부속 파일·빈 하위 폴더를 group으로 묶는다. symlink·root 밖 목적지·기존 목적지·stale·다른 작품 혼재를 차단하고 자동 suffix나 덮어쓰기를 하지 않는다. 전체 격리는 `user_approved_folder_discard` 아래에 보존한다. 중간 DB 실패는 group 복구로 되돌린다.
+
+작품 merge는 bytes 이동 없이 variant·폴더·alias를 이전하고 source work를 retired 이력으로 보존한다. primary가 충돌하면 유지 work의 primary를 남기고 source는 edition으로 바꾼다. split은 선택 variant와 폴더가 양방향으로 맞아야 하며 같은 폴더에 미선택 variant가 남으면 먼저 물리 폴더를 나눠야 한다. 현재 관계에 모순된 과거 active decision은 삭제하지 않고 퇴역시키며 preview SHA에 퇴역 목록을 포함한다.
+
+활성 alias는 한 이름이 한 work만 가리킨다. 교체는 현재 alias ID를 명시하고 이력을 남긴다. Folderling은 정확히 일치한 사람 alias 목적지를 자동 분권 추정보다 우선하되 서로 다른 work alias가 동시에 맞으면 `route_conflict`다. 신규 파일별 variant/대표를 만들며 파일명 충돌은 자동 우회하지 않는다.
+
+UI는 숫자 ID 직접 입력 대신 작품 검색·폴더 추천을 사용한다. 폴더 상세 빠른 제목 교정도 기존 TitleCorrectionProvider를 호출해 규칙을 복제하지 않는다.
+
+## Job 대기와 전체 진행도
+
+같은 서버의 변경 job은 하나의 worker가 직렬 실행한다. UI 관리 작업은 preview의 intent/plan을 대기열에 넣고 실행 시 현재 상태를 다시 확인한다. 같은 활성 intent는 중복 등록하지 않는다. stale 계획은 자동 실행하지 않고 `needs_review`로 남긴다. queued만 취소할 수 있다. 서비스 원버튼은 다른 실행이 있을 때 기존 exclusive 차단을 유지한다.
+
+상태·JSONL event·raw log는 서버 재시작 뒤에도 남는다. interrupted Folderling과 actual-run 연결은 [입고 사양](intake.md#완료실패중단)의 증거를 따른다. 대기열 UI의 실제 인수는 [TODO](../TODO.md#실제-환경-인수)에 남는다.
+
+전체 진행은 [입고의 6개 구간](intake.md#실행-흐름과-승인)과 세부 수량을 구분한다. 하위 100%나 resource 재검사를 전체 완료로 표시하지 않으며 실패·중단·재확인·event 누락도 구별한다.
+
+## 보고서와 테마
+
+새 dedup은 schema-versioned JSON만 원본으로 저장하고 TXT는 메모리에서 내보낸다. 과거 TXT는 그대로 읽는다. 기본 목록은 파일명/mtime 페이지를 먼저 고르고 해당 summary만 제한 읽기한다. dedup report와 전체 job의 Doctor·backup·index·fatal event는 구분한다.
+
+배경·주요 글자·포인트 색에서 panel·border·상태·timeline 색을 파생한다. 사용자 프리셋과 appearance는 브라우저 cache와 Git 제외 runtime JSON에 저장하며 내장 프리셋은 삭제하지 않는다.
+
+## 코드와 회귀
+
+`backend/library_server.py`, `library_jobs.py`, `library_services.py`, `library_explorer.py`, `library_management.py`, `library_organize.py`, `library_work_management.py`, `library_reports.py`, `library_appearance.py`와 `library_frontend/src/`가 진입점이다.
+
+관련 회귀는 `public_tests/test_library_server.py`, `test_library_explorer.py`, `test_library_management.py`, `test_library_organize.py`, `test_library_work_management.py`, `test_library_reports.py`, `test_review_followup_1_3_6.py`, `test_review_followup_1_3_7.py`, `library_frontend/folderlingProgress.test.mjs`다.
+
+## AI 검토 경로
+
+검토함은 기본 `사람 검토`와 `AI 후속`·`보존`·`전체` 보기로 나눈다. AI 의견은 사람 결정과 구분해 review evidence에 저장하며, 유효한 현재 파일 증거가 없는 평가는 사람 검토로 돌아온다. 파일 탐색의 검토 필터와 대시보드 사람 검토 수도 같은 경로를 따른다. 분류·증거 기록 절차는 [AI 직접 검토 운영](../operations/ai-review.md#ai-평가와-사람-검토-분리)을 따른다.
+
+화면 상단은 `/health`를 확인해 서버 연결 실패나 DB 장애와 WAL 복구용 백업 상태를 표시한다. 복구 작업은 [SQLite WAL 복구](../operations/state-maintenance.md#실행-중-wal-연결-장애)를 따른다.

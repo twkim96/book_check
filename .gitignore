@@ -36,10 +36,11 @@ temp/
 manual_duplicate_plan_*.json
 *.rtf
 
-# private 운영 이력 (공개 저장소에는 정리된 README/docs만 포함)
+# private 운영 이력; 공개로 추적돼 있던 기록만 docs/history에 보존
+.local_docs/
 update*.md
-# 1.5.0의 공개 schema migration 계약은 README 링크 대상으로 추적한다.
-!update_1.5.0.md
+# 이동한 공개 릴리스 기록의 경로만 허용한다. private 기록을 여기로 옮기지 않는다.
+!docs/history/update*.md
 dedup_detection_gap_*.md
 REAL_DEVICE_TEST_CHECKLIST.md
 DEDUP_REVIEW_GUIDE.md
@@ -55,3 +56,6 @@ test_env/
 extension/file_index.json
 extension/_metadata/
 extension/__pycache__/
+
+# 에이전트 대화 첨부(스크린숏 등); 개인 자료라 추적하지 않는다
+.codex-attachments/
