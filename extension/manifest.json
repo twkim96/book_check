@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "중복 다운로드 방지 도우미",
-  "version": "2.12",
+  "version": "2.14",
   "description": "EnterJoy, Tcafe21, Pastebin, Chating Wiki, Lamu에서 로컬 파일 목록과 다운로드 기록을 통합 검색합니다.",
   "permissions": ["downloads", "storage", "unlimitedStorage", "declarativeNetRequest", "contextMenus"],
   "host_permissions": ["<all_urls>"],

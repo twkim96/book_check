@@ -20,7 +20,13 @@ const CONTEXT_TARGET_SELECTORS = [
   ".highlighted-code .source li > div"
 ];
 const CONTEXT_TARGET_SELECTOR = CONTEXT_TARGET_SELECTORS.join(", ");
+const LAMU_FILE_DETAILS_SUFFIX =
+  /\s*\[\s*개별 회차 및 병합 파일\s*(?<details>[^\[\]]*?)(?<ending>\]|…|\.{3})$/;
+const LAMU_FILE_FORMAT_LIST = /^,\s*파일\s*형식\s*:[\w\s.,+\/-]*$/;
 const TOOLTIP_RESULT_LIMIT = 20;
+const WEB_STAT_PLATFORMS = ["네이버", "카카오", "노벨피아"];
+const WEB_STATS_CACHE_TTL = 6 * 60 * 60 * 1000;
+const WEB_STATS_FAILURE_CACHE_TTL = 60 * 1000;
 const searchCache = new Map();
 const webStatsCache = new Map();
 let searchCacheVersion = 0;
@@ -59,23 +65,33 @@ function getCleanTitle(titleEl) {
     clone.querySelectorAll(sel).forEach((el) => el.remove());
   });
 
-  // 3. 텍스트만 추출하고 불필요한 공백/줄바꿈 정리
-  return normalizeSiteTitleText(titleEl, clone.textContent)
-    .replace(/\n/g, " ") // 줄바꿈을 공백으로
-    .replace(/\s+/g, " ") // 연속된 공백을 하나로
-    .trim();
+  return normalizeSiteTitleText(titleEl, clone.textContent);
 }
 
 function normalizeSiteTitleText(titleEl, value) {
-  const text = String(value || "");
+  let text = String(value || "");
   if (
     titleEl &&
     typeof titleEl.matches === "function" &&
     titleEl.matches(".group-material-copy > strong")
   ) {
-    return text.replace(/\+/g, " ");
+    text = text.replace(/\+/g, " ");
+  }
+  text = text.replace(/\s+/g, " ").trim();
+  if (/^(?:.+\.)?lamu\.club$/.test(window.location.hostname)) {
+    return stripLamuFileDetails(text);
   }
   return text;
+}
+
+function stripLamuFileDetails(text) {
+  const suffix = text.match(LAMU_FILE_DETAILS_SUFFIX);
+  if (!suffix || suffix.index === 0) return text;
+
+  const { details, ending } = suffix.groups;
+  const hasFileFormats = LAMU_FILE_FORMAT_LIST.test(details);
+  const hasTruncatedLabel = ending !== "]" && ",파일형식:".startsWith(details.replace(/\s/g, ""));
+  return hasFileFormats || hasTruncatedLabel ? text.slice(0, suffix.index) : text;
 }
 
 function escapeHtml(value) {
@@ -180,36 +196,59 @@ function requestSearch(query) {
   return promise;
 }
 
-function requestWebStats(query) {
+function requestWebStatPlatform(query, platform) {
+  const cacheKey = `${platform}|${query}`;
+  const cached = webStatsCache.get(cacheKey);
+  const ttl = cached && cached.response && ["error", "timeout"].includes(cached.response.result.status)
+    ? WEB_STATS_FAILURE_CACHE_TTL : WEB_STATS_CACHE_TTL;
+  if (cached && cached.response && Date.now() - cached.timestamp < ttl) {
+    return Promise.resolve(cached.response);
+  }
+  if (cached && cached.promise) return cached.promise;
+
+  const fallback = {
+    query: { title: query },
+    result: { platform, status: "error", message: "조회 실패", metrics: [] },
+  };
+  const promise = new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage(
+        { action: "lookupWebStatPlatform", query, platform },
+        (response) => {
+          resolve(chrome.runtime.lastError || !response || response.result?.platform !== platform
+            ? fallback : response);
+        },
+      );
+    } catch (_error) {
+      resolve(fallback);
+    }
+  });
+  webStatsCache.set(cacheKey, { promise });
+  promise.then((response) => {
+    webStatsCache.set(cacheKey, { response, timestamp: Date.now() });
+  });
+  return promise;
+}
+
+function requestWebStats(query, onUpdate) {
   const key = getSearchCacheKey(query);
   if (!key) return Promise.resolve(null);
 
-  const cached = webStatsCache.get(key);
-  if (cached && cached.response) {
-    return Promise.resolve(cached.response);
-  }
-  if (cached && cached.promise) {
-    return cached.promise;
-  }
-
-  const promise = new Promise((resolve) => {
-    chrome.runtime.sendMessage(
-      { action: "lookupWebStats", query: key },
-      (response) => {
-        if (chrome.runtime.lastError) {
-          webStatsCache.delete(key);
-          resolve(null);
-          return;
-        }
-
-        webStatsCache.set(key, { response });
-        resolve(response);
-      }
-    );
+  let queryInfo = { title: key };
+  const results = new Array(WEB_STAT_PLATFORMS.length).fill(null);
+  const snapshot = () => ({
+    query: queryInfo,
+    results: WEB_STAT_PLATFORMS.map((platform, index) =>
+      results[index] || { platform, status: "pending" }),
   });
-
-  webStatsCache.set(key, { promise });
-  return promise;
+  if (onUpdate) onUpdate(snapshot());
+  const requests = WEB_STAT_PLATFORMS.map((platform, index) =>
+    requestWebStatPlatform(key, platform).then((response) => {
+      queryInfo = response.query || queryInfo;
+      results[index] = response.result;
+      if (onUpdate) onUpdate(snapshot());
+    }));
+  return Promise.all(requests).then(snapshot);
 }
 
 // coverage(응답 단위)로 3색 돋보기를 정한다.
@@ -362,7 +401,7 @@ function getSelectionSearchModal() {
 }
 
 function showSelectionSearch(query, { includeWebStats = false } = {}) {
-  const cleanQuery = String(query || "").replace(/\s+/g, " ").trim();
+  const cleanQuery = normalizeSiteTitleText(null, query);
   if (!cleanQuery) return;
 
   const modal = getSelectionSearchModal();
@@ -389,7 +428,7 @@ function showSelectionSearch(query, { includeWebStats = false } = {}) {
   });
 
   if (includeWebStats) {
-    requestWebStats(cleanQuery).then((response) => {
+    requestWebStats(cleanQuery, (response) => {
       if (
         modal.root.style.display !== "none" &&
         modal.webStatsWrap.style.display !== "none" &&
@@ -440,7 +479,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       return;
     }
 
-    showSelectionSearch(selectedText);
+    showSelectionSearch(selectedText, { includeWebStats: true });
     sendResponse({ ok: true });
     return;
   }
@@ -455,7 +494,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return;
   }
 
-  showSelectionSearch(query);
+  showSelectionSearch(query, { includeWebStats: true });
   sendResponse({ ok: true });
 });
 
@@ -487,6 +526,7 @@ function formatWebStatStatus(item) {
   if (item.message) return escapeHtml(item.message);
 
   const labels = {
+    pending: "조회 중...",
     not_found: "결과 없음",
     timeout: "시간 초과",
     error: "조회 실패",
@@ -636,7 +676,7 @@ function addCheckButtons() {
       tooltip.innerHTML = "<div class='loading'>웹 정보 찾는 중...</div>";
 
       const currentQuery = getCleanTitle(titleEl);
-      requestWebStats(currentQuery).then((response) => {
+      requestWebStats(currentQuery, (response) => {
         if (webStatsVisible && activeTooltipOwner === googleBtn) {
           renderWebStatsTooltip(tooltip, response);
         }

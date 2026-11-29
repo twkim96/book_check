@@ -6,11 +6,6 @@
       "type": "modifyHeaders",
       "requestHeaders": [
         {
-          "header": "Origin",
-          "operation": "set",
-          "value": "https://page.kakao.com"
-        },
-        {
           "header": "Referer",
           "operation": "set",
           "value": "https://page.kakao.com/"

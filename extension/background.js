@@ -83,6 +83,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     handleWebStats(request, sendResponse);
     return true;
   }
+  if (request.action === "lookupWebStatPlatform") {
+    handleWebStatPlatform(request, sendResponse);
+    return true;
+  }
 });
 
 const FUZZY_THRESHOLD = 0.82;
@@ -91,10 +95,13 @@ const DEFAULT_RESULT_LIMIT = 20;
 const CACHE_TTL = 30000;
 const QUERY_CACHE_TTL = 30000;
 const WEB_STATS_CACHE_TTL = 6 * 60 * 60 * 1000;
+const WEB_STATS_FAILURE_CACHE_TTL = 60 * 1000;
 const WEB_STATS_FETCH_TIMEOUT = 3500;
 const KAKAO_FETCH_TIMEOUT = 12000;
+// rules.json supplies Kakao's Referer only; rewriting Origin can break extension CORS.
 const KAKAO_BFF_ORIGIN = "https://bff-page.kakao.com";
 const BUNDLED_INDEX_FILE = "file_index.json";
+const WEB_STAT_PLATFORMS = ["네이버", "카카오", "노벨피아"];
 
 export function toSearchEntry(raw, source, fallbackPath) {
   if (typeof raw === "string") {
@@ -759,11 +766,8 @@ async function handleWebStats(request, sendResponse) {
   if (!queryKey) {
     sendResponse({
       query: queryInfo,
-      results: [
-        makeWebStatResult("네이버", "skipped", { message: "검색 제목 없음" }),
-        makeWebStatResult("카카오", "skipped", { message: "검색 제목 없음" }),
-        makeWebStatResult("노벨피아", "skipped", { message: "검색 제목 없음" }),
-      ],
+      results: WEB_STAT_PLATFORMS.map((platform) =>
+        makeWebStatResult(platform, "skipped", { message: "검색 제목 없음" })),
     });
     return;
   }
@@ -775,32 +779,51 @@ async function handleWebStats(request, sendResponse) {
   });
 }
 
-async function getWebStatsResults(queryKey, title) {
-  const now = Date.now();
-  const cached = webStatsCache.get(queryKey);
+async function handleWebStatPlatform(request, sendResponse) {
+  const platform = request.platform;
+  if (!WEB_STAT_PLATFORMS.includes(platform)) {
+    sendResponse({ result: makeWebStatResult(String(platform || ""), "error") });
+    return;
+  }
+  const queryInfo = buildWebStatsQueryInfo(request.query || "");
+  const queryKey = normalizeSearchText(queryInfo.title);
+  const result = queryKey
+    ? await getPlatformStatResult(queryKey, queryInfo.title, platform)
+    : makeWebStatResult(platform, "skipped", { message: "검색 제목 없음" });
+  sendResponse({ query: queryInfo, result });
+}
 
-  if (cached && cached.results && now - cached.timestamp < WEB_STATS_CACHE_TTL) {
-    return cached.results;
+function getWebStatsResults(queryKey, title) {
+  return Promise.all(WEB_STAT_PLATFORMS.map((platform) =>
+    getPlatformStatResult(queryKey, title, platform)));
+}
+
+function getPlatformStatResult(queryKey, title, platform) {
+  const now = Date.now();
+  const cacheKey = `${platform}|${queryKey}`;
+  const cached = webStatsCache.get(cacheKey);
+  const ttl = cached && cached.result && ["error", "timeout"].includes(cached.result.status)
+    ? WEB_STATS_FAILURE_CACHE_TTL : WEB_STATS_CACHE_TTL;
+
+  if (cached && cached.result && now - cached.timestamp < ttl) {
+    return Promise.resolve(cached.result);
   }
   if (cached && cached.promise && now - cached.timestamp < WEB_STATS_CACHE_TTL) {
     return cached.promise;
   }
 
-  const promise = runWebStatsLookups(title);
-  webStatsCache.set(queryKey, { timestamp: now, promise });
-
-  try {
-    const results = await promise;
-    webStatsCache.set(queryKey, { timestamp: Date.now(), results });
-    return results;
-  } catch (error) {
-    webStatsCache.delete(queryKey);
-    return [
-      makeWebStatResult("네이버", "error", { message: "조회 실패" }),
-      makeWebStatResult("카카오", "error", { message: "조회 실패" }),
-      makeWebStatResult("노벨피아", "error", { message: "조회 실패" }),
-    ];
-  }
+  const lookup = {
+    "네이버": (signal) => lookupNaverStats(title, signal),
+    "카카오": (signal) => lookupKakaoStats(title, signal),
+    "노벨피아": (signal) => lookupNovelpiaStats(title, signal),
+  }[platform];
+  const timeout = platform === "카카오" ? KAKAO_FETCH_TIMEOUT : WEB_STATS_FETCH_TIMEOUT;
+  const promise = runPlatformLookup(platform, lookup, timeout).then((result) => {
+    webStatsCache.set(cacheKey, { timestamp: Date.now(), result });
+    return result;
+  });
+  webStatsCache.set(cacheKey, { timestamp: now, promise });
+  return promise;
 }
 
 function makeWebStatResult(platform, status, details = {}) {
@@ -812,14 +835,6 @@ function makeWebStatResult(platform, status, details = {}) {
     title: details.title || "",
     metrics: Array.isArray(details.metrics) ? details.metrics.filter((item) => item && item.value) : [],
   };
-}
-
-async function runWebStatsLookups(title) {
-  return Promise.all([
-    runPlatformLookup("네이버", (signal) => lookupNaverStats(title, signal)),
-    runPlatformLookup("카카오", (signal) => lookupKakaoStats(title, signal), KAKAO_FETCH_TIMEOUT),
-    runPlatformLookup("노벨피아", (signal) => lookupNovelpiaStats(title, signal)),
-  ]);
 }
 
 async function runPlatformLookup(platform, lookup, timeoutMs = WEB_STATS_FETCH_TIMEOUT) {
@@ -1037,7 +1052,7 @@ async function lookupKakaoStats(title, signal) {
 async function lookupKakaoApiCandidates(title, signal) {
   const params = new URLSearchParams({
     keyword: title,
-    category_uid: "0",
+    category_uid: "11",
     is_complete: "false",
     sort_type: "ACCURACY",
     page: "0",

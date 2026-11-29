@@ -187,6 +187,10 @@
   color: #55efc4;
 }
 
+.web-stat-row.status-pending .web-stat-status {
+  color: #fdcb6e;
+}
+
 .web-stat-row.status-not_found .web-stat-status,
 .web-stat-row.status-skipped .web-stat-status {
   color: #b2bec3;
