@@ -75,6 +75,18 @@ SERVICE_DEFINITIONS = (
         ("전체 house 스캔", "normalizer·DB 분석 동기화", "파일 내용은 변경하지 않음"),
     ),
     ServiceDefinition(
+        "general-book-metadata",
+        "service_general_book_metadata",
+        "일반도서 메타데이터 채우기",
+        "하우스 도서의 EPUB 내부 정보와 서점 정보를 확인합니다. 판본이 애매하면 검토 목록에 남깁니다.",
+        "메타데이터",
+        True,
+        "수집 대상 파일",
+        ("하우스 파일 분석", "EPUB 서지·표지", "알라딘·YES24"),
+        ("일반도서 수집 결과·재시도 이력",),
+        ("일반도서 이력이 없는 파일과 재시도 예정 건", "ISBN이 일치하는 판본 자동 연결"),
+    ),
+    ServiceDefinition(
         "platform-update",
         "service_platform_update",
         "플랫폼 DB 업데이트",
@@ -223,6 +235,7 @@ class LibraryServiceRegistry:
         self.handlers: dict[str, Callable] = {
             "folderling": self._run_folderling,
             "scanner": self._run_scanner,
+            "general-book-metadata": self._run_general_book_metadata,
             "platform-update": lambda payload, progress: self._run_platform(
                 "refresh", ("--all",), progress
             ),
@@ -559,6 +572,18 @@ class LibraryServiceRegistry:
                         ready = False
                         blocked_code = "missing_house"
                         blocked_reason = "house 폴더가 없습니다."
+                elif service_id == "general-book-metadata":
+                    from general_book_metadata import preview as general_book_preview
+
+                    target_count, preview = general_book_preview(self.state_db)
+                    if not self.house_dir.is_dir():
+                        ready = False
+                        blocked_code = "missing_house"
+                        blocked_reason = "house 폴더가 없습니다."
+                    elif target_count == 0:
+                        ready = False
+                        blocked_code = "no_targets"
+                        blocked_reason = "현재 수집하거나 재시도할 파일이 없습니다."
                 elif service_id.startswith("platform-") or service_id == "novelpia-auth-retry":
                     if context.get("platform_error"):
                         raise RuntimeError(str(context["platform_error"]))
@@ -685,6 +710,15 @@ class LibraryServiceRegistry:
         if total:
             label += f" {current:,}/{total:,}"
         return current, total, label
+
+    def _run_general_book_metadata(self, payload, progress) -> dict:
+        from general_book_metadata import collect
+
+        result = collect(self.state_db, self.house_dir, progress=progress)
+        counts = result["outcome_counts"]
+        if counts.get("error") or counts.get("stale"):
+            result.update(_job_state="needs_review", _job_message="일반도서 수집 오류를 확인하세요.")
+        return result
 
     def _run_platform(self, command: str, flags: tuple[str, ...], progress) -> dict:
         import run_platform_catalog

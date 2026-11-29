@@ -940,7 +940,7 @@ def test_readonly_review_queue_lists_managed_warning_files(tmp_path):
     queued.write_text("review", encoding="utf-8")
 
     response = app.test_client().get(
-        "/api/review/queue?category=warning&search=확인"
+        "/api/review/queue?category=warning&search=확인&audience=all"
     )
 
     assert response.status_code == 200
@@ -1039,6 +1039,7 @@ def test_service_catalog_exposes_readiness_and_fixed_scopes(tmp_path):
     assert [item["id"] for item in services] == [
         "folderling",
         "scanner",
+        "general-book-metadata",
         "platform-update",
         "platform-retry",
         "platform-refresh",
@@ -2559,6 +2560,91 @@ def test_server_keeps_query_only_normal_connection_for_wal_sidecars(
     finally:
         keeper.close()
     assert events == ["writer_open", "writer_close"]
+
+
+def test_disconnected_wal_preserves_committed_rows_and_blocks_new_jobs(tmp_path):
+    from tools.recover_library_wal import verify_checkpoint
+
+    state_db = tmp_path / "state.sqlite3"
+    decision_store.initialize_state_db(state_db).close()
+    app = create_app(
+        state_db=state_db,
+        house_dir=tmp_path / "house",
+        temp_dir=tmp_path / "temp",
+        index_path=tmp_path / "index.json",
+        runtime_dir=tmp_path / "runtime",
+        frontend_dist=tmp_path / "dist",
+    )
+    keeper = app.extensions["library_state_db_readonly_keeper"]
+    recovery = app.extensions["library_wal_recovery"]
+    runner = app.extensions["library_job_runner"]
+    client = app.test_client()
+    try:
+        assert client.get("/health").status_code == 200
+        writer = decision_store.connect_state_db(state_db)
+        try:
+            with decision_store.transaction(writer):
+                writer.execute("INSERT INTO settings(key,value) VALUES ('test_wal_recovery','committed')")
+        finally:
+            writer.close()
+        detached = Path(str(state_db) + "-wal")
+        assert detached.stat().st_size > 0
+        detached.unlink()
+
+        response = client.get("/health")
+        assert response.status_code == 503
+        assert response.headers["Cache-Control"] == "no-store"
+        assert response.get_json()["recovery"] == {"code": "wal_disconnected", "backup": "pending"}
+        assert client.get("/api/review/queue").status_code == 503
+        assert client.get("/api/jobs").status_code == 200
+        assert client.post("/api/services/folderling/start", json={}).status_code == 503
+        queued = runner.store.create("fixture", {})
+        recovery.save_if_idle()
+        assert client.get("/health").get_json()["recovery"]["backup"] == "pending"
+        assert client.post(f"/api/jobs/{queued['job_id']}/cancel").status_code == 200
+
+        thread = threading.Thread(target=recovery.save_if_idle)
+        thread.start()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        incident = client.get("/health").get_json()["recovery"]
+        assert incident["backup"] == "ready"
+        assert incident["doctor_issue_count"] == 0
+        directory = state_db.parent / "wal-recovery" / incident["recovery_id"]
+        receipt = json.loads((directory / "recovery.json").read_text())
+        snapshot = directory / receipt["snapshot"]
+        assert snapshot.stat().st_mode & 0o777 == 0o600
+        copy = decision_store.connect_state_db_readonly(snapshot)
+        try:
+            assert copy.execute("SELECT value FROM settings WHERE key='test_wal_recovery'").fetchone()[0] == "committed"
+        finally:
+            copy.close()
+        recovery.save_if_idle()
+        assert len(list(directory.parent.iterdir())) == 1
+    finally:
+        keeper.close()
+        runner.shutdown()
+    verify_checkpoint(state_db, snapshot)
+
+
+def test_server_explicitly_closes_wal_keeper_on_serving_exit(tmp_path, monkeypatch):
+    import waitress
+
+    db = tmp_path / "state.sqlite3"
+    decision_store.initialize_state_db(db).close()
+    keepers = []
+
+    def serve(app, **kwargs):
+        keepers.append(app.extensions["library_state_db_readonly_keeper"])
+        assert keepers[0].execute("PRAGMA query_only").fetchone()[0] == 1
+
+    monkeypatch.setattr(waitress, "serve", serve)
+    assert library_server.main([
+        "--state-db", str(db), "--runtime-dir", str(tmp_path / "runtime"),
+        "--house", str(tmp_path / "house"), "--temp", str(tmp_path / "temp"),
+    ]) == 0
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        keepers[0].execute("SELECT 1")
 
 
 def test_readonly_connection_retries_a_transient_open_failure(tmp_path, monkeypatch):

@@ -1,0 +1,21 @@
+.general-book-review { margin-bottom: 16px; }
+.general-book-review .toolbar { margin-bottom: 16px; }
+.general-book-review .toolbar label { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+.general-book-row { padding: 16px 0; border-top: 1px solid var(--line); }
+.general-book-row-heading { display: flex; align-items: start; justify-content: space-between; gap: 16px; }
+.general-book-row h3, .general-book-row h4 { margin: 0 0 8px; }
+.general-book-row small, .general-book-reason { color: var(--muted); }
+.general-book-current, .general-book-candidates { margin-top: 16px; }
+.general-book-candidate { padding: 12px; margin-top: 8px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-low); }
+.general-book-rank { display: block; margin-bottom: 9px; color: var(--blue); font-weight: 700; }
+.general-book-details { display: flex; gap: 14px; min-width: 0; }
+.general-book-details img { width: 76px; height: 108px; object-fit: contain; background: var(--panel-2); }
+.general-book-details dl { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 8px 0; }
+.general-book-details dl div { display: flex; gap: 5px; }
+.general-book-details dt { color: var(--muted); }
+.general-book-details dd { margin: 0; overflow-wrap: anywhere; }
+.general-book-details a { color: var(--link); }
+.general-book-candidate > button { margin-top: 10px; }
+.general-book-notice { color: var(--success-text); }
+.general-book-error { color: var(--danger-text); }
+.general-book-pagination { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 16px; }

@@ -6,6 +6,7 @@ import argparse
 import ipaddress
 import json
 import os
+import signal
 import sqlite3
 import sys
 import threading
@@ -18,6 +19,7 @@ from urllib.parse import urlsplit
 from flask import Flask, jsonify, request, send_file, send_from_directory
 
 import decision_store
+import general_book_metadata
 from build_info import resolve_build_info
 from library_catalog import catalog_listing, review_queue_listing
 from library_appearance import (
@@ -39,11 +41,13 @@ from library_explorer import (
 )
 from library_jobs import JobActiveError, JobNeedsReview, JobRunner, JobStore
 from library_organize import (
+    apply_confirmed_title_corrections,
     apply_folder_quarantine,
     apply_file_relocate,
     apply_managed_folder_create,
     apply_managed_folder_adopt,
     apply_managed_folder_relocate,
+    confirmed_title_corrections_preview,
     file_relocate_preview,
     folder_quarantine_preview,
     managed_folder_preview,
@@ -73,6 +77,7 @@ from library_review import (
     VolumeGroupProvider,
 )
 from library_services import LibraryServiceRegistry, ServiceBlocked
+from library_wal_recovery import WalRecovery
 from library_work_management import (
     alias_preview,
     alias_retire_preview,
@@ -534,8 +539,9 @@ def _open_state_db_readonly_keeper(state_db: Path):
     normal opener itself alive with ``PRAGMA query_only`` so request-scoped
     ``mode=ro`` connections remain reliable without granting this keeper writes.
     """
-    keeper = decision_store.connect_state_db(state_db)
+    keeper = decision_store.connect_state_db(state_db, check_same_thread=False)
     keeper.execute("PRAGMA query_only = ON")
+    keeper.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
     return keeper
 
 
@@ -599,9 +605,10 @@ def dashboard_snapshot(config: LibraryServerConfig, runner: JobRunner) -> dict:
             """
         ).fetchone()[0]
         catalog_titles = conn.execute("SELECT COUNT(*) FROM catalog_titles").fetchone()[0]
-        pending_reviews = conn.execute(
-            "SELECT COUNT(*) FROM review_items WHERE state IN ('pending', 'deferred')"
-        ).fetchone()[0]
+        from review_routing import get_review_route
+        pending_reviews = sum(get_review_route(conn, row) == "human" for row in conn.execute(
+            "SELECT * FROM review_items WHERE state IN ('pending', 'deferred')"
+        ).fetchall())
         no_ok_titles = conn.execute(
             """
             SELECT COUNT(DISTINCT fa.core_title)
@@ -645,12 +652,12 @@ def dashboard_snapshot(config: LibraryServerConfig, runner: JobRunner) -> dict:
             "href": "/services/folderling",
             "severity": "action",
         })
-    if warning_files or pending_reviews:
+    if pending_reviews:
         next_actions.append({
             "code": "review_queue",
-            "label": f"검토 큐 {warning_files + pending_reviews:,}건",
-            "detail": "카탈로그 파일 탭에서 열린 관계 검토를 확인합니다.",
-            "href": "/catalog?tab=files&source=review",
+            "label": f"사람 검토 {pending_reviews:,}건",
+            "detail": "열린 사람 검토 관계를 확인합니다.",
+            "href": "/review/queue",
             "severity": "warning",
         })
     if no_ok_titles:
@@ -741,6 +748,7 @@ def create_app(
         _open_state_db_readonly_keeper(config.state_db)
         if config.state_db.is_file() else None
     )
+    wal_recovery = WalRecovery(config.state_db, readonly_keeper, store, config.house_dir, config.temp_dir)
     runner = JobRunner(store)
     registry = ReviewProviderRegistry()
     title_provider = TitleCorrectionProvider(
@@ -854,10 +862,23 @@ def create_app(
             file_id=payload["file_id"],
             target_directory=payload["target_directory"],
             new_name=payload.get("new_name"),
+            confirmed_title=payload.get("confirmed_title"),
+            confirmed_author=payload.get("confirmed_author"),
             confirm_count=payload["confirm_count"],
             confirm_plan_sha256=payload["confirm_plan_sha256"],
             progress=lambda current, total, name: progress(
                 current, total, f"파일 정리 {current:,}/{total:,}: {name}"
+            ),
+        )
+
+    def apply_confirmed_title_corrections_job(payload, progress):
+        return apply_confirmed_title_corrections(
+            config.state_db, house_dir=config.house_dir, temp_dir=config.temp_dir,
+            index_path=config.index_path, changes=payload["changes"],
+            confirm_count=payload["confirm_count"],
+            confirm_plan_sha256=payload["confirm_plan_sha256"],
+            progress=lambda current, total, name: progress(
+                current, total, f"제목 교정 {current:,}/{total:,}: {name}"
             ),
         )
 
@@ -1001,6 +1022,7 @@ def create_app(
         "management_restore": apply_restore_job,
         "management_purge": apply_purge_job,
         "management_file_relocate": apply_file_relocate_job,
+        "management_confirmed_title_corrections": apply_confirmed_title_corrections_job,
         "management_folder_create": apply_managed_folder_create_job,
         "management_folder_relocate": apply_managed_folder_relocate_job,
         "management_folder_adopt": apply_managed_folder_adopt_job,
@@ -1026,6 +1048,7 @@ def create_app(
     app = Flask(__name__)
     app.config["library_server_config"] = config
     app.extensions["library_state_db_readonly_keeper"] = readonly_keeper
+    app.extensions["library_wal_recovery"] = wal_recovery
     app.extensions["library_review_registry"] = registry
     app.extensions["library_volume_provider"] = volume_provider
     app.extensions["library_job_runner"] = runner
@@ -1061,6 +1084,15 @@ def create_app(
                         "message": "다른 Origin에서는 도서 관리 API를 호출할 수 없습니다.",
                     },
                 }), 403
+        # The job store is separate from SQLite and remains available to drain
+        # or inspect work while requests against the database are suspended.
+        if request.path != "/api/jobs" and not request.path.startswith("/api/jobs/"):
+            incident = wal_recovery.status()
+            if incident:
+                return jsonify({"ok": False, "error": {
+                    "code": incident["code"],
+                    "message": "DB 연결 장애가 발생했습니다. 화면 상단에서 복구 상태를 확인하세요.",
+                }}), 503
         return None
 
     @app.after_request
@@ -1068,7 +1100,7 @@ def create_app(
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
         response.headers.setdefault("Referrer-Policy", "same-origin")
-        if request.path.startswith("/api/"):
+        if request.path.startswith("/api/") or request.path == "/health":
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -1107,6 +1139,13 @@ def create_app(
 
     @app.get("/health")
     def health():
+        incident = wal_recovery.status()
+        if incident:
+            return jsonify({
+                "ok": False, "version": SERVER_VERSION, **build_info,
+                "state_db": str(config.state_db), "database": "unavailable",
+                "recovery": incident,
+            }), 503
         if not config.state_db.is_file():
             return jsonify({
                 "ok": False,
@@ -1338,6 +1377,12 @@ def create_app(
             file_id=str(body.get("file_id") or ""),
             target_directory=str(body.get("target_directory") or ""),
             new_name=(str(body["new_name"]) if body.get("new_name") else None),
+            confirmed_title=(
+                str(body["confirmed_title"]) if body.get("confirmed_title") is not None else None
+            ),
+            confirmed_author=(
+                str(body["confirmed_author"]) if body.get("confirmed_author") is not None else None
+            ),
         )})
 
     @app.post("/api/management/files/relocate/apply")
@@ -1347,8 +1392,48 @@ def create_app(
             "file_id": str(body.get("file_id") or ""),
             "target_directory": str(body.get("target_directory") or ""),
             "new_name": str(body["new_name"]) if body.get("new_name") else None,
+            "confirmed_title": (
+                str(body["confirmed_title"]) if body.get("confirmed_title") is not None else None
+            ),
+            "confirmed_author": (
+                str(body["confirmed_author"]) if body.get("confirmed_author") is not None else None
+            ),
             "confirm_count": int(body.get("confirm_count", -1)),
             "confirm_plan_sha256": str(body.get("confirm_plan_sha256") or ""),
+        })
+        return jsonify({"ok": True, "data": record}), 202
+
+    @app.post("/api/management/files/title-correction/preview")
+    def management_confirmed_title_corrections_preview():
+        changes = _json_body().get("changes")
+        if not isinstance(changes, list):
+            raise ValueError("changes 배열이 필요합니다")
+        return jsonify({"ok": True, "data": confirmed_title_corrections_preview(
+            config.state_db, house_dir=config.house_dir, changes=changes
+        )})
+
+    @app.post("/api/management/files/title-correction/apply")
+    def management_confirmed_title_corrections_apply():
+        body = _json_body()
+        changes = body.get("changes")
+        if not isinstance(changes, list):
+            raise ValueError("changes 배열이 필요합니다")
+        plan = confirmed_title_corrections_preview(
+            config.state_db, house_dir=config.house_dir, changes=changes
+        )
+        confirm_count = int(body.get("confirm_count", -1))
+        confirm_sha = str(body.get("confirm_plan_sha256") or "")
+        if not plan["apply_available"] or (
+            confirm_count != plan["item_count"] or confirm_sha != plan["plan_sha256"]
+        ):
+            return jsonify({
+                "ok": False, "error": {"code": "plan_blocked_or_stale",
+                                       "message": "제목 교정 계획을 다시 확인하세요"},
+                "data": plan,
+            }), 409
+        record = runner.enqueue("management_confirmed_title_corrections", {
+            "changes": changes, "confirm_count": confirm_count,
+            "confirm_plan_sha256": confirm_sha,
         })
         return jsonify({"ok": True, "data": record}), 202
 
@@ -1647,6 +1732,34 @@ def create_app(
     def service_detail(service_id):
         return jsonify({"ok": True, "data": services.descriptor(service_id)})
 
+    @app.get("/api/general-books")
+    def general_books():
+        return jsonify({"ok": True, "data": general_book_metadata.listing(
+            config.state_db, status=request.args.get("status", "review"),
+            search=request.args.get("search", ""), cursor=request.args.get("cursor"),
+            limit=request.args.get("limit", 12, type=int),
+        )})
+
+    @app.post("/api/general-books/review")
+    @app.post("/api/general-books/recheck")
+    def general_book_review():
+        body = _json_body()
+        file_id = str(body.get("file_id") or "")
+        review_token = str(body.get("review_token") or "")
+        confirming = request.path.endswith("/review")
+        candidate_id = str(body.get("candidate_id") or "") if confirming else None
+        if not file_id or not review_token or (confirming and not candidate_id):
+            raise ValueError("검토 대상과 확인 값을 입력하세요.")
+        return jsonify({"ok": True, "data": general_book_metadata.apply_review(
+            config.state_db, config.house_dir, file_id=file_id,
+            review_token=review_token, candidate_id=candidate_id,
+        )})
+
+    @app.get("/api/general-books/<file_id>/cover")
+    def general_book_cover(file_id):
+        data, mimetype = general_book_metadata.cover(config.state_db, config.house_dir, file_id)
+        return send_file(BytesIO(data), mimetype=mimetype)
+
     @app.get("/api/catalog")
     def catalog():
         return jsonify({
@@ -1670,6 +1783,7 @@ def create_app(
                 search=request.args.get("search", ""),
                 category=request.args.get("category", "all"),
                 physical=request.args.get("physical", "all"),
+                audience=request.args.get("audience", "human"),
                 limit=request.args.get("limit", 100, type=int),
             ),
         })
@@ -1976,15 +2090,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         name="volume-list-prewarm",
         daemon=True,
     ).start()
-    if args.server == "flask":
-        app.run(host=args.host, port=args.port, threaded=True, use_reloader=False)
-    else:
-        try:
-            from waitress import serve
-        except ImportError:
-            print("waitress가 없습니다. pip install -r requirements.txt를 실행하세요.", file=sys.stderr)
-            return 2
-        serve(app, host=args.host, port=args.port, threads=8, channel_timeout=120)
+
+    stop_wal_monitor = threading.Event()
+
+    def save_wal_recovery_snapshots() -> None:
+        recovery = app.extensions["library_wal_recovery"]
+        while not stop_wal_monitor.wait(5):
+            recovery.save_if_idle()
+
+    def terminate(_signum, _frame) -> None:
+        raise SystemExit(0)
+
+    previous_sigterm = signal.signal(signal.SIGTERM, terminate)
+    monitor = threading.Thread(target=save_wal_recovery_snapshots, name="library-wal-recovery", daemon=True)
+    monitor.start()
+    try:
+        if args.server == "flask":
+            app.run(host=args.host, port=args.port, threaded=True, use_reloader=False)
+        else:
+            try:
+                from waitress import serve
+            except ImportError:
+                print("waitress가 없습니다. pip install -r requirements.txt를 실행하세요.", file=sys.stderr)
+                return 2
+            serve(app, host=args.host, port=args.port, threads=8, channel_timeout=120)
+    finally:
+        stop_wal_monitor.set()
+        monitor.join()
+        keeper = app.extensions["library_state_db_readonly_keeper"]
+        if keeper is not None:
+            keeper.close()
+        signal.signal(signal.SIGTERM, previous_sigterm)
     return 0
 
 

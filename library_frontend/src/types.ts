@@ -286,6 +286,8 @@ export interface CatalogPlatform {
   platform: "series" | "kakao" | "novelpia";
   status: PlatformStatus;
   remote_title?: string | null;
+  remote_author?: string | null;
+  synopsis?: string | null;
   remote_url?: string | null;
   download_count?: number | null;
   view_count?: number | null;
@@ -302,6 +304,21 @@ export interface CatalogPlatform {
   error_message?: string | null;
 }
 
+export interface GeneralBookInfo {
+  title?: string;
+  author?: string;
+  translator?: string;
+  publisher?: string;
+  isbn?: string;
+  cover_url?: string;
+  classification?: string[];
+  description?: string;
+  source?: string;
+  url?: string;
+  format?: string;
+  kdc?: string;
+}
+
 export interface CatalogFile {
   file_id: string;
   name: string;
@@ -311,6 +328,7 @@ export interface CatalogFile {
   effective_max: number;
   unit: string;
   complete: boolean;
+  general_book_metadata?: GeneralBookInfo | null;
 }
 
 export interface CatalogItem {
@@ -929,6 +947,7 @@ export interface ReviewQueueItem {
   category: string;
   state: string;
   physical_state: "relation_only" | "quarantined" | "queue_missing";
+  route: "human" | "ai_followup" | "preserve" | "resolved" | "unclassified";
   review_id?: number;
   candidate_path?: string | null;
   reference_path?: string | null;
@@ -944,6 +963,8 @@ export interface ReviewQueueListing {
   items: ReviewQueueItem[];
   total_visible: number;
   summary: Record<"relation_only" | "quarantined" | "queue_missing", number>;
+  audience: "human" | "ai_followup" | "preserve" | "all";
+  audience_counts: Record<"human" | "ai_followup" | "preserve" | "all", number>;
   limit: number;
   search: string;
   category: string;

@@ -5,6 +5,7 @@ import { ApiError, api, postJson } from "./api";
 import { CatalogExplorer, CatalogTabs, type CatalogTab } from "./Explorer";
 import { folderlingProgress, folderlingSteps } from "./folderlingProgress";
 import { groupFolderlingTimelineEvents } from "./folderlingTimeline";
+import { GeneralBookDetails, GeneralBookMetadata } from "./GeneralBookMetadata";
 import { QuickTitleCorrectionManager } from "./ManagementModals";
 import { SettingsPage } from "./Settings";
 import { WorkManagementModal } from "./WorkManagementModal";
@@ -73,6 +74,72 @@ function StatusBadge({ status }: { status: PlatformStatus }) {
   return <span className={`status status-${status}`}>{statusLabel(status)}</span>;
 }
 
+type DatabaseHealth = {
+  ok: boolean;
+  database: string;
+  recovery?: { code: string; backup: string; doctor_issue_count?: number };
+};
+
+function DatabaseHealthNotice() {
+  const [health, setHealth] = useState<DatabaseHealth>();
+  useEffect(() => {
+    let pending: AbortController | undefined;
+    let disposed = false;
+    async function refresh() {
+      if (document.hidden || pending) return;
+      const request = new AbortController();
+      pending = request;
+      const timeout = window.setTimeout(() => request.abort(), 8_000);
+      try {
+        const response = await fetch("/health", { cache: "no-store", signal: request.signal });
+        const payload = await response.json() as DatabaseHealth;
+        if (!disposed) setHealth(payload);
+      } catch {
+        if (!disposed) setHealth({ ok: false, database: "server_unreachable" });
+      } finally {
+        window.clearTimeout(timeout);
+        pending = undefined;
+      }
+    }
+    void refresh();
+    const interval = window.setInterval(refresh, 15_000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      disposed = true;
+      pending?.abort();
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, []);
+
+  if (!health || health.ok) return null;
+  const recovery = health.recovery;
+  const backupReady = recovery?.code === "wal_disconnected" &&
+    recovery.backup === "ready" && recovery.doctor_issue_count === 0;
+  let title = "도서 DB에 연결할 수 없습니다";
+  let message = "컨트롤서버의 도서 관리 상태와 로그를 확인하세요.";
+  if (recovery?.code === "wal_disconnected") {
+    title = "도서 DB의 WAL 연결이 끊겼습니다";
+    if (backupReady) {
+      message = "복구용 백업을 확인했습니다. 프로젝트 폴더에서 아래 명령을 실행하면 컨트롤서버로 복구합니다.";
+    } else if (recovery.backup === "failed" || recovery.backup === "ready") {
+      message = "복구용 백업에 추가 확인이 필요합니다. 서버를 끄기 전에 도서 관리 로그를 확인하세요.";
+    } else {
+      message = "복구용 백업을 준비 중입니다. 백업이 준비될 때까지 서버를 켜 두세요.";
+    }
+  } else if (health.database === "maintenance") {
+    title = "도서 DB를 점검 중입니다";
+    message = "유지보수가 끝나면 연결 상태를 다시 확인합니다.";
+  } else if (health.database === "server_unreachable") {
+    title = "도서 관리 서버에 연결할 수 없습니다";
+  }
+  return <section className="database-health-notice" role="alert">
+    <strong>{title}</strong>
+    <span>{message}</span>
+    {backupReady && <code>PYTHONPATH=backend .venv/bin/python tools/recover_library_wal.py --apply</code>}
+  </section>;
+}
+
 function Shell() {
   return (
     <div className="shell">
@@ -88,6 +155,7 @@ function Shell() {
           <NavLink to="/" end>대시보드</NavLink>
           <NavLink to="/services">서비스</NavLink>
           <NavLink to="/catalog">카탈로그</NavLink>
+          <NavLink to="/review/queue">검토 큐</NavLink>
           <NavLink to="/review/titles">제목 교정</NavLink>
           <NavLink to="/review/volumes">분권 묶기</NavLink>
           <NavLink to="/jobs">작업 이력</NavLink>
@@ -97,6 +165,7 @@ function Shell() {
         <div className="sidebar-note">로컬 전용 · 실제 변경 전 계획 확인</div>
       </aside>
       <main className="main">
+        <DatabaseHealthNotice />
         <Routes>
           <Route path="/" element={<Dashboard />} />
           <Route path="/services" element={<Services />} />
@@ -104,7 +173,7 @@ function Shell() {
           <Route path="/catalog" element={<Catalog />} />
           <Route path="/review/titles" element={<TitleReview />} />
           <Route path="/review/volumes" element={<VolumeReview />} />
-          <Route path="/review/queue" element={<Navigate to="/catalog?tab=files&source=review" replace />} />
+          <Route path="/review/queue" element={<ReviewQueue />} />
           <Route path="/jobs" element={<Jobs />} />
           <Route path="/jobs/:jobId" element={<JobDetail />} />
           <Route path="/reports/dedup" element={<DedupReports />} />
@@ -205,7 +274,8 @@ function Dashboard() {
                 <strong>{item.label}</strong>
                 <small>{item.target_label} {formatNumber(item.target_count)}개</small>
               </div>
-              <ServiceRunButton service={item} source="dashboard" />
+              <ServiceRunButton service={item} source="dashboard" onGeneralBookFinished={load} />
+              {item.id === "general-book-metadata" && <NavLink className="text-link" to="/services/general-book-metadata#general-book-review">도서 정보 검토 →</NavLink>}
               {!item.ready && <p>{item.blocked_reason}</p>}
             </article>
           ))}
@@ -306,7 +376,13 @@ function WorksCatalog() {
             </tr>
             {isOpen && <tr className="catalog-detail-row"><td colSpan={6}><div className="catalog-detail-grid">
               <section><strong>보유 파일 {item.files.length}개 · 판본 {item.variant_ids.length}개</strong>{item.work_bucket_ids.length > 1 && <div className="catalog-relation-note"><b>여러 work가 같은 제목 행에 표시됨</b>{item.work_bucket_ids.map((workId) => <button className="button secondary" key={workId} onClick={() => setManageWorkId(workId)}>work #{workId} 관리</button>)}</div>}{item.folders.length > 1 && <div className="catalog-relation-note"><b>여러 폴더에 분산</b>{item.folders.map((folder) => <small key={folder}>{folder}</small>)}</div>}{item.files.map((file) => <NavLink className="catalog-file" to={`/catalog?tab=files&search=${encodeURIComponent(file.file_id)}`} key={file.file_id}><b>{file.name}{item.representative_file_ids.includes(file.file_id) ? " · 대표" : ""}</b><small title={file.path}>{file.path}</small></NavLink>)}</section>
-              <section><strong>플랫폼 수집 근거</strong>{(["series", "kakao", "novelpia"] as const).map((platform) => { const value = item.platforms[platform]; const tags = value.tags?.length ? value.tags.map((tag) => `#${tag}`).join(" ") : ""; return <div className="catalog-platform-detail" key={platform}><b>{platformLabels[platform]} · {statusLabel(value.status)}</b><small>{value.remote_title ?? "원문 제목 없음"}</small>{value.genre && <small className="catalog-genre">장르 {value.genre}</small>}{tags && <small className="catalog-tags">{tags}</small>}<small>마지막 시도 {value.last_attempt_at ? new Date(value.last_attempt_at).toLocaleString("ko-KR") : "없음"}</small>{value.genre_collected_at && <small>장르 확인 {new Date(value.genre_collected_at).toLocaleString("ko-KR")}</small>}{value.tags_collected_at && <small>태그 확인 {new Date(value.tags_collected_at).toLocaleString("ko-KR")}</small>}{value.error_message && <small className="blocked">{value.error_message}</small>}</div>; })}</section>
+              <section><strong>플랫폼 수집 근거</strong>{(["series", "kakao", "novelpia"] as const).map((platform) => { const value = item.platforms[platform]; const tags = value.tags?.length ? value.tags.map((tag) => `#${tag}`).join(" ") : ""; return <div className="catalog-platform-detail" key={platform}><b>{platformLabels[platform]} · {statusLabel(value.status)}</b><small>{value.remote_title ?? "원문 제목 없음"}</small>{value.remote_author && <small>작가 {value.remote_author}</small>}{value.genre && <small className="catalog-genre">장르 {value.genre}</small>}{tags && <small className="catalog-tags">{tags}</small>}{value.synopsis && <p className="catalog-synopsis" aria-label="작품 소개글">{value.synopsis}</p>}<small>마지막 시도 {value.last_attempt_at ? new Date(value.last_attempt_at).toLocaleString("ko-KR") : "없음"}</small>{value.genre_collected_at && <small>장르 확인 {new Date(value.genre_collected_at).toLocaleString("ko-KR")}</small>}{value.tags_collected_at && <small>태그 확인 {new Date(value.tags_collected_at).toLocaleString("ko-KR")}</small>}{value.error_message && <small className="blocked">{value.error_message}</small>}</div>; })}</section>
+              {item.files.some((file) => file.general_book_metadata) && <section>
+                <strong>일반도서 정보</strong>
+                {item.files.map((file) => file.general_book_metadata && <div className="catalog-platform-detail" key={file.file_id}>
+                  <small>{file.name}</small><GeneralBookDetails metadata={file.general_book_metadata} />
+                </div>)}
+              </section>}
             </div></td></tr>}
           </Fragment>;
         })}</tbody>
@@ -325,21 +401,25 @@ function ReviewQueue() {
   const search = params.get("search") ?? "";
   const category = params.get("category") ?? "all";
   const physical = params.get("physical") ?? "all";
+  const audience = params.get("audience") ?? "human";
   const load = () => {
-    const query = new URLSearchParams({ search, category, physical, limit: "100" });
+    const query = new URLSearchParams({ search, category, physical, audience, limit: "100" });
     api<ReviewQueueListing>(`/api/review/queue?${query}`).then((value) => { setListing(value); setError(""); }).catch((reason) => setError(reason.message));
   };
-  useEffect(load, [search, category, physical]);
+  useEffect(load, [search, category, physical, audience]);
   const update = (next: Record<string, string>) => {
     const value = new URLSearchParams(params);
     Object.entries(next).forEach(([key, item]) => item ? value.set(key, item) : value.delete(key));
     setParams(value);
   };
   return <>
-    <PageHeader eyebrow="REVIEW EVIDENCE" title="검토 큐·격리 현황" description="DB review와 temp/trash_bin의 관리 파일을 함께 봅니다. 복원·중복 아님·영구 삭제는 1.3.2의 확인형 작업으로 추가됩니다." action={<span className="readonly-pill">READ ONLY</span>} />
+    <PageHeader eyebrow="REVIEW EVIDENCE" title="검토 큐·격리 현황" description="검토 관계와 격리 이력을 확인합니다." action={<span className="readonly-pill">READ ONLY</span>} />
     {error && <div className="inline-error">{error}</div>}
     <div className="toolbar">
       <form className="search-form" onSubmit={(event) => { event.preventDefault(); update({ search: draft.trim() }); }}><input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="파일명·후보 경로 검색" /><button className="button secondary">검색</button></form>
+      <select value={audience} onChange={(event) => update({ audience: event.target.value })}>
+        {([["human", "사람 검토"], ["ai_followup", "AI 후속"], ["preserve", "보존"], ["all", "전체"]] as const).map(([value, label]) => <option key={value} value={value}>{label} {formatNumber(listing?.audience_counts[value] ?? 0)}</option>)}
+      </select>
       <select value={category} onChange={(event) => update({ category: event.target.value })}>
         <option value="all">전체 검토 큐</option><option value="database">DB review</option><option value="warning">warning</option><option value="author_conflicts">작가 충돌</option><option value="suspected_duplicates">중복 의심</option><option value="ordered_body_duplicates">본문 95% 자동 격리</option><option value="exact_quarantine">정확 중복 격리</option><option value="exact_duplicates">legacy 정확 중복</option>
       </select>
@@ -356,7 +436,7 @@ function ReviewQueue() {
       <div className="table-summary"><span>현재 조건 <strong>{formatNumber(listing?.total_visible ?? 0)}</strong>건 · 최대 {formatNumber(listing?.items.length ?? 0)}건 표시</span><span>파일 조작 없음</span></div>
       {!listing ? <Loading /> : listing.items.length ? <div className="review-queue-list">{listing.items.map((item, index) => <article key={`${item.kind}-${item.review_id ?? item.path}-${index}`}>
         <span className={`queue-kind queue-kind-${item.physical_state}`}>{item.physical_state === "relation_only" ? "관계 검토 · 미격리" : item.physical_state === "quarantined" ? "격리됨" : "격리 경로 확인"}</span>
-        <div><strong>{item.name ?? fileBasename(item.candidate_path ?? item.path ?? item.queue_path ?? "검토 항목")}</strong><small>{item.category} · {item.state}</small></div>
+        <div><strong>{item.name ?? fileBasename(item.candidate_path ?? item.path ?? item.queue_path ?? "검토 항목")}</strong><small>{item.category} · {item.state} · {({human: "사람 검토", ai_followup: "AI 후속", preserve: "보존", resolved: "완료", unclassified: "AI 미검토"} as const)[item.route]}</small></div>
         <div className="queue-paths">{item.candidate_path && <small>후보: {item.candidate_path}</small>}{item.reference_path && <small>비교: {item.reference_path}</small>}{item.path && <small>격리: {item.path}</small>}{item.queue_path && <small>큐: {item.queue_path}</small>}</div>
         {item.size !== undefined && <b>{formatBytes(item.size)}</b>}
       </article>)}</div> : <div className="empty">조건에 맞는 검토 항목이 없습니다.</div>}
@@ -364,13 +444,36 @@ function ReviewQueue() {
   </>;
 }
 
-function ServiceRunButton({ service, source }: {
+function ServiceRunButton({ service, source, onGeneralBookFinished }: {
   service: ServiceDescriptor;
   source: "dashboard" | "service_detail";
+  onGeneralBookFinished?: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [jobNotice, setJobNotice] = useState<JobRecord>();
+  const finishedCallback = useRef(onGeneralBookFinished);
+  finishedCallback.current = onGeneralBookFinished;
+  const jobId = jobNotice?.job_id;
+  const pending = service.id === "general-book-metadata" && jobNotice
+    && ["queued", "validating", "running", "verifying"].includes(jobNotice.state);
+  const notice = jobNotice?.state === "succeeded" ? "작업 완료"
+    : jobNotice?.state === "needs_review" ? "결과 확인 필요"
+    : jobNotice?.state === "failed" || jobNotice?.state === "interrupted" ? "작업 중단"
+    : jobNotice?.state === "cancelled" ? "작업 취소" : "작업 시작됨";
+  useEffect(() => {
+    if (service.id !== "general-book-metadata" || !jobId) return;
+    let active = true;
+    const interval = window.setInterval(() => {
+      api<JobRecord>(`/api/jobs/${jobId}`).then((job) => {
+        if (!active || ["queued", "validating", "running", "verifying"].includes(job.state)) return;
+        window.clearInterval(interval);
+        setJobNotice(job);
+        finishedCallback.current?.();
+      }).catch(() => { /* Retry status on the next tick. */ });
+    }, 1500);
+    return () => { active = false; window.clearInterval(interval); };
+  }, [service.id, jobId]);
   const run = async () => {
     setBusy(true);
     setError("");
@@ -386,12 +489,12 @@ function ServiceRunButton({ service, source }: {
   return <div className="service-run-control">
     <button
       className="button primary"
-      disabled={busy || !service.ready}
+      disabled={busy || pending || !service.ready}
       title={service.blocked_reason ?? undefined}
       onClick={run}
     >{busy ? "등록 중…" : "실행"}</button>
     {error && <small className="control-error">{error}</small>}
-    {jobNotice && <small className="control-success">작업 시작됨 · <NavLink to={`/jobs/${jobNotice.job_id}`}>이력 열기</NavLink></small>}
+    {jobNotice && <small className="control-success">{notice} · <NavLink to={`/jobs/${jobNotice.job_id}`}>이력 열기</NavLink></small>}
   </div>;
 }
 
@@ -439,6 +542,7 @@ function ServiceDetail() {
   const { serviceId = "" } = useParams();
   const [service, setService] = useState<ServiceDescriptor>();
   const [error, setError] = useState("");
+  const [collectionRevision, setCollectionRevision] = useState(0);
   const load = () => {
     setError("");
     api<ServiceDescriptor>(`/api/services/${serviceId}`).then(setService).catch((reason) => setError(reason.message));
@@ -451,7 +555,9 @@ function ServiceDetail() {
       eyebrow={`${service.category.toUpperCase()} SERVICE`}
       title={service.label}
       description={service.summary}
-      action={<ServiceRunButton service={service} source="service_detail" />}
+      action={<ServiceRunButton service={service} source="service_detail" onGeneralBookFinished={() => {
+        load(); setCollectionRevision((current) => current + 1);
+      }} />}
     />
     <section className="service-detail-grid">
       <article className="panel service-status-panel">
@@ -468,6 +574,7 @@ function ServiceDetail() {
         <ul>{service.write_scope.map((value) => <li key={value}>{value}</li>)}</ul>
       </article>
     </section>
+    {serviceId === "general-book-metadata" && <GeneralBookMetadata onMutation={load} collectionRevision={collectionRevision} />}
     <section className="panel service-defaults">
       <div className="panel-title"><div><span className="eyebrow">SAFE DEFAULTS</span><h2>이번 버전의 고정 실행 조건</h2></div></div>
       <ul>{service.defaults.map((value) => <li key={value}>{value}</li>)}</ul>
@@ -1343,6 +1450,7 @@ function jobLabel(jobType: string): string {
     management_representative: "대표 파일 변경",
     service_folderling: "Folderling 실제 입고",
     service_scanner: "Scanner / index 갱신",
+    service_general_book_metadata: "일반도서 메타데이터 채우기",
     service_platform_update: "플랫폼 인기 DB 업데이트",
     service_platform_retry: "플랫폼 실패 결과 재검사",
     service_platform_refresh: "기존 인기값 상향 갱신",
