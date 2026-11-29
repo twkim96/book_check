@@ -233,7 +233,8 @@ def _referenced_backup_paths(connection) -> set[str]:
         for row in connection.execute(
             "SELECT value FROM settings WHERE key IN ("
             "'fingerprint_payload_rollback_backup', "
-            "'fingerprint_payload_legacy_evidence_backup'"
+            "'fingerprint_payload_legacy_evidence_backup', "
+            "'quarantine_pipeline_migration_rollback_backup'"
             ")"
         )
         if row[0]
@@ -247,6 +248,7 @@ def _referenced_backup_paths(connection) -> set[str]:
     for pattern in (
         "before_fingerprint_payload_v18_*.sqlite3",
         "before_fingerprint_payload_v19_*.sqlite3",
+        "before_quarantine_pipeline_v20_*.sqlite3",
     ):
         referenced.update(_canonical(path) for path in backup_dir.glob(pattern))
     return referenced

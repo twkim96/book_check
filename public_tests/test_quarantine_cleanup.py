@@ -292,7 +292,135 @@ def test_user_approved_discard_folder_waits_for_the_stage_3_sweep(tmp_path):
     assert folder_op in [e["operation_id"] for e in plan["sweep_deferred"]]
     assert folder_op not in [e["operation_id"] for e in plan["purge"]]
 
-    # Once an AI read confirms it (as the stage-3 sweep will), it is purgeable.
-    confirmed = _assess(tmp_path, state_db, house, temp, {folder_op: "one_copy_ok"})
-    plan, _ = _plan(tmp_path, state_db, house, confirmed["batch_id"], name="plan2.json")
+    # Stage 2 neither lists it for an AI read nor accepts a verdict on it.
+    items = {i["operation_id"]: i for i in quarantine_review.queue_report(state_db)["items"]}
+    assert items[folder_op]["category"] == "sweep_deferred"
+    with pytest.raises(quarantine_review.QuarantineReviewError, match="stage-3 sweep"):
+        _assess(tmp_path, state_db, house, temp, {folder_op: "one_copy_ok"})
+
+    # Once a stage-3 sweep opinion is recorded for the same bytes, it is purgeable.
+    import quarantine_pipeline
+    inv = {r["operation_id"]: r for r in quarantine_review.queue_report(state_db)["inventory"]}[folder_op]
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with decision_store.transaction(conn):
+            sweep = quarantine_pipeline.create_batch(
+                conn, kind="periodic_sweep", tool_version="test", policy_version=quarantine_review.POLICY_VERSION)
+            opinion = quarantine_pipeline.insert_assessment(
+                conn, batch_id=sweep, subject_kind="quarantine_op", operation_id=folder_op,
+                left_file_id=inv["discard_file_id"], right_file_id=inv["current_keep_file_id"],
+                left_raw_sha256=inv["discard_raw_sha256"], right_raw_sha256=inv["current_keep_raw_sha256"],
+                verdict="one_copy_ok", reason="sweep read", policy_version=quarantine_review.POLICY_VERSION,
+                tool_version="test")
+            quarantine_pipeline.transition_item(conn, folder_op, "cleared", reason="ai:one_copy_ok",
+                                                actor="ai_assessment", batch_id=sweep, assessment_id=opinion)
+    finally:
+        conn.close()
+    plan, _ = _plan(tmp_path, state_db, house, result["batch_id"], name="plan2.json", include_cleared=True)
     assert folder_op in [e["operation_id"] for e in plan["purge"]]
+
+
+def test_chained_keeps_and_managed_rejections_are_blocked_in_the_plan(tmp_path):
+    state_db, ids, ops, paths, house, temp = _setup(tmp_path)
+    result = _assess(tmp_path, state_db, house, temp, {
+        ops["chained"]: "one_copy_ok", ops["old_keep"]: "one_copy_ok"})
+    plan, _ = _plan(tmp_path, state_db, house, result["batch_id"])
+
+    blocked = {e["operation_id"]: e["blocked_reasons"] for e in plan["blocked"]}
+    # old_keep is still the keep of the unresolved chained item, even though
+    # chained is itself a purge candidate.
+    assert f"keep_of_unresolved:{ops['chained']}" in blocked[ops["old_keep"]]
+    # chained defers to an inactive recorded keep: the managed purge would refuse it.
+    assert any(r.startswith("preview:") for r in blocked[ops["chained"]])
+    assert [e["operation_id"] for e in plan["purge"]] == [ops["exact"]]
+
+
+def test_auto_clear_that_no_longer_holds_is_not_purged(tmp_path):
+    state_db, ids, ops, paths, house, temp = _setup(tmp_path)
+    result = _assess(tmp_path, state_db, house, temp, {})
+    assert result["auto_cleared"] == [ops["exact"]]
+    Path(paths["keep"]).write_text("보관본이 새 판본으로 바뀜\n", encoding="utf-8")
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with decision_store.transaction(conn):
+            decision_store.reconcile_file_metadata(conn, Path(paths["keep"]), source="house")
+        _ensure_intake_fingerprint(conn, _file_state(conn, ids["keep"]))
+    finally:
+        conn.close()
+    plan, _ = _plan(tmp_path, state_db, house, result["batch_id"])
+    blocked = {e["operation_id"]: e["blocked_reasons"] for e in plan["blocked"]}
+    assert "auto_clear_stale" in blocked[ops["exact"]]
+    assert plan["purge"] == []
+
+
+def test_displaced_copy_starts_cleared_in_the_replacement_commit(tmp_path):
+    state_db, ids, ops, paths, house, temp = _setup(tmp_path)
+    evidence = tmp_path / "audit.json"
+    evidence.write_text("{}", encoding="utf-8")
+    digest = hashlib.sha256(evidence.read_bytes()).hexdigest()
+    result = _assess(tmp_path, state_db, house, temp, {ops["body"]: "keep_direction_wrong"},
+                     extra={ops["body"]: {"evidence_path": str(evidence), "evidence_sha256": digest}})
+    plan, path = _plan(tmp_path, state_db, house, result["batch_id"])
+    summary = _apply(state_db, plan, path, house, temp, tmp_path)
+    assert summary["status"] == "succeeded", summary["error"]
+    displaced = summary["details"]["replaced"][0]["displaced_operation_id"]
+    events = _rows(state_db, "SELECT from_state, to_state, actor, batch_id, assessment_id "
+                             "FROM quarantine_item_events WHERE operation_id = ?", (displaced,))
+    assert [(e["from_state"], e["to_state"], e["actor"]) for e in events] == [(None, "cleared", "user_approval")]
+    assert events[0]["batch_id"] == result["batch_id"] and events[0]["assessment_id"] is None
+    # A later plan never marks it stale against the reversed original opinion.
+    again = _assess(tmp_path, state_db, house, temp, {})
+    later, _ = _plan(tmp_path, state_db, house, again["batch_id"], name="plan-later.json", include_cleared=True)
+    reasons = {e["operation_id"]: e["blocked_reasons"] for e in later["blocked"]}
+    assert "assessment_stale" not in reasons.get(displaced, [])
+
+
+def test_finished_batch_and_in_lock_changes_stop_apply(tmp_path, monkeypatch):
+    state_db, ids, ops, paths, house, temp = _setup(tmp_path)
+    result = _assess(tmp_path, state_db, house, temp, {ops["body"]: "both_preserve_variant"})
+    plan, path = _plan(tmp_path, state_db, house, result["batch_id"])
+    keep_before = Path(paths["keep"]).read_bytes()
+
+    # The keep changes after apply's own pre-check but before the managed lock
+    # runs the restore: the in-lock re-check refuses it.
+    real = quarantine_cleanup.build_plan
+    calls = {"n": 0}
+
+    def changing(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            Path(paths["keep"]).write_text("바뀐 보관본", encoding="utf-8")
+        return real(*args, **kwargs)
+    monkeypatch.setattr(quarantine_cleanup, "build_plan", changing)
+    summary = _apply(state_db, plan, path, house, temp, tmp_path)
+    assert summary["status"] == "failed" and summary["done"]["restored"] == 0
+    assert _state(state_db, ops["body"]) == "restore_planned"
+    assert _rows(state_db, "SELECT COUNT(*) AS n FROM decisions")[0]["n"] == 0
+    Path(paths["keep"]).write_bytes(keep_before)
+    monkeypatch.setattr(quarantine_cleanup, "build_plan", real)
+    # The old plan no longer matches the files (new keep mtime): a fresh plan is required.
+    with pytest.raises(quarantine_review.QuarantineReviewError, match="state changed"):
+        _apply(state_db, plan, path, house, temp, tmp_path)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with decision_store.transaction(conn):
+            decision_store.reconcile_file_metadata(conn, Path(paths["keep"]), source="house")
+        _ensure_intake_fingerprint(conn, _file_state(conn, ids["keep"]))
+    finally:
+        conn.close()
+    plan, path = _plan(tmp_path, state_db, house, result["batch_id"], name="plan-fresh.json")
+    assert [e["operation_id"] for e in plan["restore"]] == [ops["body"]]
+    summary = _apply(state_db, plan, path, house, temp, tmp_path)
+    assert summary["status"] == "succeeded", summary["error"]
+    with pytest.raises(quarantine_review.QuarantineReviewError, match="already finished"):
+        quarantine_cleanup.build_plan(state_db, result["batch_id"], house_dir=house)
+
+
+def test_assess_refuses_a_changed_inventory(tmp_path):
+    state_db, ids, ops, paths, house, temp = _setup(tmp_path)
+    batch = _batch_file(tmp_path, state_db, {ops["body"]: "merge_needed"})
+    payload = json.loads(batch.read_text(encoding="utf-8"))
+    payload["inventory_sha256"] = "0" * 64
+    batch.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(quarantine_review.QuarantineReviewError, match="inventory changed"):
+        quarantine_cleanup.assess(state_db, batch, house_dir=house, temp_dir=temp)

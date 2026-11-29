@@ -34,7 +34,8 @@ from migrate_fingerprint_payloads import (
 )
 from mutation_io import mutation_lock_for_roots
 from project_paths import HOUSE_DIR, STATE_DB, TEMP_DIR
-from state_repository import _migrate_quarantine_pipeline_schema_connection
+import quarantine_pipeline
+from state_repository import QUARANTINE_PIPELINE_MIGRATION_GATE, _migrate_quarantine_pipeline_schema_connection
 from state_schema import QUARANTINE_OPERATION_ACTIONS
 
 SOURCE_SCHEMA = 19
@@ -195,9 +196,8 @@ def build_plan(state_db: Path, *, allow_dirty: bool = False) -> dict:
     state_db = Path(state_db).expanduser().resolve()
     if not state_db.is_file():
         raise FileNotFoundError(state_db)
-    conn = sqlite3.connect(str(state_db), timeout=5)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA query_only = ON")
+    # mode=ro: a planning read never checkpoints or rewrites the WAL.
+    conn = decision_store.connect_state_db_readonly(state_db)
     try:
         return _plan_from_connection(conn, state_db, allow_dirty=allow_dirty)
     finally:
@@ -262,10 +262,11 @@ def _discard_precommit_backup(journal: dict) -> None:
     parent = Path(journal["backup_path"]).parent
     parent.mkdir(parents=True, exist_ok=True)
     for key in ("backup_partial_path", "backup_path"):
-        try:
-            Path(journal[key]).unlink()
-        except FileNotFoundError:
-            continue
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            try:
+                Path(journal[key] + suffix).unlink()
+            except FileNotFoundError:
+                continue
     _fsync_directory(parent)
 
 
@@ -279,6 +280,9 @@ def _settings(conn) -> dict:
 
 def _record_marker(conn, journal: dict) -> None:
     provenance = journal["plan"]["source_provenance"]
+    # Writers stay out from commit until the report is recorded, so the
+    # post-commit verification sees exactly what the migration wrote.
+    _upsert_setting(conn, QUARANTINE_PIPELINE_MIGRATION_GATE, "active")
     for key, value in {
         "id": journal["migration_id"],
         "status": "logical_committed",
@@ -326,6 +330,7 @@ def _mark_reported(state_db: Path, journal: dict, report_sha256: str) -> None:
         _upsert_setting(conn, SETTING_PREFIX + "report_path", journal["report_path"])
         _upsert_setting(conn, SETTING_PREFIX + "report_sha256", report_sha256)
         _upsert_setting(conn, SETTING_PREFIX + "status", "reported")
+        conn.execute("DELETE FROM settings WHERE key = ?", (QUARANTINE_PIPELINE_MIGRATION_GATE,))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -337,7 +342,9 @@ def _mark_reported(state_db: Path, journal: dict, report_sha256: str) -> None:
 def _verify_current(state_db: Path, plan: dict, backfill: dict | None) -> dict:
     conn = decision_store.connect_state_db(state_db)
     try:
-        doctor = decision_store.doctor_issues(conn, verify_files=True, check_integrity=True)
+        doctor = decision_store.doctor_issues(
+            conn, verify_files=True, check_integrity=True, _allow_active_migration_gate=True,
+        )
         if doctor:
             raise RuntimeError(f"post-migration Doctor failed: {doctor[0].get('kind', 'unknown')}")
         if conn.execute("PRAGMA foreign_key_check").fetchall():
@@ -350,6 +357,7 @@ def _verify_current(state_db: Path, plan: dict, backfill: dict | None) -> dict:
         ]
         if changed:
             raise RuntimeError("existing journal rows changed during migration: " + ", ".join(changed))
+        quarantine_pipeline.verify_projection(conn)
         items = int(conn.execute("SELECT COUNT(*) FROM quarantine_items").fetchone()[0])
         evidence = int(conn.execute("SELECT COUNT(*) FROM quarantine_evidence").fetchone()[0])
         if items != counts["quarantine_operation_count"]:
@@ -371,9 +379,8 @@ def _verify_current(state_db: Path, plan: dict, backfill: dict | None) -> dict:
 
 
 def _schema_version(state_db: Path) -> int:
-    probe = sqlite3.connect(str(state_db))
+    probe = decision_store.connect_state_db_readonly(state_db)
     try:
-        probe.execute("PRAGMA query_only = ON")
         return int(probe.execute("PRAGMA user_version").fetchone()[0])
     finally:
         probe.close()

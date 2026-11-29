@@ -24,6 +24,8 @@ import unicodedata
 from mutation_io import inspect_regular_file, opened_regular_file_nofollow
 from text_preview import (
     ORDERED_BODY_MATCH_THRESHOLD_PPM,
+    ORDERED_BODY_MAX_GAP_PPM,
+    ORDERED_BODY_MIN_SOURCE_CHARS,
     _WHITESPACE_RE,
 )
 
@@ -31,7 +33,9 @@ TOOL_VERSION = "quarantine-review-1"
 # Major version gates reuse of recorded AI opinions (see design doc).
 POLICY_VERSION = "quarantine-cleanup-1.0"
 SUPPORTED_SCHEMA_VERSIONS = (19, 20)
-QUARANTINE_ACTIONS = ("user_quarantine", "exact_quarantine")
+QUARANTINE_ACTIONS = ("user_quarantine", "exact_quarantine", "human_quarantine")
+# Items cleared only because they sit in trash_bin/user_approved_discard.
+SWEEP_DEFERRED_REASON = "user_approved_discard_folder"
 DISPOSAL_ACTIONS = {
     "quarantine_purge": "purged",
     "user_quarantine_restore": "restored",
@@ -70,9 +74,8 @@ class QuarantineReviewError(RuntimeError):
 
 
 def policy_major(version):
-    """``quarantine-cleanup-1.0`` -> ``quarantine-cleanup-1``."""
-    head, _, _minor = str(version or "").rpartition(".")
-    return head or str(version or "")
+    """``quarantine-cleanup-1.0`` (or ``-1.0.3``) -> ``quarantine-cleanup-1``."""
+    return str(version or "").partition(".")[0]
 
 
 # ---------------------------------------------------------------- DB access
@@ -151,8 +154,8 @@ class _State:
         self.quarantine_ops = {}
         self.quarantine_ops_by_file = {}
         for row in conn.execute(
-            "SELECT * FROM operations WHERE state = 'committed' AND action IN (?, ?) "
-            "ORDER BY operation_id", QUARANTINE_ACTIONS,
+            f"SELECT * FROM operations WHERE state = 'committed' AND action IN "
+            f"({','.join('?' * len(QUARANTINE_ACTIONS))}) ORDER BY operation_id", QUARANTINE_ACTIONS,
         ):
             row = dict(row)
             self.quarantine_ops[row["operation_id"]] = row
@@ -169,6 +172,14 @@ class _State:
         # names are only physical placement there.
         self.item_states = {}
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        self.commit_evidence = {}
+        if "quarantine_evidence" in tables:
+            self.commit_evidence = {
+                row["operation_id"]: dict(row) for row in conn.execute(
+                    "SELECT * FROM quarantine_evidence WHERE evidence_source = 'commit' "
+                    "AND completeness != 'missing'"
+                )
+            }
         self.assessments = {}
         if "ai_assessments" in tables:
             for row in conn.execute(
@@ -297,7 +308,11 @@ def _file_check(row, fingerprint, *, expected_sha, hash_files, prefix, expected_
         if any(sha != evidence.sha256 for sha in expected):
             reasons.append(f"{prefix}_sha_changed")
         if device_only:
-            result["device_drift"] = {"recorded_dev": row["dev"], "current_dev": info.st_dev}
+            if expected and all(sha == evidence.sha256 for sha in expected):
+                result["device_drift"] = {"recorded_dev": row["dev"], "current_dev": info.st_dev}
+            else:
+                # No recorded SHA proves these are the same bytes.
+                reasons.append(f"{prefix}_identity_changed")
     else:
         if device_only:
             # Without hashing, a device change cannot be told from replacement.
@@ -313,16 +328,54 @@ def _effective_sha(check):
 
 # ---------------------------------------------------------------- evidence
 
-def _sides_by_sha(evidence, left_default, discard_sha, keep_sha):
-    """Return the discard side ('left'/'right') of an evidence record."""
-    for container in (evidence, evidence.get("copy_selection") or {}, evidence.get("copy_selection_diagnostic") or {}):
+def _bind(payload, *, default_side, row_fps, discard_fp_id, keep_fp_id, discard_raw, keep_raw):
+    """Bind one stored record to the current pair: (discard side, verified).
+
+    Returns None for a record about other bytes: any recorded raw-SHA pair
+    that is not exactly the current (discard, keep) bytes in either order
+    marks the record as stale, so it is never used as evidence.
+    """
+    recorded = []
+    for container in (payload, payload.get("copy_selection") or {}, payload.get("copy_selection_diagnostic") or {}):
+        if not isinstance(container, dict):
+            continue
         left, right = container.get("left_raw_sha256"), container.get("right_raw_sha256")
-        if left and right and left != right:
-            if left == discard_sha and right == keep_sha:
+        if left and right:
+            recorded.append((left, right))
+    if recorded and discard_raw and keep_raw:
+        for left, right in recorded:
+            if (left, right) == (discard_raw, keep_raw):
                 return "left", True
-            if right == discard_sha and left == keep_sha:
+            if (left, right) == (keep_raw, discard_raw):
                 return "right", True
-    return left_default, False
+        return None
+    if row_fps and discard_fp_id is not None and keep_fp_id is not None:
+        if tuple(row_fps) == (discard_fp_id, keep_fp_id):
+            return "left", True
+        if tuple(row_fps) == (keep_fp_id, discard_fp_id):
+            return "right", True
+    return default_side, False
+
+
+def _revalidated_side(proof, *, discard_file_id, keep_file_id, discard_raw, keep_raw):
+    """Orientation of ``copy_selection_revalidated`` for the current pair.
+
+    The ordered-body quarantine wrote it for (source → keep) of that move;
+    a later quarantine of the same pair may run the other way.
+    """
+    source_raw, other_raw = proof.get("source_raw_sha256"), proof.get("keep_raw_sha256")
+    if source_raw and other_raw and discard_raw and keep_raw:
+        if (source_raw, other_raw) == (discard_raw, keep_raw):
+            return "left"
+        if (source_raw, other_raw) == (keep_raw, discard_raw):
+            return "right"
+        return None
+    source_id, other_id = proof.get("source_file_id"), proof.get("keep_file_id")
+    if (source_id, other_id) == (discard_file_id, keep_file_id):
+        return "left"
+    if (source_id, other_id) == (keep_file_id, discard_file_id):
+        return "right"
+    return None
 
 
 def _coverage(entry):
@@ -332,21 +385,22 @@ def _coverage(entry):
 
 
 def summarize_evidence(evidence, *, discard_side, source, extra=None):
-    """Normalize one review/pair-cache evidence record to discard→keep terms."""
+    """Normalize one evidence record to discard→keep terms.
+
+    ``discard_side`` must come from ``_bind`` (or be fixed by construction,
+    e.g. a proof computed as (discard, keep)).
+    """
     keep_side = "right" if discard_side == "left" else "left"
-    copy = evidence.get("copy_selection") or evidence.get("copy_selection_diagnostic")
-    copy_discard_side = discard_side
-    revalidated = evidence.get("copy_selection_revalidated")
-    if isinstance(revalidated, dict) and revalidated.get("version"):
-        # Written by the ordered-body quarantine from inspect_ordered_text
-        # (discard, keep): its left side is always the discarded file.
-        copy, copy_discard_side = revalidated, "left"
+    copy, copy_kind = evidence.get("copy_selection"), "selection"
+    if not isinstance(copy, dict):
+        copy, copy_kind = evidence.get("copy_selection_diagnostic"), "diagnostic"
     copy = copy if isinstance(copy, dict) else None
-    copy_keep_side = "right" if copy_discard_side == "left" else "left"
+    if copy is None:
+        copy_kind = None
     forward = reverse = None
     if copy:
-        forward = _coverage(copy.get(f"{copy_discard_side}_to_{copy_keep_side}"))
-        reverse = _coverage(copy.get(f"{copy_keep_side}_to_{copy_discard_side}"))
+        forward = _coverage(copy.get(f"{discard_side}_to_{keep_side}"))
+        reverse = _coverage(copy.get(f"{keep_side}_to_{discard_side}"))
     direction = evidence.get("ordered_body_direction")
     ordered = _coverage(evidence.get("ordered_body_coverage"))
     if ordered and direction in ("left_to_right", "right_to_left"):
@@ -367,7 +421,7 @@ def summarize_evidence(evidence, *, discard_side, source, extra=None):
     for gap in (copy or {}).get("gaps") or ():
         if isinstance(gap, dict):
             gaps.append({
-                **gap, "role": "discard" if gap.get("side") == copy_discard_side else "keep",
+                **gap, "role": "discard" if gap.get("side") == discard_side else "keep",
             })
     summary = {
         "source": source,
@@ -384,20 +438,41 @@ def summarize_evidence(evidence, *, discard_side, source, extra=None):
         "coordinate_mode": (evidence.get("ordered_body_coordinate") or {}).get("mode"),
         "keep_selection_policy": evidence.get("ordered_body_selection_policy"),
         "ordered_body_version": evidence.get("ordered_body_version"),
+        "copy_selection_kind": copy_kind,
+        "copy_selection_status": copy.get("status") if copy else None,
         "copy_selection_version": copy.get("version") if copy else None,
         "copy_selection_action": (copy.get("action") if copy else ("normalized_equal" if normalized_equal else None)),
         "copy_selection_reason": copy.get("reason") if copy else None,
-        "preferred_role": (None if not preferred else "discard" if preferred == copy_discard_side else "keep"),
+        "preferred_role": (None if not preferred else "discard" if preferred == discard_side else "keep"),
         "gaps": gaps,
         "uninspected_material_gaps": (copy or {}).get("uninspected_material_gaps"),
     }
     return summary
 
 
+def _sufficient(coverage):
+    """The ordered-body identity rule (text_preview) on one direction."""
+    if not coverage or (coverage.get("coverage_ppm") or 0) < ORDERED_BODY_MATCH_THRESHOLD_PPM:
+        return False
+    source_chars = coverage.get("source_chars")
+    if source_chars is None:
+        return True  # exact normalized equality or a commit-time proof
+    if source_chars < ORDERED_BODY_MIN_SOURCE_CHARS:
+        return False
+    max_gap = coverage.get("max_unmatched_chars")
+    return max_gap is None or max_gap <= max(2_048, source_chars * ORDERED_BODY_MAX_GAP_PPM // 1_000_000)
+
+
 def _bidirectional(summary):
-    def ok(cov):
-        return bool(cov) and (cov.get("coverage_ppm") or 0) >= ORDERED_BODY_MATCH_THRESHOLD_PPM
-    return ok(summary.get("forward_coverage")) and ok(summary.get("reverse_coverage"))
+    return _sufficient(summary.get("forward_coverage")) and _sufficient(summary.get("reverse_coverage"))
+
+
+def _valid_copy_selection(summary):
+    return bool(summary.get("normalized_equal")) or (
+        summary.get("copy_selection_version") is not None
+        and summary.get("copy_selection_kind") == "selection"
+        and summary.get("copy_selection_status") in (None, "compared")
+    )
 
 
 def _evidence_reasons(evidence):
@@ -414,6 +489,11 @@ def _evidence_reasons(evidence):
         else:
             reasons.append("coverage_missing")
     action = evidence.get("copy_selection_action")
+    if evidence.get("copy_selection_kind") == "diagnostic":
+        # A diagnostic is recorded when identity was NOT established.
+        reasons.append("copy_selection_diagnostic_only")
+    elif evidence.get("copy_selection_status") not in (None, "compared"):
+        reasons.append("copy_selection_uncompared")
     if action is None:
         reasons.append("copy_selection_missing")
     elif action not in AUTO_COPY_ACTIONS:
@@ -422,7 +502,7 @@ def _evidence_reasons(evidence):
         reasons.append("copy_selection_prefers_discard")
     if evidence.get("source") == "pair_cache" and len(evidence.get("pair_cache_versions") or ()) > 1:
         reasons.append("evidence_version_ambiguous")
-    if evidence.get("side_by_sha") is False and not evidence.get("normalized_equal"):
+    if evidence.get("side_by_sha") is not True:
         reasons.append("evidence_side_unverified")
     return reasons
 
@@ -452,14 +532,97 @@ def _compute_copy_evidence(discard, keep):
 
 def _evidence_rank(summary):
     return (
-        summary.get("copy_selection_version") is not None or summary.get("normalized_equal"),
+        summary.get("side_by_sha") is True,
+        _valid_copy_selection(summary),
         _bidirectional(summary),
         summary.get("forward_coverage") is not None,
         summary.get("reverse_coverage") is not None,
+        summary.get("source") == "commit",
         summary.get("against") == "recorded_keep",
         summary.get("source") == "review_items",
         summary.get("review_id") or 0,
     )
+
+
+def summary_from_evidence_row(row):
+    """A schema-20 commit-time evidence row as a ranked candidate."""
+    def coverage(ppm, gap):
+        return None if ppm is None else {"coverage_ppm": ppm, "max_unmatched_chars": gap}
+    try:
+        gaps = json.loads(row["gaps_json"]) if row["gaps_json"] else []
+    except (TypeError, ValueError):
+        gaps = []
+    action = row["copy_selection_action"]
+    return {
+        "source": "commit", "machine_record": True, "side_by_sha": True, "against": "recorded_keep",
+        "keep_file_id": row["keep_file_id"], "classification": row["classification"],
+        "forward_coverage": coverage(row["forward_coverage_ppm"], row["forward_max_gap_chars"]),
+        "reverse_coverage": coverage(row["reverse_coverage_ppm"], row["reverse_max_gap_chars"]),
+        "normalized_equal": action == "normalized_equal",
+        "coordinate_mode": row["coordinate_mode"], "keep_selection_policy": row["keep_selection_policy"],
+        "ordered_body_version": row["pair_policy_version"],
+        "copy_selection_kind": "selection" if row["copy_selection_version"] else None,
+        "copy_selection_status": None,
+        "copy_selection_version": row["copy_selection_version"], "copy_selection_action": action,
+        "copy_selection_reason": None, "preferred_role": row["copy_selection_preferred_role"],
+        "gaps": gaps if isinstance(gaps, list) else [], "uninspected_material_gaps": None,
+        "evidence_sha256": row["evidence_sha256"],
+    }
+
+
+def pair_candidates(review_rows, cache_rows, *, discard_file_id, discard_fp_id, discard_raw,
+                    keep_file_id, keep_fp_id, keep_raw, target):
+    """Every usable evidence candidate of one (discard, keep) pair.
+
+    Records about other bytes are dropped; ``copy_selection_revalidated``
+    is oriented by its own file IDs/SHAs and only used when it matches.
+    """
+    candidates = []
+    pair = dict(discard_file_id=discard_file_id, keep_file_id=keep_file_id,
+                discard_raw=discard_raw, keep_raw=keep_raw)
+    for row in review_rows:
+        payload = _json(row["evidence_json"])
+        if not payload:
+            continue
+        base = {"review_id": row["review_id"], "review_state": row["state"],
+                "classification": row["classification"], "against": target, "keep_file_id": keep_file_id}
+        proof = payload.get("copy_selection_revalidated")
+        if isinstance(proof, dict) and proof.get("version"):
+            side = _revalidated_side(proof, **pair)
+            if side is not None:
+                candidates.append(summarize_evidence(
+                    {"copy_selection": proof, "classification": payload.get("classification")},
+                    discard_side=side, source="review_items",
+                    extra={**base, "side_by_sha": True, "revalidated": True}))
+        record = {k: v for k, v in payload.items() if k != "copy_selection_revalidated"}
+        if not record:
+            continue
+        default = "left" if row["candidate_file_id"] == discard_file_id else "right"
+        # Stored as (candidate, reference) = (payload left, payload right).
+        row_fps = (row.get("left_fingerprint_id"), row.get("right_fingerprint_id"))
+        bound = _bind(record, default_side=default, row_fps=row_fps if all(row_fps) else None,
+                      discard_fp_id=discard_fp_id, keep_fp_id=keep_fp_id,
+                      discard_raw=discard_raw, keep_raw=keep_raw)
+        if bound is None:
+            continue
+        side, verified = bound
+        candidates.append(summarize_evidence(record, discard_side=side, source="review_items",
+                                             extra={**base, "side_by_sha": verified}))
+    for row in cache_rows:
+        payload = _json(row["evidence_json"])
+        row_fps = (row["left_fingerprint_id"], row["right_fingerprint_id"])
+        default = "left" if row["left_fingerprint_id"] == discard_fp_id else "right"
+        bound = _bind(payload, default_side=default, row_fps=row_fps, discard_fp_id=discard_fp_id,
+                      keep_fp_id=keep_fp_id, discard_raw=discard_raw, keep_raw=keep_raw)
+        if bound is None:
+            continue
+        side, verified = bound
+        candidates.append(summarize_evidence(payload, discard_side=side, source="pair_cache", extra={
+            "classification": row["classification"], "auditor_version": row["auditor_version"],
+            "configuration_hash": row["configuration_hash"], "completed": bool(row["completed"]),
+            "side_by_sha": verified, "against": target, "keep_file_id": keep_file_id,
+        }))
+    return candidates
 
 
 def operation_pair_evidence(conn, op, *, keep_raw_sha256):
@@ -473,33 +636,20 @@ def operation_pair_evidence(conn, op, *, keep_raw_sha256):
         "SELECT raw_sha256 FROM fingerprints WHERE fingerprint_id = ?",
         (op["expected_fingerprint_id"],),
     ).fetchone()
-    discard_raw = discard_fp[0] if discard_fp else op.get("source_sha256")
-    candidates = []
-    for row in conn.execute(
-        "SELECT review_id, candidate_file_id, reference_file_id, classification, state, evidence_json "
-        "FROM review_items WHERE (candidate_file_id = ? AND reference_file_id = ?) "
+    discard_raw = (discard_fp[0] if discard_fp else None) or op.get("source_sha256")
+    review_rows = [dict(r) for r in conn.execute(
+        "SELECT review_id, candidate_file_id, reference_file_id, left_fingerprint_id, right_fingerprint_id, "
+        "classification, state, evidence_json FROM review_items "
+        "WHERE (candidate_file_id = ? AND reference_file_id = ?) "
         "OR (candidate_file_id = ? AND reference_file_id = ?)",
         (op["file_id"], op["keep_file_id"], op["keep_file_id"], op["file_id"]),
-    ):
-        payload = _json(row["evidence_json"])
-        if not payload:
-            continue
-        default = "left" if row["candidate_file_id"] == op["file_id"] else "right"
-        side, by_sha = _sides_by_sha(payload, default, discard_raw, keep_raw_sha256)
-        candidates.append(summarize_evidence(payload, discard_side=side, source="review_items", extra={
-            "review_id": row["review_id"], "review_state": row["state"],
-            "classification": row["classification"], "side_by_sha": by_sha,
-            "against": "recorded_keep",
-        }))
-    for row in _pair_cache_rows(conn, op["expected_fingerprint_id"], op.get("expected_keep_fingerprint_id")):
-        payload = _json(row["evidence_json"])
-        default = "left" if row["left_fingerprint_id"] == op["expected_fingerprint_id"] else "right"
-        side, by_sha = _sides_by_sha(payload, default, discard_raw, keep_raw_sha256)
-        candidates.append(summarize_evidence(payload, discard_side=side, source="pair_cache", extra={
-            "classification": row["classification"], "auditor_version": row["auditor_version"],
-            "configuration_hash": row["configuration_hash"], "completed": bool(row["completed"]),
-            "side_by_sha": by_sha, "against": "recorded_keep",
-        }))
+    )]
+    cache_rows = _pair_cache_rows(conn, op["expected_fingerprint_id"], op.get("expected_keep_fingerprint_id"))
+    candidates = pair_candidates(
+        review_rows, cache_rows, discard_file_id=op["file_id"], discard_fp_id=op["expected_fingerprint_id"],
+        discard_raw=discard_raw, keep_file_id=op["keep_file_id"],
+        keep_fp_id=op.get("expected_keep_fingerprint_id"), keep_raw=keep_raw_sha256, target="recorded_keep",
+    )
     return max(candidates, key=_evidence_rank, default=None)
 
 
@@ -655,6 +805,7 @@ def _build_item(conn, state, op, lineage, reviews, decisions, representatives, b
     recorded_state = state.item_states.get(op_id)
     if recorded_state is not None:
         item["state_hint"] = recorded_state["state"]
+        item["state_reason"] = recorded_state["state_reason"]
         item["state_source"] = "quarantine_items"
     else:
         item["state_source"] = "derived"
@@ -723,37 +874,25 @@ def _build_item(conn, state, op, lineage, reviews, decisions, representatives, b
     # ordered-body row that approved the move.
     candidates = []
     pair_reviews = reviews.get(frozenset((op["file_id"], op["keep_file_id"])), []) if op["keep_file_id"] else []
-    discard_raw = discard_fp["raw_sha256"] if discard_fp else None
+    discard_raw = (discard_fp["raw_sha256"] if discard_fp else None) or expected_discard_sha
     keep_targets = [(op["keep_file_id"], op["expected_keep_fingerprint_id"], item["keep"]["recorded_raw_sha256"], "recorded_keep")]
     if chain and current_keep_id:
         keep_targets.append((current_keep_id, keep_check["fingerprint_id"], keep_sha, "current_keep"))
+    commit_row = state.commit_evidence.get(op_id)
+    if commit_row is not None:
+        candidates.append(summary_from_evidence_row(commit_row))
     cache_versions = set()
     for keep_id, keep_fp_id, keep_raw, target in keep_targets:
         if not keep_id:
             continue
         rows = pair_reviews if target == "recorded_keep" else reviews.get(frozenset((op["file_id"], keep_id)), [])
-        for row in rows:
-            payload = _json(row["evidence_json"])
-            if not payload:
-                continue
-            default = "left" if row["candidate_file_id"] == op["file_id"] else "right"
-            side, by_sha = _sides_by_sha(payload, default, discard_raw, keep_raw)
-            candidates.append(summarize_evidence(payload, discard_side=side, source="review_items", extra={
-                "review_id": row["review_id"], "review_state": row["state"],
-                "classification": row["classification"], "side_by_sha": by_sha,
-                "against": target, "keep_file_id": keep_id,
-            }))
         cache_rows = _pair_cache_rows(conn, op["expected_fingerprint_id"], keep_fp_id, before=op["created_at"])
         cache_versions |= {(r["auditor_version"], r["configuration_hash"]) for r in cache_rows}
-        for row in cache_rows:
-            payload = _json(row["evidence_json"])
-            default = "left" if row["left_fingerprint_id"] == op["expected_fingerprint_id"] else "right"
-            side, by_sha = _sides_by_sha(payload, default, discard_raw, keep_raw)
-            candidates.append(summarize_evidence(payload, discard_side=side, source="pair_cache", extra={
-                "classification": row["classification"], "auditor_version": row["auditor_version"],
-                "configuration_hash": row["configuration_hash"], "completed": bool(row["completed"]),
-                "side_by_sha": by_sha, "against": target, "keep_file_id": keep_id,
-            }))
+        candidates += pair_candidates(
+            rows, cache_rows, discard_file_id=op["file_id"], discard_fp_id=op["expected_fingerprint_id"],
+            discard_raw=discard_raw, keep_file_id=keep_id, keep_fp_id=keep_fp_id, keep_raw=keep_raw,
+            target=target,
+        )
     recorded = [c for c in candidates if c.get("against") == "recorded_keep"]
     item["recorded_keep_evidence"] = max(recorded, key=_evidence_rank, default=None)
     evidence = max(candidates, key=_evidence_rank, default=None)
@@ -792,16 +931,16 @@ def _build_item(conn, state, op, lineage, reviews, decisions, representatives, b
     # A recorded AI verdict is reused only while both raw SHAs, the current
     # keep and the policy major version are unchanged.
     reused = None
-    for assessment in reversed(state.assessments.get(op_id, [])):
-        if (assessment["left_file_id"] == op["file_id"]
-                and assessment["right_file_id"] == current_keep_id
-                and assessment["left_raw_sha256"] == discard_sha
-                and assessment["right_raw_sha256"] == keep_sha
-                and policy_major(assessment["policy_version"]) == policy_major(POLICY_VERSION)):
-            reused = assessment
-            break
-    if reused is None and state.assessments.get(op_id):
-        reasons.append("assessment_stale")
+    latest = (state.assessments.get(op_id) or [None])[-1]
+    if latest is not None:
+        if (latest["left_file_id"] == op["file_id"]
+                and latest["right_file_id"] == current_keep_id
+                and latest["left_raw_sha256"] == discard_sha
+                and latest["right_raw_sha256"] == keep_sha
+                and policy_major(latest["policy_version"]) == policy_major(POLICY_VERSION)):
+            reused = latest
+        else:
+            reasons.append("assessment_stale")
     item["assessment"] = None if reused is None else {
         k: reused[k] for k in ("assessment_id", "batch_id", "verdict", "preferred_file_id",
                                "reason", "evidence_sha256", "policy_version", "created_at")
@@ -844,6 +983,11 @@ def _build_item(conn, state, op, lineage, reviews, decisions, representatives, b
     elif reused is not None:
         # Same bytes, same keep, same policy: the AI does not read it again.
         category = "assessed"
+    elif (item["state_hint"] == "cleared"
+          and str(item.get("state_reason") or "").endswith(SWEEP_DEFERRED_REASON)):
+        # Decision 5: user-approved folder discards are read in the stage-3
+        # sweep, not in stage 2.
+        category = "sweep_deferred"
     elif reasons:
         category = "needs_ai"
     else:
@@ -1088,19 +1232,20 @@ def packet(db_path, operation_id, *, compute_copy_selection=False, context_lines
             "path": paths[role], "encoding": encoding, "raw_lines": len(maps[role].lines),
             "normalized_chars": maps[role].total, "edges": _edge_excerpts(maps[role], edge_chars),
         }
-    gaps = (item.get("evidence") or {}).get("gaps") or []
+    evidence = item.get("evidence") or {}
+    # Recorded gap coordinates belong to the keep they were computed against;
+    # after a lineage move they do not describe the current keep's text.
+    gaps_match_keep = evidence.get("against") == "current_keep" or not item.get("lineage_depth")
+    gaps = (evidence.get("gaps") or []) if gaps_match_keep else []
     gap_source = "recorded" if gaps else None
+    if not gaps_match_keep and evidence.get("gaps"):
+        result["reading"]["recorded_gaps_skipped"] = "computed against an earlier keep"
     if not gaps and compute_copy_selection:
-        from copy_selection import assess_copy_pair
-        from text_preview import read_normalized_line_sequence
-        left = read_normalized_line_sequence(paths["discard"], result["reading"]["discard"]["encoding"])
-        right = read_normalized_line_sequence(paths["keep"], result["reading"]["keep"]["encoding"])
-        computed = assess_copy_pair(left, right)
-        summary = summarize_evidence(
-            {"copy_selection": computed}, discard_side="left", source="computed_copy_selection",
-        )
-        result["computed_evidence"] = summary
-        gaps = summary["gaps"]
+        computed = _compute_copy_evidence(discard, keep)
+        if computed is None:
+            raise QuarantineReviewError("copy selection could not be computed on the checked bytes")
+        result["computed_evidence"] = computed
+        gaps = computed["gaps"]
         gap_source = "computed"
     result["reading"]["gap_source"] = gap_source
     result["reading"]["gap_excerpts"] = _gap_excerpts(

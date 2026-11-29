@@ -23,6 +23,16 @@ def _v17_fixture(tmp_path):
             """
             DROP TRIGGER fingerprints_insert_storage_guard;
             DROP TRIGGER fingerprint_anchor_refs_expected_hash;
+            DROP TABLE quarantine_items;
+            DROP TABLE quarantine_item_events;
+            DROP TABLE quarantine_evidence;
+            DROP TABLE ai_assessments;
+            DROP TABLE recall_watermarks;
+            DROP TABLE review_batches;
+            DROP INDEX operations_parent;
+            DROP INDEX operations_file_action;
+            DROP INDEX operations_keep_file;
+            DROP INDEX review_items_pair;
             PRAGMA user_version = 17;
             """
         )
@@ -112,6 +122,14 @@ def test_dedicated_migration_preflight_and_report_are_idempotent(tmp_path):
     )
     assert result["status"] == "succeeded"
     assert result["schema_after"] == 20
+    # The same transaction created the schema-20 quarantine projection.
+    pipeline_conn = decision_store.connect_state_db(state_db)
+    try:
+        decision_store.validate_schema(pipeline_conn)
+        assert pipeline_conn.execute(
+            "SELECT kind FROM review_batches").fetchall()[0][0] == "migration_backfill"
+    finally:
+        pipeline_conn.close()
     assert Path(result["backup_path"]).is_file()
     assert Path(result["report_path"]).is_file()
     journal = json.loads(

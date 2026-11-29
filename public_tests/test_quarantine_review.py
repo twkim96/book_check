@@ -256,3 +256,77 @@ def test_cli_queue_summary_and_no_overwrite(tmp_path, capsys):
     assert "items" not in payload and payload["target_count"] == 4
     with pytest.raises(FileExistsError):
         quarantine_review.main(["--db", str(state_db), "queue", "--output", str(out)])
+
+
+def _review_row(payload, *, candidate="D", reference="K", fps=(None, None)):
+    return {"review_id": 1, "state": "superseded", "classification": "ordered_body_match",
+            "candidate_file_id": candidate, "reference_file_id": reference,
+            "left_fingerprint_id": fps[0], "right_fingerprint_id": fps[1],
+            "evidence_json": json.dumps(payload)}
+
+
+PAIR = dict(discard_file_id="D", discard_fp_id=11, discard_raw="d" * 64,
+            keep_file_id="K", keep_fp_id=22, keep_raw="k" * 64, target="recorded_keep")
+
+
+def test_revalidated_proof_is_oriented_by_its_own_pair():
+    # Written when K was discarded against D; the current operation discards D.
+    proof = {"version": "copy-selection-v2", "action": "prefer_copy", "preferred_side": "right",
+             "source_file_id": "K", "keep_file_id": "D",
+             "source_raw_sha256": "k" * 64, "keep_raw_sha256": "d" * 64,
+             "left_to_right": {"coverage_ppm": 990_000}, "right_to_left": {"coverage_ppm": 600_000},
+             "gaps": [{"side": "right", "normalized_range": [0, 10]}]}
+    [summary] = quarantine_review.pair_candidates(
+        [_review_row({"copy_selection_revalidated": proof})], [], **PAIR)
+    assert summary["forward_coverage"]["coverage_ppm"] == 600_000   # D -> K
+    assert summary["reverse_coverage"]["coverage_ppm"] == 990_000
+    assert summary["preferred_role"] == "discard"
+    assert summary["gaps"][0]["role"] == "discard"
+    assert "copy_selection_prefers_discard" in quarantine_review._evidence_reasons(summary)
+    # A proof for other bytes is ignored entirely.
+    other = {**proof, "source_raw_sha256": "x" * 64}
+    assert quarantine_review.pair_candidates(
+        [_review_row({"copy_selection_revalidated": other})], [], **PAIR) == []
+
+
+def test_stale_or_unbound_records_never_auto_clear():
+    equal = {"left_normalized_sha256": "n" * 64, "right_normalized_sha256": "n" * 64}
+    # Recorded for older bytes: dropped.
+    stale = {**equal, "left_raw_sha256": "o" * 64, "right_raw_sha256": "k" * 64}
+    assert quarantine_review.pair_candidates([_review_row(stale)], [], **PAIR) == []
+    # No SHAs and other fingerprints: kept but unverified, even if normalized-equal.
+    [unbound] = quarantine_review.pair_candidates([_review_row(equal, fps=(5, 6))], [], **PAIR)
+    assert "evidence_side_unverified" in quarantine_review._evidence_reasons(unbound)
+    # Bound by the operation's own fingerprints: verified.
+    [bound] = quarantine_review.pair_candidates([_review_row(equal, fps=(11, 22))], [], **PAIR)
+    assert quarantine_review._evidence_reasons(bound) == []
+
+
+def test_diagnostic_or_gap_failing_coverage_is_not_identity():
+    both = {"left_raw_sha256": "d" * 64, "right_raw_sha256": "k" * 64}
+    diagnostic = {**both, "copy_selection_diagnostic": {
+        "version": "copy-selection-v2", "action": "policy_default", "status": "compared",
+        "left_to_right": {"coverage_ppm": 990_000}, "right_to_left": {"coverage_ppm": 990_000}}}
+    [summary] = quarantine_review.pair_candidates([_review_row(diagnostic)], [], **PAIR)
+    assert "copy_selection_diagnostic_only" in quarantine_review._evidence_reasons(summary)
+    gap = {"coverage_ppm": 960_000, "source_chars": 200_000, "max_unmatched_chars": 8_000}
+    wide_gap = {**both, "copy_selection": {
+        "version": "copy-selection-v2", "action": "policy_default", "status": "compared",
+        "left_to_right": gap, "right_to_left": gap}}
+    [summary] = quarantine_review.pair_candidates([_review_row(wide_gap)], [], **PAIR)
+    assert "one_direction_evidence" in quarantine_review._evidence_reasons(summary) or \
+        "coverage_missing" in quarantine_review._evidence_reasons(summary)
+    uncompared = {**both, "copy_selection": {
+        "version": "copy-selection-v2", "action": "policy_default", "status": "character_refinement_only",
+        "left_to_right": {"coverage_ppm": 990_000}, "right_to_left": {"coverage_ppm": 990_000}}}
+    [summary] = quarantine_review.pair_candidates([_review_row(uncompared)], [], **PAIR)
+    assert "copy_selection_uncompared" in quarantine_review._evidence_reasons(summary)
+
+
+def test_packet_for_a_moved_lineage_compares_against_the_current_keep(tmp_path):
+    state_db, ids, ops, paths, _ = _quarantine_fixture(tmp_path)
+    result = quarantine_review.packet(state_db, ops["chained"], compute_copy_selection=True)
+    assert result["item"]["lineage_depth"] == 1
+    assert result["reading"]["keep"]["path"] == paths["new_keep"]
+    assert result["reading"]["gap_source"] in ("computed", None)
+    assert result["computed_evidence"]["computed_on_sha256"]["keep"] == _sha(paths["new_keep"])

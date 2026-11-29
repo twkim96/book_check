@@ -499,21 +499,18 @@ def _ensure_server_schema(config: LibraryServerConfig) -> Path | None:
     try:
         probe.execute("PRAGMA query_only = ON")
         version = int(probe.execute("PRAGMA user_version").fetchone()[0])
-        migration_state = None
+        pending = None
         if version == decision_store.SCHEMA_VERSION:
-            row = probe.execute(
-                "SELECT value FROM settings "
-                "WHERE key = 'fingerprint_payload_migration_gate'"
-            ).fetchone()
-            migration_state = None if row is None else str(row[0])
+            pending = decision_store.pending_migration_gate(probe)
     finally:
         probe.close()
     if version == decision_store.SCHEMA_VERSION:
-        if migration_state is not None:
+        if pending is not None:
+            name, state, command = pending
             raise RuntimeError(
-                "fingerprint payload migration is incomplete "
-                f"(gate={migration_state!r}); resume "
-                "migrate_fingerprint_payloads.py --run before starting the server"
+                f"{name} migration is incomplete "
+                f"(gate={state!r}); resume "
+                f"{command} before starting the server"
             )
         return None
     if version < 17:
@@ -1163,9 +1160,8 @@ def create_app(
                 schema_version = int(
                     conn.execute("PRAGMA user_version").fetchone()[0]
                 )
-                migration_state = (
-                    decision_store.fingerprint_payload_migration_state(conn)
-                )
+                pending = decision_store.pending_migration_gate(conn)
+                migration_state = pending[1] if pending else None
             finally:
                 conn.close()
         except sqlite3.Error as exc:

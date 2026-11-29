@@ -3,6 +3,7 @@ import hashlib
 import json
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -162,30 +163,122 @@ def test_schema_20_records_are_append_only(tmp_path):
     _run(state_db, house, temp)
     conn = decision_store.connect_state_db(state_db)
     try:
-        for sql in (
-            "UPDATE quarantine_evidence SET classification = 'x'",
-            "DELETE FROM quarantine_evidence",
-            "UPDATE ai_assessments SET reason = 'x'",
-            "DELETE FROM quarantine_item_events",
-            "DELETE FROM quarantine_items",
-            f"UPDATE quarantine_items SET state = 'cleared' WHERE operation_id = {ops['body']}",
+        evidence = dict(conn.execute(
+            "SELECT * FROM quarantine_evidence WHERE operation_id = ?", (ops["body"],)).fetchone())
+        columns = ", ".join(evidence)
+        marks = ", ".join("?" * len(evidence))
+        for sql, params in (
+            ("UPDATE quarantine_evidence SET classification = 'x'", ()),
+            ("DELETE FROM quarantine_evidence", ()),
+            # INSERT OR REPLACE deletes without firing DELETE triggers.
+            (f"INSERT OR REPLACE INTO quarantine_evidence({columns}) VALUES ({marks})",
+             tuple(evidence.values())),
+            ("UPDATE ai_assessments SET reason = 'x'", ()),
+            ("DELETE FROM quarantine_item_events", ()),
+            ("DELETE FROM quarantine_items", ()),
+            (f"UPDATE quarantine_items SET state = 'cleared' WHERE operation_id = {ops['body']}", ()),
+            # An event must start from the item's current state.
+            ("INSERT INTO quarantine_item_events(operation_id, from_state, to_state, reason, actor) "
+             f"VALUES ({ops['body']}, 'hold_merge', 'cleared', 'x', 'system')", ()),
+            ("INSERT INTO quarantine_item_events(operation_id, from_state, to_state, reason, actor) "
+             f"VALUES ({ops['body']}, NULL, 'cleared', 'x', 'system')", ()),
         ):
             with pytest.raises(sqlite3.DatabaseError):
-                conn.execute(sql)
+                conn.execute(sql, params)
             conn.rollback()
         conn.execute("BEGIN")
         assert quarantine_pipeline.transition_item(
             conn, ops["body"], "cleared", reason="test", actor="system") == "pending_ai"
         quarantine_pipeline.transition_item(conn, ops["body"], "purged", reason="test", actor="writer")
-        with pytest.raises(sqlite3.DatabaseError, match="terminal"):
-            conn.execute(
-                "INSERT INTO quarantine_item_events(operation_id, from_state, to_state, reason, actor) "
-                f"VALUES ({ops['body']}, 'purged', 'pending_ai', 'x', 'system')"
-            )
-            conn.execute(f"UPDATE quarantine_items SET state = 'pending_ai' WHERE operation_id = {ops['body']}")
+        # Terminal items are frozen entirely.
+        for sql in (
+            f"UPDATE quarantine_items SET state_reason = 'tampered' WHERE operation_id = {ops['body']}",
+            "INSERT INTO quarantine_item_events(operation_id, from_state, to_state, reason, actor) "
+            f"VALUES ({ops['body']}, 'purged', 'pending_ai', 'x', 'system')",
+        ):
+            with pytest.raises(sqlite3.DatabaseError):
+                conn.execute(sql)
+        with pytest.raises(RuntimeError, match="already purged"):
+            quarantine_pipeline.transition_item(
+                conn, ops["body"], "purged", reason="again", actor="system", batch_id=None,
+                related_operation_id=ops["exact"])
+        conn.rollback()
+        # Watermarks move forward only and are never replaced or deleted.
+        conn.execute("BEGIN")
+        conn.execute("INSERT INTO recall_watermarks(scope, detection_policy_version, covered_ingest_operation_id) "
+                     f"VALUES ('full_sweep', 'v1', {ops['old_keep']})")
+        for sql in (
+            f"UPDATE recall_watermarks SET covered_ingest_operation_id = {ops['exact']} WHERE scope = 'full_sweep'",
+            "INSERT OR REPLACE INTO recall_watermarks(scope, detection_policy_version, covered_ingest_operation_id) "
+            f"VALUES ('full_sweep', 'v1', {ops['exact']})",
+            "DELETE FROM recall_watermarks",
+        ):
+            with pytest.raises(sqlite3.DatabaseError):
+                conn.execute(sql)
         conn.rollback()
     finally:
         conn.close()
+
+
+def test_writers_are_gated_from_commit_until_report(tmp_path, monkeypatch):
+    import library_server
+
+    state_db, ids, ops, house, temp = _schema19_fixture(tmp_path)
+
+    def crash(name):
+        if name == "logical_committed":
+            raise RuntimeError("crash")
+    monkeypatch.setattr(migration, "_migration_failpoint", crash)
+    with pytest.raises(RuntimeError, match="crash"):
+        _run(state_db, house, temp)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with pytest.raises(RuntimeError, match="quarantine pipeline migration is incomplete"):
+            with decision_store.transaction(conn):
+                pass
+        assert decision_store.pending_migration_gate(conn)[0] == "quarantine pipeline"
+    finally:
+        conn.close()
+    with pytest.raises(RuntimeError, match="migrate_quarantine_pipeline.py --run"):
+        library_server._ensure_server_schema(SimpleNamespace(state_db=state_db))
+
+    monkeypatch.setattr(migration, "_migration_failpoint", lambda name: None)
+    assert _run(state_db, house, temp)["status"] == "succeeded"
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        assert decision_store.pending_migration_gate(conn) is None
+        with decision_store.transaction(conn):
+            pass
+    finally:
+        conn.close()
+
+
+def test_rollback_backup_is_protected_from_retention(tmp_path):
+    state_db, ids, ops, house, temp = _schema19_fixture(tmp_path)
+    result = _run(state_db, house, temp)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        protected = decision_store.protected_state_backup_paths(conn)
+    finally:
+        conn.close()
+    assert str(Path(result["backup_path"]).resolve()) in protected
+
+
+def test_plan_does_not_checkpoint_an_open_wal(tmp_path):
+    state_db, ids, ops, house, temp = _schema19_fixture(tmp_path)
+    writer = sqlite3.connect(str(state_db))
+    try:
+        writer.execute("PRAGMA journal_mode = WAL")
+        writer.execute("PRAGMA wal_autocheckpoint = 0")
+        writer.execute("INSERT INTO settings(key, value) VALUES ('wal_probe', '1')")
+        writer.commit()
+        wal = Path(f"{state_db}-wal")
+        before = (state_db.read_bytes(), wal.read_bytes())
+        assert before[1]
+        migration.build_plan(state_db, allow_dirty=True)
+        assert (state_db.read_bytes(), wal.read_bytes()) == before
+    finally:
+        writer.close()
 
 
 def test_failure_before_commit_leaves_schema_19_and_resume_takes_fresh_backup(tmp_path, monkeypatch):

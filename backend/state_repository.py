@@ -24,7 +24,9 @@ from state_schema import (
     ANCHOR_PAYLOAD_STRICT_SCHEMA_SQL,
     CATALOG_SCHEMA_SQL,
     FILE_ANALYSIS_SCHEMA_SQL,
+    QUARANTINE_PIPELINE_INDEXES,
     QUARANTINE_PIPELINE_SCHEMA_SQL,
+    QUARANTINE_PIPELINE_TRIGGERS,
     REQUIRED_TABLES,
     REQUIRED_VIEWS,
     SCHEMA_SQL,
@@ -284,10 +286,12 @@ def _migrate_quarantine_pipeline_schema_connection(
         tool_version=quarantine_pipeline.PIPELINE_VERSION,
         policy_version="schema-20-backfill",
         scope={"source_schema": 19},
+        db_schema=SCHEMA_VERSION,
     )
     result = quarantine_pipeline.backfill(conn, batch_id=batch_id)
     quarantine_pipeline.finish_batch(conn, batch_id, result=result)
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    quarantine_pipeline.verify_projection(conn)
     return {"batch_id": batch_id, **result}
 
 
@@ -871,13 +875,44 @@ def fingerprint_payload_migration_state(conn: sqlite3.Connection) -> str | None:
     return None if row is None else str(row[0])
 
 
-def assert_fingerprint_payload_migration_complete(conn: sqlite3.Connection) -> None:
+QUARANTINE_PIPELINE_MIGRATION_GATE = "quarantine_pipeline_migration_gate"
+
+
+def quarantine_pipeline_migration_state(conn: sqlite3.Connection) -> str | None:
+    tables = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    if "settings" not in tables:
+        return None
+    row = conn.execute(
+        "SELECT value FROM settings WHERE key = ?", (QUARANTINE_PIPELINE_MIGRATION_GATE,)
+    ).fetchone()
+    return None if row is None else str(row[0])
+
+
+def pending_migration_gate(conn: sqlite3.Connection) -> tuple[str, str, str] | None:
+    """(gate, value, resume command) of an unfinished state migration, if any."""
     state = fingerprint_payload_migration_state(conn)
     if state is not None:
+        return "fingerprint payload", state, "migrate_fingerprint_payloads.py --run"
+    state = quarantine_pipeline_migration_state(conn)
+    if state is not None:
+        return "quarantine pipeline", state, "migrate_quarantine_pipeline.py --run"
+    return None
+
+
+def assert_fingerprint_payload_migration_complete(conn: sqlite3.Connection) -> None:
+    """Fail closed while any state migration sits between commit and report."""
+    pending = pending_migration_gate(conn)
+    if pending is not None:
+        name, state, command = pending
         raise RuntimeError(
-            "fingerprint payload migration is incomplete "
+            f"{name} migration is incomplete "
             f"(gate={state!r}); stop routine writers and resume "
-            "migrate_fingerprint_payloads.py --run"
+            f"{command}"
         )
 
 
@@ -976,6 +1011,7 @@ def validate_schema(
         "operations_group_state",
         "catalog_platform_tags_tag",
         "fingerprint_anchor_refs_payload_hash",
+        *QUARANTINE_PIPELINE_INDEXES,
     }
     missing_indexes = required_indexes - indexes
     if missing_indexes:
@@ -1003,6 +1039,7 @@ def validate_schema(
         "fingerprint_anchor_refs_no_delete",
         "fingerprints_insert_storage_guard",
         "fingerprint_anchor_refs_expected_hash",
+        *QUARANTINE_PIPELINE_TRIGGERS,
     }
     missing_triggers = required_triggers - triggers
     if missing_triggers:

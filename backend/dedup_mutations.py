@@ -1303,12 +1303,15 @@ def user_quarantine(
     reason="user_approved_discard",
     keep_origin_operation_id=None,
     quarantine_evidence=None,
+    quarantine_item_state=None,
 ):
     """Journal an explicit user-approved discard without asserting byte equality.
 
     ``quarantine_evidence`` is the caller's machine proof (an evidence summary
     in discard→keep terms); it is stored as the immutable schema-20 evidence
-    row in the same transaction as the commit.
+    row in the same transaction as the commit. ``quarantine_item_state``
+    overrides the item's initial state when the caller already holds the
+    user's approval for this discard.
 
     This is intentionally separate from ``exact_quarantine`` and
     ``same_content`` decisions.  It records a file-level disposition while
@@ -1499,7 +1502,8 @@ def user_quarantine(
             decision_store.transition_operation(conn, operation_id, "db_done")
         with decision_store.transaction(conn):
             decision_store.transition_operation(
-                conn, operation_id, "committed", quarantine_evidence=quarantine_evidence
+                conn, operation_id, "committed", quarantine_evidence=quarantine_evidence,
+                quarantine_item_state=quarantine_item_state,
             )
         return {
             "operation_id": operation_id,

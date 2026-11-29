@@ -605,6 +605,9 @@ def _verify_current(
         foreign_key_issues = len(conn.execute("PRAGMA foreign_key_check").fetchall())
         if legacy_rows or foreign_key_issues:
             raise RuntimeError("payload migration left legacy anchors or FK issues")
+        import quarantine_pipeline
+        # The same transaction also built the schema-20 projection.
+        quarantine_pipeline.verify_projection(conn)
         return {
             "fingerprint_count": count,
             "fingerprint_metadata_sha256": digest,

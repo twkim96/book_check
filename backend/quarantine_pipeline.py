@@ -11,7 +11,9 @@ import hashlib
 import json
 import uuid
 
-from state_schema import QUARANTINE_ITEM_STATES, QUARANTINE_OPERATION_ACTIONS
+from state_schema import QUARANTINE_ITEM_STATES, QUARANTINE_OPERATION_ACTIONS, QUARANTINE_TERMINAL_STATES
+
+_ACTION_MARKS = ",".join("?" * len(QUARANTINE_OPERATION_ACTIONS))
 
 PIPELINE_VERSION = "quarantine-pipeline-1"
 LEGACY_ASSESSMENT_POLICY = "legacy-review-routing-1"
@@ -28,7 +30,8 @@ _EVIDENCE_FIELDS = (
     "auditor_version", "configuration_hash", "pair_policy_version", "coordinate_mode",
     "keep_selection_policy", "forward_coverage_ppm", "forward_max_gap_chars",
     "reverse_coverage_ppm", "reverse_max_gap_chars", "copy_selection_version",
-    "copy_selection_action", "gaps_json", "evidence_source", "completeness",
+    "copy_selection_action", "copy_selection_preferred_role", "gaps_json", "evidence_source",
+    "completeness",
 )
 
 
@@ -48,15 +51,17 @@ def new_batch_id(kind: str) -> str:
 
 
 def create_batch(conn, *, kind, tool_version, policy_version, scope=None, inventory_sha256=None,
-                 db_identity=None, code_commit=None, batch_id=None) -> str:
+                 db_identity=None, code_commit=None, batch_id=None, db_schema=None) -> str:
     _require_transaction(conn)
     batch_id = batch_id or new_batch_id(kind)
+    if db_schema is None:
+        db_schema = int(conn.execute("PRAGMA user_version").fetchone()[0])
     conn.execute(
         "INSERT INTO review_batches(batch_id, kind, scope_json, inventory_sha256, db_schema, "
         "db_identity_json, code_commit, tool_version, policy_version) "
-        "VALUES (?, ?, ?, ?, (SELECT user_version FROM pragma_user_version), ?, ?, ?, ?)",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (batch_id, kind, json.dumps(scope or {}, sort_keys=True, ensure_ascii=False),
-         inventory_sha256, json.dumps(db_identity, sort_keys=True) if db_identity else None,
+         inventory_sha256, int(db_schema), json.dumps(db_identity, sort_keys=True) if db_identity else None,
          code_commit, tool_version, policy_version),
     )
     return batch_id
@@ -117,6 +122,8 @@ def transition_item(conn, operation_id, to_state, *, reason, actor, batch_id=Non
     if row is None:
         raise RuntimeError(f"quarantine item is missing for operation {operation_id}")
     current = row[0]
+    if current in QUARANTINE_TERMINAL_STATES:
+        raise RuntimeError(f"quarantine item {operation_id} is already {current}")
     if expected_from is not None and current not in (
         (expected_from,) if isinstance(expected_from, str) else tuple(expected_from)
     ):
@@ -124,7 +131,7 @@ def transition_item(conn, operation_id, to_state, *, reason, actor, batch_id=Non
             f"quarantine item {operation_id} is {current}, expected {expected_from}"
         )
     if current == to_state:
-        if batch_id is not None or assessment_id is not None:
+        if batch_id is not None or assessment_id is not None or related_operation_id is not None:
             # Re-affirmed by a batch/opinion: log it without a state change.
             _event(conn, operation_id, current, current, reason=reason, actor=actor, batch_id=batch_id,
                    related_operation_id=related_operation_id, assessment_id=assessment_id)
@@ -199,6 +206,7 @@ def evidence_row(operation, *, keep_raw_sha256, summary=None, source=None, compl
         "reverse_max_gap_chars": reverse.get("max_unmatched_chars"),
         "copy_selection_version": summary.get("copy_selection_version"),
         "copy_selection_action": summary.get("copy_selection_action"),
+        "copy_selection_preferred_role": summary.get("preferred_role"),
         "gaps_json": _bounded_gaps_json(summary.get("gaps")),
         "evidence_source": source,
         "completeness": completeness,
@@ -295,7 +303,7 @@ def pipeline_enabled(conn) -> bool:
     ).fetchone() is not None
 
 
-def _record_committed_quarantine(conn, op, quarantine_evidence):
+def _record_committed_quarantine(conn, op, quarantine_evidence, item_state=None):
     if conn.execute(
         "SELECT 1 FROM quarantine_items WHERE operation_id = ?", (op["operation_id"],)
     ).fetchone():
@@ -321,8 +329,15 @@ def _record_committed_quarantine(conn, op, quarantine_evidence):
         summary = quarantine_review.operation_pair_evidence(conn, op, keep_raw_sha256=keep_raw)
         row = evidence_row(op, keep_raw_sha256=keep_raw, summary=summary)
     evidence_sha256 = record_evidence(conn, row)
-    state, reason = initial_state(op)
-    insert_item(conn, op["operation_id"], state, reason=f"writer:{reason}", actor="writer",
+    if item_state:
+        # The caller already holds the user's approval for this commit (e.g.
+        # the copy displaced by an approved preferred-copy replacement).
+        state, reason = item_state["state"], item_state["reason"]
+        actor, batch_id = item_state.get("actor", "writer"), item_state.get("batch_id")
+    else:
+        state, reason = initial_state(op)
+        reason, actor, batch_id = f"writer:{reason}", "writer", None
+    insert_item(conn, op["operation_id"], state, reason=reason, actor=actor, batch_id=batch_id,
                 current_keep_file_id=op["keep_file_id"], lineage=[])
     # Items that deferred to the file just quarantined now defer to its keep.
     if op["keep_file_id"]:
@@ -336,7 +351,7 @@ def _record_committed_quarantine(conn, op, quarantine_evidence):
             "completeness": row["completeness"], "evidence_sha256": evidence_sha256}
 
 
-def on_operation_committed(conn, operation_id, *, quarantine_evidence=None):
+def on_operation_committed(conn, operation_id, *, quarantine_evidence=None, item_state=None):
     """Keep the schema-20 projection in step with one committed operation.
 
     Called by ``decision_store.transition_operation`` inside the same
@@ -351,7 +366,7 @@ def on_operation_committed(conn, operation_id, *, quarantine_evidence=None):
         raise KeyError(operation_id)
     op = dict(op)
     if op["action"] in QUARANTINE_OPERATION_ACTIONS:
-        return _record_committed_quarantine(conn, op, quarantine_evidence)
+        return _record_committed_quarantine(conn, op, quarantine_evidence, item_state)
     to_state = _CHILD_TRANSITIONS.get(op["action"])
     if to_state is None or op["parent_operation_id"] is None:
         return None
@@ -365,6 +380,28 @@ def on_operation_committed(conn, operation_id, *, quarantine_evidence=None):
         actor="writer", related_operation_id=operation_id,
     )
     return {"operation_id": op["parent_operation_id"], "from": previous, "to": to_state}
+
+
+def verify_projection(conn):
+    """Every committed quarantine has an item; every unresolved item has evidence."""
+    missing_items = conn.execute(
+        f"SELECT COUNT(*) FROM operations o WHERE o.state = 'committed' AND o.action IN ({_ACTION_MARKS}) "
+        "AND NOT EXISTS (SELECT 1 FROM quarantine_items i WHERE i.operation_id = o.operation_id)",
+        QUARANTINE_OPERATION_ACTIONS,
+    ).fetchone()[0]
+    missing_evidence = conn.execute(
+        "SELECT COUNT(*) FROM quarantine_items i WHERE i.state NOT IN ('purged', 'restored') "
+        "AND NOT EXISTS (SELECT 1 FROM quarantine_evidence e WHERE e.operation_id = i.operation_id)"
+    ).fetchone()[0]
+    if missing_items or missing_evidence:
+        raise RuntimeError(
+            f"quarantine projection incomplete: {missing_items} operations without item, "
+            f"{missing_evidence} unresolved items without evidence"
+        )
+    return {
+        "quarantine_item_count": conn.execute("SELECT COUNT(*) FROM quarantine_items").fetchone()[0],
+        "quarantine_evidence_count": conn.execute("SELECT COUNT(*) FROM quarantine_evidence").fetchone()[0],
+    }
 
 
 # ------------------------------------------------------------- backfill
@@ -438,7 +475,7 @@ def backfill(conn, *, batch_id):
     _require_transaction(conn)
     quarantine_ops = {
         row["operation_id"]: dict(row) for row in conn.execute(
-            "SELECT * FROM operations WHERE state = 'committed' AND action IN (?, ?) "
+            f"SELECT * FROM operations WHERE state = 'committed' AND action IN ({_ACTION_MARKS}) "
             "ORDER BY operation_id", QUARANTINE_OPERATION_ACTIONS,
         )
     }

@@ -806,7 +806,10 @@ def apply_restore(
     confirm_count: int, confirm_plan_sha256: str, progress=None,
     destination_rel: str | None = None,
     approval: Mapping[str, object] | None = None,
+    revalidate=None,
 ) -> dict:
+    """``revalidate(plan)`` runs inside the root lock right before the
+    managed restore and raises to stop it (stage-2 cleanup re-checks)."""
     from library_review import _refresh_review_index
     _approval_evidence(approval)
     with mutation_lock_for_roots(house_dir, temp_dir, "quarantine-restore-1.3.2"):
@@ -819,6 +822,8 @@ def apply_restore(
             raise RuntimeError("restore plan is blocked: " + ",".join(plan["blocked_reasons"]))
         if confirm_count != 1 or confirm_plan_sha256 != plan["plan_sha256"]:
             raise RuntimeError("restore confirmation is stale")
+        if revalidate is not None:
+            revalidate(plan)
         conn = decision_store.connect_state_db(state_db)
         try:
             issues = decision_store.doctor_issues(conn)
@@ -866,6 +871,8 @@ def apply_preferred_copy(
     source_sha256: str, reference_sha256: str, evidence_sha256: str, note: str,
     confirm_plan_sha256: str,
     displaced_dir_name: str = "replaced_after_ai_audit",
+    displaced_item_state: Mapping[str, object] | None = None,
+    revalidate=None,
 ) -> dict:
     """Run the documented audited preferred-copy replacement end to end.
 
@@ -887,6 +894,8 @@ def apply_preferred_copy(
             raise RuntimeError("preferred-copy plan is blocked: " + ",".join(plan["blocked_reasons"]))
         if confirm_plan_sha256 != plan["plan_sha256"]:
             raise RuntimeError("preferred-copy confirmation is stale")
+        if revalidate is not None:
+            revalidate(plan)
         conn = decision_store.connect_state_db(state_db)
         try:
             issues = decision_store.doctor_issues(conn)
@@ -911,6 +920,7 @@ def apply_preferred_copy(
                         quarantine_dir=Path(temp_dir) / "trash_bin" / displaced_dir_name,
                         run_id=run_id, keep_origin_operation_id=adopted["operation_id"],
                         reason="audited_preferred_copy",
+                        quarantine_item_state=dict(displaced_item_state) if displaced_item_state else None,
                     )
                 decision_store.finish_actual_run(conn, run_id, success=True)
             finally:
@@ -1009,14 +1019,17 @@ def purge_preview(state_db: Path, *, operation_ids: Sequence[int]) -> dict:
 
 def apply_purge(
     state_db: Path, *, house_dir: Path, temp_dir: Path, operation_ids: Sequence[int],
-    confirm_count: int, confirm_plan_sha256: str, progress=None,
+    confirm_count: int, confirm_plan_sha256: str, progress=None, revalidate=None,
 ) -> dict:
+    """``revalidate(plan)`` runs inside the root lock before any deletion."""
     with mutation_lock_for_roots(house_dir, temp_dir, "quarantine-purge-1.3.2"):
         plan = purge_preview(state_db, operation_ids=operation_ids)
         if not plan["apply_available"]:
             raise RuntimeError("purge plan is blocked: " + ",".join(plan["blocked_reasons"]))
         if confirm_count != plan["item_count"] or confirm_plan_sha256 != plan["plan_sha256"]:
             raise RuntimeError("purge confirmation is stale or incomplete")
+        if revalidate is not None:
+            revalidate(plan)
         conn = decision_store.connect_state_db(state_db)
         try:
             issues = decision_store.doctor_issues(conn)

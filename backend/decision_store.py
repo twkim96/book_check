@@ -51,6 +51,7 @@ from state_repository import (
     connect_state_db_readonly,
     fingerprint_payload_migration_state,
     initialize_state_db as _initialize_state_db,
+    pending_migration_gate,
     retire_legacy_title_requeue_path_owners,
     retired_canonical_path,
     transaction,
@@ -126,6 +127,7 @@ _COMPATIBILITY_FACADE_EXPORTS = (
     assert_fingerprint_payload_migration_complete,
     connect_state_db_readonly,
     fingerprint_payload_migration_state,
+    pending_migration_gate,
     load_fingerprint_anchor_payload,
     prepare_fingerprint_anchor_payload,
     retire_legacy_title_requeue_path_owners,
@@ -1945,7 +1947,8 @@ def protected_state_backup_paths(conn: sqlite3.Connection) -> set[str]:
             for row in conn.execute(
                 "SELECT value FROM settings WHERE key IN ("
                 "'fingerprint_payload_rollback_backup', "
-                "'fingerprint_payload_legacy_evidence_backup'"
+                "'fingerprint_payload_legacy_evidence_backup', "
+                "'quarantine_pipeline_migration_rollback_backup'"
                 ")"
             )
             if row[0]
@@ -1957,6 +1960,7 @@ def protected_state_backup_paths(conn: sqlite3.Connection) -> set[str]:
     for pattern in (
         "before_fingerprint_payload_v18_*.sqlite3",
         "before_fingerprint_payload_v19_*.sqlite3",
+        "before_quarantine_pipeline_v20_*.sqlite3",
     ):
         protected.update(str(path.resolve()) for path in backup_dir.glob(pattern))
     return protected
@@ -2258,6 +2262,7 @@ def transition_operation(
     *,
     error: Optional[str] = None,
     quarantine_evidence: Optional[dict] = None,
+    quarantine_item_state: Optional[dict] = None,
 ) -> None:
     if new_state not in OPERATION_STATES:
         raise ValueError(f"unknown operation state: {new_state}")
@@ -2293,7 +2298,8 @@ def transition_operation(
         import quarantine_pipeline
 
         quarantine_pipeline.on_operation_committed(
-            conn, operation_id, quarantine_evidence=quarantine_evidence
+            conn, operation_id, quarantine_evidence=quarantine_evidence,
+            item_state=quarantine_item_state,
         )
 
 

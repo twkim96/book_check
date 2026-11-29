@@ -26,7 +26,14 @@
 
 ## DB 관계 (schema 20, 추가만, 구현됨)
 
-구현에서 설계에 더한 것: `quarantine_evidence.evidence_source`(`commit`·`review_items`·`pair_cache`·`none`), `quarantine_item_events.assessment_id`, `ai_assessments.legacy_route`·`legacy_json`(옛 review 판정 원문 보존, `verdict=legacy_route`), `review_batches.kind`의 `migration_backfill`, `ai_assessments(operation_id)`·`quarantine_items(state)` 인덱스. 쓰기 primitive는 `backend/quarantine_pipeline.py`(호출자 transaction 필수)이고, 변경 규칙은 trigger가 강제한다: 근거·이벤트·AI 판정 update/delete 거부, item 생성·상태 변경은 직전 이벤트가 같은 전이일 때만, 종료 상태(`purged`·`restored`) 변경 거부, recall watermark는 같은 정책에서 후퇴 거부.
+구현에서 설계에 더한 것: `quarantine_evidence.evidence_source`(`commit`·`review_items`·`pair_cache`·`none`), `quarantine_item_events.assessment_id`, `ai_assessments.legacy_route`·`legacy_json`(옛 review 판정 원문 보존, `verdict=legacy_route`), `review_batches.kind`의 `migration_backfill`, `ai_assessments(operation_id)`·`quarantine_items(state)` 인덱스, `quarantine_evidence.copy_selection_preferred_role`. 대상 action은 `user_quarantine`·`exact_quarantine`·`human_quarantine`이다. 쓰기 primitive는 `backend/quarantine_pipeline.py`(호출자 transaction 필수)이고, 변경 규칙은 trigger가 강제한다.
+  - 근거·이벤트·AI 판정·batch의 update/delete를 거부한다. 기존 키 위의 INSERT(`INSERT OR REPLACE` 포함; SQLite는 REPLACE에서 DELETE trigger를 부르지 않는다)도 거부한다.
+  - 근거와 item은 committed 격리 operation에만 생긴다. 근거는 그 operation의 discard·keep file과 양쪽 fingerprint가 같아야 한다.
+  - 이벤트는 committed 격리에 대해서만 들어간다. 첫 이벤트는 item이 없을 때만, 이후 이벤트는 현재 상태에서 시작해야 하고 종료 상태 뒤에는 쓸 수 없다. item 생성·상태 변경은 직전 이벤트가 같은 전이일 때만 허용된다.
+  - 종료 상태(`purged`·`restored`) item은 모든 열이 고정된다. `transition_item`도 종료 item을 거부한다.
+  - 완료된 batch와 batch의 범위·출처(schema·도구·정책·commit·DB identity)는 바뀌지 않는다.
+  - recall watermark는 같은 정책에서 후퇴할 수 없고, 삭제·scope 변경·재삽입도 거부한다.
+  - `validate_schema`는 이 trigger와 인덱스가 모두 있는지 확인한다.
 
 ```text
 operations (기존, 불변 journal)
@@ -113,18 +120,26 @@ copy_selection v2는 이동 직전에 이미 계산되므로 추가로 파일을
 
 ### 구현된 `assess`·`plan`·`apply` (`backend/quarantine_cleanup.py`)
 
-- **`assess --batch FILE [--compute]`** (DB만): root lock 아래에서 actual run과 미완료 operation이 없을 때만 실행한다. 현재 파일을 다시 해시한 `queue`와 대조해 판정마다 operation, 현재 keep, 양쪽 raw SHA, verdict, 사유, (있으면) 근거 파일 SHA를 확인한다. 하나라도 어긋나면 batch 전체를 거부한다. 통과하면 batch당 DB backup 1회 뒤 한 transaction에서 `review_batches`와 `ai_assessments`를 쓰고 item을 옮긴다. `queue`의 `auto_clear` 중 `pending_ai`인 항목은 `cleared`(`actor=system`)가 된다.
+- **`assess --batch FILE [--compute]`** (DB만): root lock 아래에서 actual run, 미완료 operation과 operation group이 없을 때만 실행한다. 입력에 `inventory_sha256`이 있으면 현재 inventory와 같아야 한다(다르면 `queue`부터 다시). `sweep_deferred` 항목과 현재 keep이 없는 항목의 판정은 거부한다. 현재 파일을 다시 해시한 `queue`와 대조해 판정마다 operation, 현재 keep, 양쪽 raw SHA, verdict, 사유, (있으면) 근거 파일 SHA를 확인한다. 하나라도 어긋나면 batch 전체를 거부한다. 통과하면 batch당 DB backup 1회 뒤 한 transaction에서 `review_batches`와 `ai_assessments`를 쓰고 item을 옮긴다. `queue`의 `auto_clear` 중 `pending_ai`인 항목은 `cleared`(`actor=system`)가 된다.
   - 판정과 상태: `one_copy_ok` → `cleared`; `keep_direction_wrong`·`both_preserve_variant`·`distinct_work` → `restore_planned`; `merge_needed`·`foreign_insert` → `hold_merge`; `technical_unresolved`·`human_needed` → `human_review`. 같은 상태로의 재판정도 batch에 연결된 이벤트로 남긴다.
   - 사람 `decisions`는 만들지 않는다. `keep_direction_wrong`은 격리본을 선호해야 하고 근거 SHA가 필요하다.
 - **입력 형식**: `{"kind": "quarantine_assessments", "inventory_sha256": ..., "assessments": [{"operation_id", "verdict", "reason", "keep_file_id", "discard_raw_sha256", "keep_raw_sha256", "read_ranges": [{"chars": N}], "evidence_path"?, "evidence_sha256"?, "preferred_file_id"?}]}`. ID와 SHA는 `queue`의 inventory에서 옮긴다.
 - **재사용**: `queue`는 같은 operation의 비-legacy 판정 중 discard·현재 keep file, 양쪽 raw SHA, 정책 주 버전이 같은 것을 찾으면 `assessed`로 분류하고 다시 읽지 않는다. 판정이 있으나 맞지 않으면 `assessment_stale`이다.
-- **`plan --batch ID [--include-cleared]`** (읽기 전용): 최신 이벤트가 이 batch인 미처분 item(옵션으로 batch 밖의 `cleared`도)을 다시 해시해 목록을 만든다. `cleared` → 영구 삭제, `restore_planned` → 판정에 따라 교체(preferred copy) 또는 복원과 관계(`same_work_distinct_variant`·`distinct_work`), `hold_merge` → 합본 보류, `human_review` → 사람 검토.
-  - 차단: 차단 사유, `execution_notes`(device drift), 판정의 SHA·keep·정책 불일치, `cleared`인데 사람 관계 충돌, 다른 미처분 격리가 아직 keep으로 쓰는 파일의 삭제(`keep_of_unresolved`), 같은 계획의 교체가 옮기는 keep에 기대는 항목(`keep_replaced_in_plan`), 복원 목적지 점유.
+- **`plan --batch ID [--include-cleared]`** (읽기 전용): 완료되지 않은 batch만 받는다. 최신 이벤트가 이 batch인 미처분 item(옵션으로 batch 밖의 `cleared`도)을 다시 해시해 목록을 만든다. `cleared` → 영구 삭제, `restore_planned` → 판정에 따라 교체(preferred copy) 또는 복원과 관계(`same_work_distinct_variant`·`distinct_work`), `hold_merge` → 합본 보류, `human_review` → 사람 검토.
+  - 차단:
+    - 차단 사유, `execution_notes`(device drift), 판정의 file·SHA·keep·정책 불일치
+    - `cleared`인데 사람 관계(`human_relation_conflict`·`human_relation_linked`)나 판본 불일치가 있는 항목
+    - AI 판정 없이 `queue:auto_clear`로 정리됐지만 지금은 `auto_clear`가 아닌 항목(`auto_clear_stale`). 판정 없는 `cleared`는 이전 AI 보류(`prior_ai_hold`)도 막는다.
+    - 다른 미처분 격리가 아직 keep으로 쓰는 파일의 삭제(`keep_of_unresolved`). 그 격리가 차단·보류이든 같은 계획의 삭제 대상이든 막으며, 연쇄는 바깥 항목이 처분된 다음 회차에 정리된다.
+    - 같은 keep을 두 번 교체(`keep_replaced_twice`), 같은 계획의 교체가 옮기는 keep에 기대는 항목(`keep_replaced_in_plan`), 복원 목적지 공유·점유(끊긴 symlink 포함)
+    - `restore_planned`인데 판정이 없거나 알 수 없는 판정
+  - 관리형 미리보기: 남은 항목마다 실제 실행 경로의 읽기 전용 미리보기(`purge_preview`·`restore_preview`·`preferred_copy_preview`)를 돌려, 그 경로가 거부할 항목을 `preview:` 사유로 미리 차단한다. 예를 들어 기록 keep이 비활성인 계보 1단계 이상의 `user_quarantine` 삭제, 보호·대표·판본 파일의 교체가 여기서 걸린다. 복원은 미리보기의 격리본 SHA와 현재 keep 바이트 SHA를 다시 대조한다. 미리보기의 `plan_sha256`은 항목에 `preview_sha256`으로 고정된다.
   - 복원 목적지는 원래 house 경로가 비어 있으면 그곳, 아니면 keep 폴더에 원래 파일명으로 둔다.
   - `user_approved_discard` 폴더 근거만으로 `cleared`이고 AI 판정이 없는 항목은 `sweep_deferred`로만 나열한다(결정 사항 5). 실행 대상이 아니다.
   - 실행 대상(purge·restore·replace)의 canonical SHA가 `plan_sha256`, 개수가 `action_count`다.
 - **`apply --plan FILE --confirm-count N --confirm-plan-sha256 SHA`**: 파일 내용 SHA, 확인 수와 SHA, 현재 DB·파일로 다시 만든 계획의 SHA가 모두 같아야 시작한다. 하나라도 다르면 아무것도 바꾸지 않는다. 순서는 교체 → 복원 → 영구 삭제이며 각 항목은 기존 관리형 경로가 자체 Doctor·backup·actual run·journal로 처리한다.
-  - 교체: `library_management.apply_preferred_copy`(기존 `preferred_copy_preview`·`_restore_quarantine_file`·`user_quarantine`의 조합). 밀려난 보관본은 `trash_bin/replaced_after_ai_audit`에 보존되고 그 item은 `cleared`(`actor=user_approval`)가 된다. 관계 decision은 만들지 않는다.
+  - 재검증: 각 관리형 경로는 자기 root lock을 잡은 직후, 변경 전에 `revalidate` 콜백으로 새 계획을 만든다. 실행할 항목이 같은 SHA·keep·판정·`preview_sha256`으로 그대로 있어야 하고, 아니면 아무것도 바꾸지 않고 멈춘다. 완료된 batch의 계획은 실행하지 않는다.
+  - 교체: `library_management.apply_preferred_copy`(기존 `preferred_copy_preview`·`_restore_quarantine_file`·`user_quarantine`의 조합). 밀려난 보관본은 `trash_bin/replaced_after_ai_audit`에 보존된다. 그 item은 격리 commit과 같은 transaction에서 바로 `cleared`(`actor=user_approval`, 이 batch)로 생기고, 방향이 반대인 원래 판정을 붙이지 않는다. 관계 decision은 만들지 않는다.
   - 복원: `apply_restore(approval=...)`. decision `evidence_json`에 `actor=user_approval`, `assessment_id`, `batch_id`, `cleanup_plan_sha256`을 남긴다. 활성 distinct/variant 관계는 1단계 auditor의 `active_distinct_decision_for_pair` 검사로 같은 쌍의 자동 격리를 막는다.
   - 영구 삭제: `purge_preview`/`apply_purge`(200개 단위).
   - 중간 실패는 그 지점에서 멈추고 실패 요약을 반환하며 batch는 열어 둔다. 성공하면 batch를 닫고 결과(대상 수, 자동 정리 수, AI가 읽은 쌍·문자 수, 오탐 수, 보류·차단 수)를 `result_json`에 남긴다.
@@ -135,12 +150,21 @@ copy_selection v2는 이동 직전에 이미 계산되므로 추가로 파일을
 - **읽기 전용.** DB는 `mode=ro`와 `PRAGMA query_only`로 연다(TEMP 쓰기도 거부). WAL reader는 `-shm`의 read mark만 갱신하며 DB 파일·`-wal`은 바꾸지 않고 checkpoint하지 않는다. 장시간 작업은 SQLite backup API 사본을 쓴다. 파일은 읽기만 하고 `--output`은 새 파일에만 쓴다(덮어쓰기 거부).
 - **한 번 읽기.** `operations`의 격리·자식 행을 한 번 읽어 메모리에서 처분 여부와 계보를 계산한다. schema 19에는 계보 인덱스가 없다.
 - **계보.** keep이 비활성이면 그 파일의 최신 미복원 격리 operation의 `keep_file_id`를 따라 활성 house 파일까지 간다(최대 16단계). 끊김·순환은 `blocked`.
-- **근거 선택.** 기록 keep(계보가 있으면 현재 keep도)과의 `review_items` 모든 행과 격리 시각 이전 `pair_cache` 행을 후보로 모아 copy_selection·양방향·단방향 순으로 고른다. 뒤에 생긴 사람·복원 review 행이 기계 근거를 가리지 않게 한다. 근거 좌우는 기록된 raw SHA로 정하고, SHA로 확인되지 않으면 `evidence_side_unverified`.
-- **`auto_clear`.** exact는 현재 keep과 raw SHA가 다시 같을 때(계보 깊이 무관). 본문 격리는 계보 0단계, keep 미변경, 양방향 95% 이상(또는 정규화 SHA 동일), copy_selection `policy_default`·`prefer_copy`(keep 쪽)·정규화 동일, 사람 관계·판본 불일치·보류 없음.
+- **근거 선택.** 후보는 schema 20의 commit 시점 근거 행, 기록 keep(계보가 있으면 현재 keep도)과의 `review_items` 모든 행, 격리 시각 이전 `pair_cache` 행이다.
+  - 기록에 raw SHA 쌍이 있으면 현재 (discard, keep) 바이트와 어느 방향으로든 정확히 같아야 하고, 다르면 다른 바이트의 기록으로 보고 버린다. SHA가 없으면 기록의 fingerprint 쌍이 operation의 fingerprint와 같을 때만 확인된 것으로 친다. 확인되지 않은 근거는 정규화 동일이어도 `evidence_side_unverified`다.
+  - `copy_selection_revalidated`는 기록 당시의 (source, keep) file ID·SHA로 방향을 정하고, 지금 쌍과 맞지 않으면 쓰지 않는다.
+  - 순위: 확인된 근거 → 유효한 copy selection(진단 아님, 비교 완료) → 양방향 → 단방향 → commit 근거 → 기록 keep 순이다. 뒤에 생긴 사람·복원 review 행이나 실패한 진단이 기계 근거를 가리지 않는다.
+- **`auto_clear`.** exact는 현재 keep과 raw SHA가 다시 같을 때(계보 깊이 무관). 본문 격리는 다음을 모두 만족해야 한다.
+  - 계보 0단계, keep 미변경
+  - 양방향 모두 `text_preview`의 ordered-body 동일성 규칙 충족: 95% 이상, 길이 정보가 있으면 최소 원문 길이와 최대 불일치 상한까지. 정규화 SHA 동일도 인정한다.
+  - 확인된 copy selection `policy_default`·`prefer_copy`(keep 쪽)·정규화 동일. `copy_selection_diagnostic`(동일성 미확립)과 `status`가 `compared`가 아닌 결과(`character_refinement_only` 등)는 근거가 아니다(`copy_selection_diagnostic_only`·`copy_selection_uncompared`).
+  - 사람 관계·판본 불일치·보류 없음
+  - 재사용은 그 operation의 가장 최근 AI 판정 하나만 본다. 더 오래된 판정이 다시 맞아도 되살리지 않는다.
+- **`sweep_deferred`.** AI 판정 없이 `user_approved_discard` 폴더 근거로 `cleared`인 항목은 2단계에서 `needs_ai`가 아니라 `sweep_deferred`로 분류된다(결정 사항 5).
 - **보류는 자동 정리하지 않음.** `AI_followup_originals` 폴더(`hold_merge`)와 현재 SHA가 같은 이전 AI 의견 `preserve`·`ai_followup`·`human`은 `needs_ai`에 남는다.
-- **device drift.** inode·size·mtime이 같고 `st_dev`만 다르면 SHA 확인 뒤 차단하지 않고 `execution_notes`에 `*_device_drift`를 남긴다. 관리형 실행 전에 원버튼 device rebind가 필요하다. `--no-hash`에서는 내용 교체와 구별할 수 없으므로 `blocked`.
+- **device drift.** inode·size·mtime이 같고 `st_dev`만 다르면, 기록된 raw SHA(operation 또는 fingerprint)와 현재 바이트가 같을 때만 차단하지 않고 `execution_notes`에 `*_device_drift`를 남긴다. 대조할 기록 SHA가 없으면 `identity_changed`로 차단한다. 관리형 실행 전에 원버튼 device rebind가 필요하다. `--no-hash`에서는 내용 교체와 구별할 수 없으므로 `blocked`.
 - **`--compute`.** 근거가 없거나 단방향뿐인 계보 0단계 TXT 쌍은 현재 SHA를 확인한 바이트로 `assess_copy_pair`를 메모리에서 실행해 근거를 대신한다. DB에 기록하지 않는다. 다른 이유(관계·보류·계보)가 있으면 실행하지 않는다.
-- **`packet` 발췌.** 기록되거나(`--compute`로) 계산된 copy_selection 차이 구간을 정규화 좌표에서 원문 줄 번호로 역매핑하고, 앞뒤 문맥·직전 회차 제목·대응 구간을 문자 상한(구간 2,000자, 전체 40,000자) 안에서 낸다. 구간 내용 SHA를 다시 계산해 `content_sha256_verified`로 대조한다. TXT 쌍만 지원하고 EPUB은 `ai_review_tools.py`로 넘긴다.
+- **`packet` 발췌.** 기록된 차이 구간은 그 근거가 현재 keep에 대한 것일 때(계보 0단계 또는 현재 keep 근거)만 쓴다. 계보가 이동했으면 `--compute`로 현재 keep과 다시 계산한다. 계산은 queue가 해시한 identity와 같은 파일을 읽었을 때만 쓴다. 이렇게 얻은 copy_selection 차이 구간을 정규화 좌표에서 원문 줄 번호로 역매핑하고, 앞뒤 문맥·직전 회차 제목·대응 구간을 문자 상한(구간 2,000자, 전체 40,000자) 안에서 낸다. 구간 내용 SHA를 다시 계산해 `content_sha256_verified`로 대조한다. TXT 쌍만 지원하고 EPUB은 `ai_review_tools.py`로 넘긴다.
 - **inventory.** 대상 operation ID, discard·현재 keep file ID와 raw SHA를 정렬해 `inventory_sha256`으로 고정한다. 이후 `plan`·`apply`가 이 값으로 재대조한다.
 
 
