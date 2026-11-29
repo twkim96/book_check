@@ -15,7 +15,6 @@ import argparse
 import hashlib
 import json
 import os
-import stat
 import subprocess
 import sys
 import unicodedata
@@ -223,7 +222,7 @@ def _approved_snapshot(row, item, prefix, *, required=True):
     for field, value in expected.items():
         if field not in snapshot:
             raise ValueError(f"unsupported {prefix} expected snapshot field: {field}")
-        if snapshot[field] != value:
+        if field != "ctime_ns" and snapshot[field] != value:
             raise RuntimeError(
                 f"{prefix} expected snapshot mismatch: "
                 f"{row['canonical_path']}: {field}"
@@ -268,11 +267,11 @@ def _assert_explicit_plan_snapshots(conn, plan, *, resumed_file_ids=()):
                     f"explicit restore approval bytes changed: {file_id}"
                 )
             continue
-        if current != expected:
-            changed = sorted(
-                key for key in set(current) | set(expected)
-                if current.get(key) != expected.get(key)
-            )
+        changed = sorted(
+            key for key in set(current) | set(expected)
+            if key != "ctime_ns" and current.get(key) != expected.get(key)
+        )
+        if changed:
             raise RuntimeError(
                 f"explicit {label} approval snapshot changed: {file_id}: "
                 + ",".join(changed)
@@ -517,12 +516,6 @@ def build_plan(conn, delete_list, extra_plan):
     ]
     if len(destination_keys) != len(set(destination_keys)):
         raise RuntimeError("explicit restore destinations must be unique")
-    recent_names = [
-        unicodedata.normalize("NFC", Path(item["destination_rel"]).name).casefold()
-        for item in explicit_restore
-    ]
-    if len(recent_names) != len(set(recent_names)):
-        raise RuntimeError("explicit restore recent-link names must be unique")
 
     all_discard_ids = delete_ids | {item["file_id"] for item in explicit}
     for item in delete_rows + explicit:
@@ -778,17 +771,17 @@ def _verified_resume_operation(conn, plan, item, destination, house, temp):
     evidence = inspect_regular_file(destination)
     operation_identity = (
         operation["destination_dev"], operation["destination_ino"],
-        operation["destination_ctime_ns"], operation["destination_size"],
+        operation["destination_size"],
         operation["destination_mtime_ns"], operation["destination_sha256"],
     )
     current_identity = (
-        evidence.dev, evidence.ino, evidence.ctime_ns,
+        evidence.dev, evidence.ino,
         evidence.size, evidence.mtime_ns, evidence.sha256,
     )
     row_identity = (
-        row["dev"], row["ino"], row["ctime_ns"], row["size"], row["mtime_ns"]
+        row["dev"], row["ino"], row["size"], row["mtime_ns"]
     )
-    if operation_identity != current_identity or row_identity != current_identity[:5]:
+    if operation_identity != current_identity or row_identity != current_identity[:4]:
         raise RuntimeError("restore resume destination is not the journal-owned file")
     if evidence.sha256 != item["restore_snapshot"]["raw_sha256"]:
         raise RuntimeError("restore resume bytes differ from the approved SHA-256")
@@ -801,62 +794,21 @@ def _verified_resume_operation(conn, plan, item, destination, house, temp):
 
 
 def _preflight_explicit_restores(conn, plan, house, temp):
-    recent_dir = Path(house) / "_최근"
     prepared = {}
     destinations = set()
-    recent_names = set()
     for item in plan.get("explicit_restore", []):
         destination = _explicit_restore_destination(house, item)
         destination_key = unicodedata.normalize("NFC", str(destination)).casefold()
-        recent_key = unicodedata.normalize("NFC", destination.name).casefold()
-        if destination_key in destinations or recent_key in recent_names:
-            raise RuntimeError("explicit restore destination/recent link is duplicated")
+        if destination_key in destinations:
+            raise RuntimeError("explicit restore destination is duplicated")
         resume_operation = _verified_resume_operation(
             conn, plan, item, destination, house, temp
         )
-        existing_link_evidence = None
-        if resume_operation is None:
-            if destination.exists() or destination.is_symlink():
-                raise RuntimeError(
-                    f"explicit restore destination already exists: {destination}"
-                )
-            recent_link = recent_dir / destination.name
-            if os.path.lexists(recent_link):
-                raise RuntimeError(
-                    f"explicit restore recent link already exists: {recent_link}"
-                )
-            folderling.ensure_recent_link_slot(destination.name, str(recent_dir))
-        elif os.path.lexists(recent_dir / destination.name):
-            recent_link = recent_dir / destination.name
-            review = _assert_restore_review_snapshot(
-                item,
-                _restore_review_state(conn, item, allow_decided=True),
+        if resume_operation is None and (destination.exists() or destination.is_symlink()):
+            raise RuntimeError(
+                f"explicit restore destination already exists: {destination}"
             )
-            existing_link_evidence = _verified_existing_recent_link(
-                review, recent_link, destination
-            )
-            if existing_link_evidence is None:
-                entry = resume_operation["intent_entry"]
-                info = os.lstat(recent_link)
-                target = (
-                    os.readlink(recent_link) if stat.S_ISLNK(info.st_mode) else None
-                )
-                if (
-                    entry.get("recent_link_path") != str(recent_link)
-                    or entry.get("recent_link_target") != str(destination)
-                    or target != str(destination)
-                ):
-                    raise RuntimeError(
-                        f"existing recent link has no matching restore intent: {recent_link}"
-                    )
-                existing_link_evidence = {
-                    "dev": info.st_dev,
-                    "ino": info.st_ino,
-                    "ctime_ns": info.st_ctime_ns,
-                    "target": target,
-                }
         destinations.add(destination_key)
-        recent_names.add(recent_key)
         review = _assert_restore_review_snapshot(
             item,
             _restore_review_state(
@@ -865,46 +817,10 @@ def _preflight_explicit_restores(conn, plan, house, temp):
         )
         prepared[item["file_id"]] = {
             "destination": destination,
-            "recent_dir": recent_dir,
             "review": review,
             "resume_operation": resume_operation,
-            "existing_link_evidence": existing_link_evidence,
         }
     return prepared
-
-
-def _create_owned_recent_link(destination, recent_dir):
-    folderling.create_recent_link(
-        str(destination), destination.name, str(recent_dir)
-    )
-    link_path = recent_dir / destination.name
-    info = os.lstat(link_path)
-    if not stat.S_ISLNK(info.st_mode):
-        raise RuntimeError(f"created recent path is not a symlink: {link_path}")
-    return link_path, {
-        "dev": info.st_dev,
-        "ino": info.st_ino,
-        "ctime_ns": info.st_ctime_ns,
-        "target": os.readlink(link_path),
-    }
-
-
-def _remove_owned_recent_link(link_path, expected):
-    try:
-        info = os.lstat(link_path)
-    except FileNotFoundError:
-        return
-    actual = {
-        "dev": info.st_dev,
-        "ino": info.st_ino,
-        "ctime_ns": info.st_ctime_ns,
-        "target": os.readlink(link_path) if stat.S_ISLNK(info.st_mode) else None,
-    }
-    if not stat.S_ISLNK(info.st_mode) or actual != expected:
-        raise RuntimeError(
-            f"recent link changed; refusing cleanup: {link_path}"
-        )
-    os.unlink(link_path)
 
 
 def _restore_disposition_payload(conn, item, review, operation_id, destination):
@@ -962,7 +878,7 @@ def _stamp_explicit_restore_disposition(
         raise RuntimeError("existing restore disposition does not match this plan")
     payload["explicit_restore_disposition"] = {
         **expected,
-        **({"recent_link": prior["recent_link"]} if prior and prior.get("recent_link") else {}),
+        **({"recent_link": prior["recent_link"]} if prior and "recent_link" in prior else {}),
     }
     with decision_store.transaction(conn):
         updated = conn.execute(
@@ -980,146 +896,65 @@ def _stamp_explicit_restore_disposition(
     return expected
 
 
-def _stamp_explicit_restore_recent_link(conn, review, link_path, evidence):
-    row = conn.execute(
-        "SELECT evidence_json FROM review_items WHERE review_id = ?",
-        (review["review_id"],),
-    ).fetchone()
-    try:
-        payload = json.loads(row["evidence_json"] or "{}")
-    except (TypeError, json.JSONDecodeError) as exc:
-        raise RuntimeError("restore disposition evidence is unreadable") from exc
-    disposition = payload.get("explicit_restore_disposition")
-    if not isinstance(disposition, dict):
-        raise RuntimeError("restore disposition must be stamped before recent link")
-    disposition["recent_link"] = {
-        "path": str(link_path),
-        **evidence,
-    }
-    with decision_store.transaction(conn):
-        updated = conn.execute(
-            """
-            UPDATE review_items SET evidence_json = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE review_id = ? AND state = 'decided' AND decision_id = ?
-            """,
-            (
-                json.dumps(payload, ensure_ascii=False, sort_keys=True),
-                review["review_id"], review["decision_id"],
-            ),
-        )
-        if updated.rowcount != 1:
-            raise RuntimeError("restore recent-link review changed")
-
-
-def _verified_existing_recent_link(review, link_path, destination):
-    if not os.path.lexists(link_path):
-        return None
-    try:
-        payload = json.loads(review.get("evidence_json") or "{}")
-    except (TypeError, json.JSONDecodeError):
-        payload = {}
-    expected = (
-        payload.get("explicit_restore_disposition", {}).get("recent_link")
-    )
-    if expected is None:
-        return None
-    info = os.lstat(link_path)
-    actual = {
-        "path": str(link_path),
-        "dev": info.st_dev,
-        "ino": info.st_ino,
-        "ctime_ns": info.st_ctime_ns,
-        "target": os.readlink(link_path) if stat.S_ISLNK(info.st_mode) else None,
-    }
-    if (
-        not stat.S_ISLNK(info.st_mode)
-        or actual["target"] != str(destination)
-        or expected != actual
-    ):
-        raise RuntimeError(
-            f"existing recent link is not owned by this restore: {link_path}"
-        )
-    return {key: actual[key] for key in ("dev", "ino", "ctime_ns", "target")}
-
-
 def _complete_explicit_restore(
     conn, item, prepared, *, run_id=None, operation_group_id=None
 ):
     destination = prepared["destination"]
     review = prepared["review"]
     operation = prepared["resume_operation"]
-    recent_dir = prepared["recent_dir"]
-    recent_link = recent_dir / destination.name
-    existing_link = prepared.get("existing_link_evidence")
-    created_link = None
-    created_evidence = None
-    try:
-        if operation is not None and operation["state"] == "db_done":
-            recovered = decision_store.recover_interrupted_operation(
-                conn, operation["operation_id"]
-            )
-            if recovered != "committed":
-                raise RuntimeError(
-                    "restore resume operation did not commit during recovery: "
-                    f"{recovered}"
-                )
-            operation["state"] = recovered
-        if operation is None:
-            restored_item = user_queue_accept_to_house(
-                conn,
-                file_id=item["file_id"],
-                destination=destination,
-                run_id=run_id,
-                operation_group_id=operation_group_id,
-            )
-            operation_id = restored_item["operation_id"]
-        else:
-            operation_id = operation["operation_id"]
-            restored_item = {
-                "operation_id": operation_id,
-                "action": "user_queue_accept_resume",
-                "file_id": item["file_id"],
-                "source_path": operation["source_path"],
-                "dest_path": operation["dest_path"],
-            }
-        if review["state"] != "decided":
-            decision_id = decision_store.apply_decision(
-                conn,
-                review_id=review["review_id"],
-                candidate_file_id=review["candidate_file_id"],
-                reference_file_id=review["reference_file_id"],
-                verdict="distinct_work",
-                note=item["note"],
-                allowed_active_run_id=run_id,
-            )
-            review = {
-                **review,
-                "state": "decided",
-                "decision_id": decision_id,
-            }
-        else:
-            decision_id = review["decision_id"]
-        decision_store.record_human_restore_disposition(
-            conn, item["file_id"], reason="user_selected_restore"
+    if operation is not None and operation["state"] == "db_done":
+        recovered = decision_store.recover_interrupted_operation(
+            conn, operation["operation_id"]
         )
-        _stamp_explicit_restore_disposition(
-            conn, item, review, operation_id, destination
-        )
-        if existing_link is None:
-            created_link, created_evidence = _create_owned_recent_link(
-                destination, recent_dir
+        if recovered != "committed":
+            raise RuntimeError(
+                "restore resume operation did not commit during recovery: "
+                f"{recovered}"
             )
-            recent_link = created_link
-        link_evidence = created_evidence or existing_link
-        _stamp_explicit_restore_recent_link(
-            conn, review, recent_link, link_evidence
+        operation["state"] = recovered
+    if operation is None:
+        restored_item = user_queue_accept_to_house(
+            conn,
+            file_id=item["file_id"],
+            destination=destination,
+            run_id=run_id,
+            operation_group_id=operation_group_id,
         )
-    except BaseException:
-        if created_link is not None:
-            _remove_owned_recent_link(created_link, created_evidence)
-        raise
+        operation_id = restored_item["operation_id"]
+    else:
+        operation_id = operation["operation_id"]
+        restored_item = {
+            "operation_id": operation_id,
+            "action": "user_queue_accept_resume",
+            "file_id": item["file_id"],
+            "source_path": operation["source_path"],
+            "dest_path": operation["dest_path"],
+        }
+    if review["state"] != "decided":
+        decision_id = decision_store.apply_decision(
+            conn,
+            review_id=review["review_id"],
+            candidate_file_id=review["candidate_file_id"],
+            reference_file_id=review["reference_file_id"],
+            verdict="distinct_work",
+            note=item["note"],
+            allowed_active_run_id=run_id,
+        )
+        review = {
+            **review,
+            "state": "decided",
+            "decision_id": decision_id,
+        }
+    else:
+        decision_id = review["decision_id"]
+    decision_store.record_human_restore_disposition(
+        conn, item["file_id"], reason="user_selected_restore"
+    )
+    _stamp_explicit_restore_disposition(
+        conn, item, review, operation_id, destination
+    )
     return (
-        {**restored_item, "recent_link": str(recent_link)},
+        {**restored_item, "recent_link": None},
         {
             "file_id": item["file_id"],
             "reference_file_id": item["reference_file_id"],
@@ -1483,11 +1318,9 @@ def execute(
                 if (
                     fingerprint["canonical_path"] != fingerprint["file_path"]
                     or (
-                        fingerprint["dev"], fingerprint["ino"],
-                        fingerprint["ctime_ns"]
+                        fingerprint["dev"], fingerprint["ino"]
                     ) != (
-                        fingerprint["file_dev"], fingerprint["file_ino"],
-                        fingerprint["file_ctime_ns"]
+                        fingerprint["file_dev"], fingerprint["file_ino"]
                     )
                 ):
                     with decision_store.transaction(conn):

@@ -198,7 +198,6 @@ def _state_db_storage_identity(path: os.PathLike | str) -> tuple:
         return (
             info.st_dev,
             info.st_ino,
-            info.st_ctime_ns,
             info.st_size,
             info.st_mtime_ns,
         )
@@ -340,7 +339,7 @@ def _clear_backup_evidence_cache_for_tests() -> None:
 
 
 def _verify_backup_evidence(
-    backup_path: str, expected_sha256: str | None = None
+    backup_path: str, expected_sha256: str | None = None, *, force=False
 ) -> str:
     path = Path(backup_path)
     try:
@@ -358,7 +357,8 @@ def _verify_backup_evidence(
     cached = _BACKUP_EVIDENCE_CACHE.get(cache_key)
     if (
         cached is not None
-        and cached["identity"] == identity
+        and not force
+        and _identity_matches(cached["identity"], identity)
         and (expected_sha256 is None or cached["sha256"] == expected_sha256)
     ):
         return cached["sha256"]
@@ -495,272 +495,9 @@ def issue_prevalidated_actual_run_token(
     return run_id, receipt
 
 
-def refresh_verified_managed_ctime_identities(
-    conn: sqlite3.Connection,
-    *,
-    backup_path: os.PathLike | str,
-    house_dir: os.PathLike | str,
-    temp_dir: os.PathLike | str,
-    current_file_ids: tuple[str, ...] = (),
-) -> dict:
-    """Repair metadata-only ctime drift after proving the bytes are unchanged.
-
-    chmod, xattr, quarantine-attribute removal, and similar macOS metadata
-    operations can change ctime without changing a file's inode, size, mtime,
-    or content.  Managed files remain strict in Doctor because a same-inode
-    content rewrite with a restored mtime must not be trusted blindly.  This
-    preflight maintenance path is the narrow exception: it hashes each exact
-    ctime-only Doctor failure through a no-follow descriptor and requires the
-    current raw SHA-256 to equal the immutable current fingerprint.
-
-    Only the active file and filename-analysis ctime projection is refreshed.
-    The fingerprint row remains immutable; the auditor will create/reuse a
-    current-identity fingerprint during the authorized run.
-    """
-    from mutation_io import (
-        assert_mutation_lock_for_roots_held,
-        canonical_absolute_path,
-        inspect_open_regular_file_fd,
-        opened_directory_nofollow,
-        opened_regular_file_nofollow,
-    )
-
-    assert_mutation_lock_for_roots_held(house_dir, temp_dir)
-    roots = tuple(
-        canonical_absolute_path(Path(value).expanduser())
-        for value in (house_dir, temp_dir)
-    )
-    root_devices = {}
-    for root in roots:
-        with opened_directory_nofollow(root) as root_fd:
-            info = os.fstat(root_fd)
-        if not stat.S_ISDIR(info.st_mode):
-            raise RuntimeError(
-                f"verified ctime refresh root is not a directory: {root}"
-            )
-        root_devices[root] = info.st_dev
-
-    def owning_root(path: Path) -> Path:
-        matches = []
-        for root in roots:
-            try:
-                path.relative_to(root)
-            except ValueError:
-                continue
-            matches.append(root)
-        if not matches:
-            raise RuntimeError(
-                f"verified ctime refresh path is outside configured roots: {path}"
-            )
-        return max(matches, key=lambda value: len(value.parts))
-
-    backup_sha256 = _verify_backup_evidence(str(backup_path))
-    pending_actual = conn.execute(
-        """
-        SELECT run_id, state FROM actual_runs
-        WHERE state IN ('approved', 'active')
-        ORDER BY approved_at LIMIT 1
-        """
-    ).fetchone()
-    if pending_actual is not None:
-        raise RuntimeError(
-            "verified ctime refresh requires no approved or active actual run: "
-            f"{pending_actual['run_id']} ({pending_actual['state']})"
-        )
-    gate = conn.execute(
-        "SELECT value FROM settings WHERE key = 'actual_mutation_enabled'"
-    ).fetchone()
-    approved_setting = conn.execute(
-        "SELECT value FROM settings WHERE key = 'approved_run_id'"
-    ).fetchone()
-    if (gate is not None and gate["value"] != "0") or approved_setting is not None:
-        raise RuntimeError(
-            "verified ctime refresh requires the actual mutation gate to be disabled"
-        )
-
-    issues = doctor_issues(conn)
-    allowed_issue_kinds = {
-        "stale_identity",
-        "managed_folder_identity_stale",
-    }
-    unexpected = [
-        issue for issue in issues if issue["kind"] not in allowed_issue_kinds
-    ]
-    if unexpected:
-        raise RuntimeError(
-            "verified ctime refresh blocked by another Doctor issue: "
-            f"{unexpected[0]['kind']}"
-        )
-    stale_file_ids = {
-        issue["file_id"] for issue in issues if issue["kind"] == "stale_identity"
-    }
-    if not stale_file_ids:
-        return {
-            "applied": False,
-            "file_count": 0,
-            "backup_sha256": backup_sha256,
-        }
-
-    rows = conn.execute(
-        """
-        SELECT
-            f.file_id, f.canonical_path, f.dev, f.ino, f.ctime_ns,
-            f.size, f.mtime_ns, f.assignment_state, f.current_fingerprint_id,
-            fp.file_id AS fingerprint_file_id,
-            fp.canonical_path AS fingerprint_path,
-            fp.dev AS fingerprint_dev, fp.ino AS fingerprint_ino,
-            fp.ctime_ns AS fingerprint_ctime_ns,
-            fp.size AS fingerprint_size, fp.mtime_ns AS fingerprint_mtime_ns,
-            fp.raw_sha256 AS fingerprint_raw_sha256
-        FROM files AS f
-        LEFT JOIN fingerprints AS fp
-          ON fp.fingerprint_id = f.current_fingerprint_id
-        WHERE f.active = 1
-        ORDER BY f.canonical_path
-        """
-    ).fetchall()
-    rows_by_id = {row["file_id"]: row for row in rows}
-    claimed = frozenset(current_file_ids)
-    candidates = []
-
-    for file_id in sorted(stale_file_ids):
-        row = rows_by_id.get(file_id)
-        if row is None:
-            raise RuntimeError(
-                f"verified ctime refresh cannot find active file: {file_id}"
-            )
-        path = Path(row["canonical_path"])
-        root = owning_root(path)
-        with opened_regular_file_nofollow(path) as file_fd:
-            evidence = inspect_open_regular_file_fd(file_fd)
-        if evidence.dev != root_devices[root]:
-            raise RuntimeError(
-                f"verified ctime refresh file is not on its configured root: {path}"
-            )
-
-        # A device-number change is handled by the mount-wide guarded rebind
-        # that immediately follows this step.  Any same-device inode change is
-        # a real identity replacement and must remain fail-closed.
-        if row["dev"] != evidence.dev:
-            continue
-        if row["ino"] != evidence.ino:
-            raise RuntimeError(
-                f"verified ctime refresh found an inode replacement: {path}"
-            )
-        if row["size"] != evidence.size or row["mtime_ns"] != evidence.mtime_ns:
-            raise RuntimeError(
-                f"verified ctime refresh found changed size or mtime: {path}"
-            )
-        if row["ctime_ns"] == evidence.ctime_ns:
-            raise RuntimeError(
-                f"verified ctime refresh Doctor evidence is no longer current: {path}"
-            )
-        if row["assignment_state"] != "managed":
-            raise RuntimeError(
-                f"verified ctime refresh requires a managed file: {path}"
-            )
-        if file_id in claimed:
-            raise RuntimeError(
-                f"verified ctime refresh refuses a claimed review action: {path}"
-            )
-        fingerprint_matches_stored_identity = bool(
-            row["current_fingerprint_id"] is not None
-            and row["fingerprint_file_id"] == file_id
-            and row["fingerprint_path"] == row["canonical_path"]
-            and row["fingerprint_dev"] == row["dev"]
-            and row["fingerprint_ino"] == row["ino"]
-            and row["fingerprint_ctime_ns"] == row["ctime_ns"]
-            and row["fingerprint_size"] == row["size"]
-            and row["fingerprint_mtime_ns"] == row["mtime_ns"]
-            and row["fingerprint_raw_sha256"]
-        )
-        if not fingerprint_matches_stored_identity:
-            raise RuntimeError(
-                f"verified ctime refresh lacks a current raw fingerprint: {path}"
-            )
-        if evidence.sha256 != row["fingerprint_raw_sha256"]:
-            raise RuntimeError(
-                f"verified ctime refresh raw SHA-256 mismatch: {path}"
-            )
-        candidates.append((row, evidence))
-
-    if not candidates:
-        return {
-            "applied": False,
-            "file_count": 0,
-            "backup_sha256": backup_sha256,
-        }
-
-    with transaction(conn):
-        _verify_backup_evidence(str(backup_path), backup_sha256)
-        if doctor_issues(conn) != issues:
-            raise RuntimeError(
-                "Doctor evidence changed during verified ctime refresh"
-            )
-        for row, evidence in candidates:
-            path = Path(row["canonical_path"])
-            with opened_regular_file_nofollow(path) as file_fd:
-                current = inspect_open_regular_file_fd(file_fd)
-            if current != evidence:
-                raise RuntimeError(
-                    f"managed file changed during verified ctime refresh: {path}"
-                )
-            cursor = conn.execute(
-                """
-                UPDATE files SET ctime_ns = ?, last_seen_at = CURRENT_TIMESTAMP
-                WHERE file_id = ? AND active = 1
-                  AND dev = ? AND ino = ? AND ctime_ns = ?
-                  AND size = ? AND mtime_ns = ?
-                  AND assignment_state = 'managed'
-                  AND current_fingerprint_id = ?
-                """,
-                (
-                    evidence.ctime_ns,
-                    row["file_id"],
-                    row["dev"],
-                    row["ino"],
-                    row["ctime_ns"],
-                    row["size"],
-                    row["mtime_ns"],
-                    row["current_fingerprint_id"],
-                ),
-            )
-            if cursor.rowcount != 1:
-                raise RuntimeError(
-                    f"managed file row changed during verified ctime refresh: {path}"
-                )
-            conn.execute(
-                """
-                UPDATE file_analysis
-                SET analyzed_ctime_ns = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE file_id = ? AND analyzed_size = ? AND analyzed_mtime_ns = ?
-                  AND (analyzed_ctime_ns IS NULL OR analyzed_ctime_ns = ?)
-                """,
-                (
-                    evidence.ctime_ns,
-                    row["file_id"],
-                    row["size"],
-                    row["mtime_ns"],
-                    row["ctime_ns"],
-                ),
-            )
-
-        remaining = doctor_issues(conn)
-        repaired_ids = {row["file_id"] for row, _ in candidates}
-        if any(
-            issue["kind"] == "stale_identity"
-            and issue["file_id"] in repaired_ids
-            for issue in remaining
-        ):
-            raise RuntimeError(
-                "Doctor still reports a refreshed managed ctime identity"
-            )
-
-    return {
-        "applied": True,
-        "file_count": len(candidates),
-        "backup_sha256": backup_sha256,
-    }
+def refresh_verified_managed_ctime_identities(conn, *, backup_path, house_dir, temp_dir, current_file_ids=()):
+    """Compatibility result: ctime no longer requires repair or a SHA pass."""
+    return {"applied": False, "file_count": 0, "backup_sha256": None}
 
 
 def rebind_mount_device_identities(
@@ -776,7 +513,7 @@ def rebind_mount_device_identities(
     Darwin may assign a different device number to the same mounted APFS data
     volume after a reboot/remount.  Doctor must continue to reject ordinary
     identity changes, so this maintenance path is deliberately narrower than a
-    Scanner reconcile: every current file/folder must retain inode, ctime, size,
+    Scanner reconcile: every current file/folder must retain inode, size,
     and mtime, and every affected stored device must move as one complete,
     one-to-one population to a configured root's current device.
 
@@ -918,7 +655,6 @@ def rebind_mount_device_identities(
             )
         if (
             row["ino"] != info.st_ino
-            or row["ctime_ns"] != info.st_ctime_ns
             or row["size"] != info.st_size
             or row["mtime_ns"] != info.st_mtime_ns
         ):
@@ -947,7 +683,7 @@ def rebind_mount_device_identities(
             raise RuntimeError(
                 f"automatic device rebind folder is not on its configured root: {path}"
             )
-        if row["ino"] != info.st_ino or row["ctime_ns"] != info.st_ctime_ns:
+        if row["ino"] != info.st_ino:
             raise RuntimeError(
                 f"automatic device rebind found a non-device folder change: {path}"
             )
@@ -1139,11 +875,11 @@ def _assert_manifest_leaf_matches_evidence(
     if hasattr(os, "getuid") and info.st_uid != os.getuid():
         raise RuntimeError("activation manifest pathname is not owned by the current user")
     identity = (
-        info.st_dev, info.st_ino, info.st_ctime_ns,
+        info.st_dev, info.st_ino, 0,
         info.st_size, info.st_mtime_ns,
     )
     expected = (
-        evidence.dev, evidence.ino, evidence.ctime_ns,
+        evidence.dev, evidence.ino, 0,
         evidence.size, evidence.mtime_ns,
     )
     if identity != expected:
@@ -1487,11 +1223,9 @@ def prepare_actual_run(
     return run_id, str(manifest_path)
 
 
-def _manifest_ctime_only_drift(current, expected):
-    return (
-        current != expected
-        and all(current[index] == expected[index] for index in (0, 1, 3, 4))
-    )
+def _identity_matches(current, expected):
+    """Compare dev/inode/size/mtime; legacy ctime occupies slot 2."""
+    return current[:2] + current[3:] == expected[:2] + expected[3:]
 
 
 def _assert_private_manifest_info(info):
@@ -1504,134 +1238,22 @@ def _assert_private_manifest_info(info):
         raise RuntimeError("actual run manifest identity is stale: unsafe file metadata")
 
 
-def _refresh_verified_manifest_ctime(conn, run):
-    """Refresh only ctime after revalidating the exact owned manifest bytes.
+def _assert_run_artifact_identity(run, prefix):
+    from mutation_io import opened_regular_file_nofollow
 
-    Unchanged evidence keeps the existing stat-only fast path. Metadata drift
-    requires a stable no-follow descriptor, the original device/inode/size/mtime
-    and SHA-256, and an active run rechecked under the writer transaction.
-    """
-    from mutation_io import (
-        inspect_open_regular_file_fd,
-        opened_directory_nofollow,
-    )
-
-    expected = _stored_identity(run, "manifest")
-    identity = _regular_file_identity(run["manifest_path"])
-    if identity == expected:
-        return run
-    if not _manifest_ctime_only_drift(identity, expected):
-        raise RuntimeError("actual run manifest identity is stale")
-
-    with (nullcontext() if conn.in_transaction else transaction(conn)):
-        current = conn.execute(
-            "SELECT * FROM actual_runs WHERE run_id = ? AND state = 'active'",
-            (run["run_id"],),
-        ).fetchone()
-        if current is None or any(
-            current[key] != run[key]
-            for key in ("manifest_path", "manifest_sha256", "house_root", "temp_root")
-        ):
-            raise RuntimeError("actual run changed during manifest ctime verification")
-        current_expected = _stored_identity(current, "manifest")
-        if current_expected not in (expected, identity):
-            raise RuntimeError("actual run manifest identity changed during ctime verification")
-        path = Path(current["manifest_path"])
-        with opened_directory_nofollow(path.parent) as parent_fd:
-            fd = os.open(
-                path.name,
-                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_CLOEXEC", 0),
-                dir_fd=parent_fd,
-            )
-            try:
-                _assert_private_manifest_info(os.fstat(fd))
-                evidence = inspect_open_regular_file_fd(fd)
-                verified_identity = (
-                    evidence.dev, evidence.ino, evidence.ctime_ns,
-                    evidence.size, evidence.mtime_ns,
-                )
-                if verified_identity != identity or evidence.sha256 != current["manifest_sha256"]:
-                    raise RuntimeError("actual run manifest identity is stale: SHA-256 or identity mismatch")
-                final = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-                _assert_private_manifest_info(final)
-                if (
-                    final.st_dev, final.st_ino, final.st_ctime_ns,
-                    final.st_size, final.st_mtime_ns,
-                ) != verified_identity or (
-                    _symlink_component(path) is not None
-                    or _regular_file_identity(path) != verified_identity
-                ):
-                    raise RuntimeError("actual run manifest pathname changed during ctime verification")
-                conn.execute(
-                    "UPDATE actual_runs SET manifest_ctime_ns = ? WHERE run_id = ?",
-                    (evidence.ctime_ns, run["run_id"]),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO settings(key, value, updated_at)
-                    VALUES (?, ?, CURRENT_TIMESTAMP)
-                    ON CONFLICT(key) DO UPDATE SET value = excluded.value,
-                        updated_at = excluded.updated_at
-                    """,
-                    (
-                        f"actual_run_manifest_ctime_refresh:{run['run_id']}",
-                        json.dumps({
-                            "previous_ctime_ns": current_expected[2],
-                            "verified_ctime_ns": evidence.ctime_ns,
-                            "manifest_sha256": evidence.sha256,
-                        }, sort_keys=True),
-                    ),
-                )
-            finally:
-                os.close(fd)
-        refreshed = conn.execute(
-            "SELECT * FROM actual_runs WHERE run_id = ?", (run["run_id"],)
-        ).fetchone()
-    return refreshed
-
-
-def _refresh_verified_backup_ctime(conn, run):
-    """Preserve exact backup bytes while correcting verified ctime-only drift."""
-    from mutation_io import FileEvidence, inspect_verified_destination
-
-    expected = _stored_identity(run, "backup")
-    identity = _regular_file_identity(run["backup_path"])
-    if identity == expected:
-        return run
-    if not _manifest_ctime_only_drift(identity, expected):
-        raise RuntimeError("actual run backup identity is stale")
+    path = run[f"{prefix}_path"]
     try:
-        evidence = inspect_verified_destination(
-            run["backup_path"], FileEvidence(*expected, run["backup_sha256"])
-        )
+        with opened_regular_file_nofollow(path) as fd:
+            info = os.fstat(fd)
+        current = (info.st_dev, info.st_ino, 0, info.st_size, info.st_mtime_ns)
+        if not _identity_matches(current, _stored_identity(run, prefix)):
+            raise RuntimeError(f"actual run {prefix} identity is stale")
     except (OSError, RuntimeError) as exc:
-        raise RuntimeError(f"actual run backup identity is stale: {exc}") from exc
-    verified = (evidence.dev, evidence.ino, evidence.ctime_ns, evidence.size, evidence.mtime_ns)
-    if verified != identity:
-        raise RuntimeError("actual run backup changed during ctime verification")
-    with (nullcontext() if conn.in_transaction else transaction(conn)):
-        current = conn.execute(
-            "SELECT * FROM actual_runs WHERE run_id = ? AND state = 'active'", (run["run_id"],)
-        ).fetchone()
-        if current is None or any(current[key] != run[key] for key in (
-            "backup_path", "backup_sha256", "house_root", "temp_root",
-        )) or _stored_identity(current, "backup") not in (expected, verified):
-            raise RuntimeError("actual run changed during backup ctime verification")
-        if _regular_file_identity(run["backup_path"]) != verified:
-            raise RuntimeError("actual run backup pathname changed during ctime verification")
-        conn.execute(
-            "UPDATE actual_runs SET backup_ctime_ns = ? WHERE run_id = ?", (evidence.ctime_ns, run["run_id"])
-        )
-        conn.execute(
-            "INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE "
-            "SET value=excluded.value, updated_at=CURRENT_TIMESTAMP",
-            (f"actual_run_backup_ctime_refresh:{run['run_id']}", json.dumps({
-                "previous_ctime_ns": expected[2], "verified_ctime_ns": evidence.ctime_ns,
-                "backup_sha256": evidence.sha256,
-            }, sort_keys=True)),
-        )
-        return conn.execute("SELECT * FROM actual_runs WHERE run_id = ?", (run["run_id"],)).fetchone()
+        raise RuntimeError(f"actual run {prefix} identity is stale: {exc}") from exc
+    if prefix == "manifest":
+        _assert_private_manifest_info(info)
+    elif info.st_nlink != 1 or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
+        raise RuntimeError("actual run backup identity is stale: unsafe file metadata")
 
 
 def assert_active_actual_run(
@@ -1651,10 +1273,10 @@ def assert_active_actual_run(
     if not row["manifest_path"] or not row["manifest_sha256"]:
         raise RuntimeError("actual run manifest evidence is missing")
     try:
-        row = _refresh_verified_backup_ctime(conn, row)
-        row = _refresh_verified_manifest_ctime(conn, row)
+        _assert_run_artifact_identity(row, "backup")
+        _assert_run_artifact_identity(row, "manifest")
         if full_evidence:
-            _verify_backup_evidence(row["backup_path"], row["backup_sha256"])
+            _verify_backup_evidence(row["backup_path"], row["backup_sha256"], force=True)
             if sha256_file(row["manifest_path"]) != row["manifest_sha256"]:
                 raise RuntimeError("actual run manifest SHA-256 mismatch")
     except RuntimeError as exc:
@@ -1696,8 +1318,9 @@ _MANIFEST_LOOKUP_CACHE = {}
 
 def _actual_run_manifest_lookup(run):
     from mutation_io import evidence_matches, FileEvidence, read_json_with_evidence
+    _assert_run_artifact_identity(run, "manifest")
     identity = _regular_file_identity(run["manifest_path"])
-    key = (run["manifest_path"], identity, run["manifest_sha256"])
+    key = (run["manifest_path"], identity[:2] + identity[3:], run["manifest_sha256"])
     cached = _MANIFEST_LOOKUP_CACHE.get(key)
     if cached is not None:
         return cached
@@ -1707,20 +1330,8 @@ def _actual_run_manifest_lookup(run):
         run["manifest_size"], run["manifest_mtime_ns"], run["manifest_sha256"],
     )
     if not evidence_matches(evidence, expected):
-        # Callers may retain the run snapshot returned before an OS metadata
-        # update. Reusing that snapshot still requires the exact original bytes;
-        # cache keys include current ctime, so this path cannot reuse stale data.
-        observed = (
-            evidence.dev, evidence.ino, evidence.ctime_ns,
-            evidence.size, evidence.mtime_ns,
-        )
-        if (
-            not _manifest_ctime_only_drift(observed, _stored_identity(run, "manifest"))
-            or evidence.sha256 != expected.sha256
-            or observed != _regular_file_identity(run["manifest_path"])
-        ):
-            raise RuntimeError("actual run manifest identity or SHA-256 mismatch")
-        _assert_private_manifest_info(os.stat(run["manifest_path"], follow_symlinks=False))
+        raise RuntimeError("actual run manifest identity or SHA-256 mismatch")
+    _assert_run_artifact_identity(run, "manifest")
     if payload.get("run_id") != run["run_id"]:
         raise RuntimeError("actual run manifest run_id mismatch")
     lookup = _manifest_lookup_from_records(payload.get("files", []))
@@ -1728,34 +1339,6 @@ def _actual_run_manifest_lookup(run):
     _MANIFEST_LOOKUP_CACHE[key] = lookup
     return lookup
 
-
-def _verified_file_ctime_receipt_matches(conn, run, path, expected, evidence):
-    """Accept only the identity chain proved by this active run's SHA checks."""
-    from mutation_io import inspect_verified_destination
-
-    current = (evidence.dev, evidence.ino, evidence.ctime_ns, evidence.size, evidence.mtime_ns)
-    if conn is None or not _manifest_ctime_only_drift(current, expected):
-        return False
-    row = conn.execute(
-        "SELECT f.file_id, f.current_fingerprint_id, s.value "
-        "FROM files AS f JOIN settings AS s "
-        "ON s.key = 'actual_run_file_ctime_refresh:' || ? || ':' || f.file_id "
-        "JOIN actual_runs AS r ON r.run_id = ? AND r.state = 'active' "
-        "WHERE f.active = 1 AND f.canonical_path = ? "
-        "AND f.dev = ? AND f.ino = ? AND f.ctime_ns = ? AND f.size = ? AND f.mtime_ns = ?",
-        (run["run_id"], run["run_id"], str(path), *current),
-    ).fetchone()
-    if row is None:
-        return False
-    receipt = json.loads(row["value"])
-    if any(receipt.get(key) != value for key, value in {
-        "path": str(path), "dev": evidence.dev, "ino": evidence.ino,
-        "size": evidence.size, "mtime_ns": evidence.mtime_ns,
-        "verified_ctime_ns": evidence.ctime_ns, "raw_sha256": evidence.sha256,
-        "fingerprint_id": row["current_fingerprint_id"],
-    }.items()) or expected[2] not in receipt.get("verified_from_ctimes", []):
-        return False
-    return inspect_verified_destination(path, evidence) == evidence
 
 
 def assert_manifest_source(run, path, root_field, evidence, *, conn=None) -> None:
@@ -1776,11 +1359,9 @@ def assert_manifest_source(run, path, root_field, evidence, *, conn=None) -> Non
         record.get("size"), record.get("mtime_ns"),
     )
     current = (
-        evidence.dev, evidence.ino, evidence.ctime_ns, evidence.size, evidence.mtime_ns,
+        evidence.dev, evidence.ino, 0, evidence.size, evidence.mtime_ns,
     )
-    if expected != current and not _verified_file_ctime_receipt_matches(
-        conn, run, candidate, expected, evidence
-    ):
+    if not _identity_matches(expected, current):
         raise RuntimeError(f"actual run manifest source identity is stale: {candidate}")
 
 
@@ -1794,39 +1375,38 @@ def assert_manifest_or_same_run_house_source(
     operation in the *same* still-active run just placed in house.  The fallback
     is deliberately narrow: exact destination path, exact durable destination
     identity/SHA, a small allowlist of house-producing actions, and the same
-    run_id are all required.  A stale original manifest entry is never accepted
-    merely because the pathname still exists.
+    run_id are all required. If an earlier file occupied this path at activation,
+    only the current active file's committed destination can supersede that old
+    snapshot. A pathname alone never authorizes a replacement.
     """
 
     try:
         assert_manifest_source(run, path, "house_root", evidence, conn=conn)
         return
     except RuntimeError as manifest_error:
-        if not str(manifest_error).startswith(
-            "actual run manifest does not authorize source:"
-        ):
+        if not str(manifest_error).startswith((
+            "actual run manifest does not authorize source:",
+            "actual run manifest source identity is stale:",
+        )):
             raise
         candidate = str(Path(canonicalize_path(path)))
         rows = conn.execute(
             """
-            SELECT * FROM operations
-            WHERE run_id = ? AND state = 'committed' AND dest_path = ?
-              AND action IN ('house_ingest', 'user_queue_accept', 'user_queue_restore')
-            ORDER BY operation_id DESC
+            SELECT o.* FROM operations AS o
+            JOIN files AS f ON f.file_id = o.file_id
+            WHERE o.run_id = ? AND o.state = 'committed' AND o.dest_path = ?
+              AND o.action IN ('house_ingest', 'user_queue_accept', 'user_queue_restore')
+              AND f.active = 1 AND f.source = 'house' AND f.canonical_path = o.dest_path
+              AND f.dev = ? AND f.ino = ? AND f.size = ? AND f.mtime_ns = ?
+            ORDER BY o.operation_id DESC
             """,
-            (run["run_id"], candidate),
+            (run["run_id"], candidate, evidence.dev, evidence.ino, evidence.size, evidence.mtime_ns),
         ).fetchall()
         from mutation_io import evidence_matches
 
         for row in rows:
             expected = _operation_evidence(row, "destination")
             if expected is not None and evidence_matches(evidence, expected):
-                return
-            if expected is not None and evidence.sha256 == expected.sha256 and _verified_file_ctime_receipt_matches(
-                conn, run, candidate,
-                (expected.dev, expected.ino, expected.ctime_ns, expected.size, expected.mtime_ns),
-                evidence,
-            ):
                 return
         raise manifest_error
 
@@ -1848,32 +1428,30 @@ def assert_manifest_or_same_run_queue_source(
         assert_manifest_source(run, path, "temp_root", evidence, conn=conn)
         return
     except RuntimeError as manifest_error:
-        if not str(manifest_error).startswith(
-            "actual run manifest does not authorize source:"
-        ):
+        if not str(manifest_error).startswith((
+            "actual run manifest does not authorize source:",
+            "actual run manifest source identity is stale:",
+        )):
             raise
         candidate = str(Path(canonicalize_path(path)))
         rows = conn.execute(
             """
-            SELECT * FROM operations
-            WHERE run_id = ? AND state = 'committed' AND file_id = ?
-              AND dest_path = ?
-              AND action IN ('suspected_move', 'warning_move', 'house_review_move')
-            ORDER BY operation_id DESC
+            SELECT o.* FROM operations AS o
+            JOIN files AS f ON f.file_id = o.file_id
+            WHERE o.run_id = ? AND o.state = 'committed' AND o.file_id = ?
+              AND o.dest_path = ?
+              AND o.action IN ('suspected_move', 'warning_move', 'house_review_move')
+              AND f.active = 1 AND f.source = 'queue' AND f.canonical_path = o.dest_path
+              AND f.dev = ? AND f.ino = ? AND f.size = ? AND f.mtime_ns = ?
+            ORDER BY o.operation_id DESC
             """,
-            (run["run_id"], file_id, candidate),
+            (run["run_id"], file_id, candidate, evidence.dev, evidence.ino, evidence.size, evidence.mtime_ns),
         ).fetchall()
         from mutation_io import evidence_matches
 
         for row in rows:
             expected = _operation_evidence(row, "destination")
             if expected is not None and evidence_matches(evidence, expected):
-                return
-            if expected is not None and evidence.sha256 == expected.sha256 and _verified_file_ctime_receipt_matches(
-                conn, run, candidate,
-                (expected.dev, expected.ino, expected.ctime_ns, expected.size, expected.mtime_ns),
-                evidence,
-            ):
                 return
         raise manifest_error
 
@@ -1980,9 +1558,9 @@ def close_interrupted_pre_mutation_run(
         raise RuntimeError("interrupted actual run roots do not match this server")
     if not run["manifest_path"] or not run["manifest_sha256"]:
         raise RuntimeError("interrupted actual run manifest evidence is missing")
-    if _regular_file_identity(run["backup_path"]) != _stored_identity(run, "backup"):
+    if not _identity_matches(_regular_file_identity(run["backup_path"]), _stored_identity(run, "backup")):
         raise RuntimeError("interrupted actual run backup identity is stale")
-    run = _refresh_verified_manifest_ctime(conn, run)
+    _assert_run_artifact_identity(run, "manifest")
     _verify_backup_evidence(run["backup_path"], run["backup_sha256"])
     if sha256_file(run["manifest_path"]) != run["manifest_sha256"]:
         raise RuntimeError("interrupted actual run manifest SHA-256 mismatch")
@@ -2833,14 +2411,14 @@ def _finalize_existing_source_rollback(conn, row, source, source_bucket):
         file_row["size"], file_row["mtime_ns"],
     ) if file_row else None
     expected_identity = (
-        evidence.dev, evidence.ino, evidence.ctime_ns, evidence.size, evidence.mtime_ns,
+        evidence.dev, evidence.ino, 0, evidence.size, evidence.mtime_ns,
     )
     with transaction(conn):
         if (
             file_row is None
             or file_row["canonical_path"] != str(source)
             or file_row["source"] != source_bucket
-            or current_identity != expected_identity
+            or not _identity_matches(current_identity, expected_identity)
         ):
             fingerprint_id = _clone_fingerprint_for_recovered_file(
                 conn, row["file_id"], source, evidence
@@ -3170,6 +2748,9 @@ def _recover_interrupted_queue_operation(conn: sqlite3.Connection, operation_id:
         if source_exists and destination_exists:
             from mutation_io import unlink_owned
             unlink_owned(destination, expected=_operation_evidence(row, "destination"))
+            if row["action"] == "library_file_relocate":
+                _finalize_existing_source_rollback(conn, row, source, "house")
+                return "rolled_back"
             with transaction(conn):
                 transition_operation(conn, operation_id, "rolled_back")
             return "rolled_back"
@@ -3419,45 +3000,8 @@ def recover_interrupted_operation(conn: sqlite3.Connection, operation_id: int) -
         return _recover_interrupted_operation(conn, operation_id)
 
 
-def _refresh_operation_destination_ctime(conn, operation_id):
-    from mutation_io import inspect_verified_destination
-
-    row = conn.execute(
-        "SELECT * FROM operations WHERE operation_id = ?", (operation_id,)
-    ).fetchone()
-    if row is None or row["state"] not in {"planned", "fs_done", "db_done"}:
-        return
-    expected = _operation_evidence(row, "destination")
-    value = row["quarantine_path"] or row["dest_path"]
-    if expected is None or not value:
-        return
-    run = _actual_run_for_operation(conn, row["run_id"])
-    assert_actual_run_path_any(run, value, ("temp_root", "house_root"))
-    try:
-        evidence = inspect_verified_destination(value, expected)
-    except (OSError, RuntimeError):
-        # Leave changed or absent evidence to the existing conservative recovery.
-        return
-    if evidence.ctime_ns == expected.ctime_ns:
-        return
-    with transaction(conn):
-        record_operation_destination(conn, operation_id, evidence)
-        conn.execute(
-            "INSERT OR REPLACE INTO settings(key, value, updated_at) "
-            "VALUES (?, ?, CURRENT_TIMESTAMP)",
-            (
-                f"operation_destination_ctime_refresh:{operation_id}",
-                json.dumps({
-                    "previous_ctime_ns": expected.ctime_ns,
-                    "verified_ctime_ns": evidence.ctime_ns,
-                    "destination_sha256": evidence.sha256,
-                }, sort_keys=True),
-            ),
-        )
-
 
 def _recover_interrupted_operation(conn: sqlite3.Connection, operation_id: int) -> str:
-    _refresh_operation_destination_ctime(conn, operation_id)
     row = conn.execute(
         "SELECT action FROM operations WHERE operation_id = ?", (operation_id,)
     ).fetchone()
@@ -3609,16 +3153,7 @@ def doctor_issues(
             identity_changed = row["dev"] is not None and (
                 row["dev"] != stat.st_dev or row["ino"] != stat.st_ino
             )
-            managed_ctime_changed = (
-                row["assignment_state"] == "managed"
-                and row["dev"] is not None
-                and row["ctime_ns"] != stat.st_ctime_ns
-            )
-            # chmod/xattr 같은 macOS 메타데이터 변경은 inode·size·mtime를 그대로 둔 채
-            # ctime만 바꿀 수 있다. 아직 mutation 권한의 근거가 아닌 미배정 파일은 이
-            # 차이만으로 Folderling을 막지 않는다. 반면 실제 identity(dev/ino) 교체와
-            # managed 파일의 ctime 변화는 기존 fail-closed 검사를 유지한다.
-            if identity_changed or managed_ctime_changed:
+            if identity_changed:
                 issues.append({"kind": "stale_identity", "file_id": row["file_id"], "path": str(path)})
             if row["current_fingerprint_id"] is None and row["assignment_state"] == "managed":
                 issues.append({"kind": "missing_fingerprint", "file_id": row["file_id"]})
@@ -4132,7 +3667,6 @@ def _active_file_with_fingerprint(conn, file_id: str):
         or stat.st_mtime_ns != row["mtime_ns"]
         or (row["dev"] is not None and stat.st_dev != row["dev"])
         or (row["ino"] is not None and stat.st_ino != row["ino"])
-        or (row["ctime_ns"] is not None and stat.st_ctime_ns != row["ctime_ns"])
     ):
         raise ValueError(f"file snapshot is stale: {file_id}")
     return row
@@ -4170,6 +3704,8 @@ def add_review_item(
                 evidence_json,
             ),
         )
+        from review_routing import inherit_assessment
+        inherit_assessment(conn, cursor.lastrowid)
         return cursor.lastrowid
 
 
@@ -4299,11 +3835,11 @@ def record_human_restore_disposition(
             evidence = inspect_regular_file(row[f"{prefix}_path"])
             expected = (
                 row[f"{prefix}_dev"], row[f"{prefix}_ino"],
-                row[f"{prefix}_ctime_ns"], row[f"{prefix}_size"],
+                0, row[f"{prefix}_size"],
                 row[f"{prefix}_mtime_ns"],
             )
             actual = (
-                evidence.dev, evidence.ino, evidence.ctime_ns,
+                evidence.dev, evidence.ino, 0,
                 evidence.size, evidence.mtime_ns,
             )
             if expected != actual:
@@ -4386,11 +3922,11 @@ def stamp_superseded_human_disposition_snapshots(
             current = inspect_regular_file(row[f"{prefix}_path"])
             expected = (
                 row[f"{prefix}_dev"], row[f"{prefix}_ino"],
-                row[f"{prefix}_ctime_ns"], row[f"{prefix}_size"],
+                0, row[f"{prefix}_size"],
                 row[f"{prefix}_mtime_ns"],
             )
             actual = (
-                current.dev, current.ino, current.ctime_ns,
+                current.dev, current.ino, 0,
                 current.size, current.mtime_ns,
             )
             if expected != actual:

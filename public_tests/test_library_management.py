@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 import decision_store
+import library_management
 from dedup_mutations import (
     _ensure_intake_fingerprint,
     _file_state,
@@ -61,6 +62,67 @@ def _apply_relationship(state_db, house, temp, ids, verdict="same_work_distinct_
     )
 
 
+def test_audited_preferred_copy_restores_without_distinct_decision_and_preserves_old(tmp_path):
+    from mutation_io import mutation_lock_for_roots, mutation_lock, inspect_regular_file
+    from dedup_mutations import user_quarantine
+    state_db, house, temp, index, paths, ids = _fixture(tmp_path)
+    original = [p.read_bytes() for p in paths]
+    qplan = quarantine_preview(state_db, temp_dir=temp, source_file_id=ids[0], keep_file_id=ids[1])
+    quarantined = apply_quarantine(
+        state_db, house_dir=house, temp_dir=temp, index_path=index,
+        source_file_id=ids[0], keep_file_id=ids[1], confirm_count=1,
+        confirm_plan_sha256=qplan['plan_sha256'],
+    )
+    args = dict(house_dir=house, operation_id=quarantined['operation_id'],
+                reference_file_id=ids[1], destination_rel='preferred.txt',
+                source_sha256=inspect_regular_file(quarantined['dest_path']).sha256,
+                reference_sha256=inspect_regular_file(paths[1]).sha256,
+                evidence_sha256='a'*64, note='AI reviewed missing chapter; user approved adoption')
+    plan = library_management.preferred_copy_preview(state_db, **args)
+    assert plan['apply_available'] and plan['verdict'] is None
+    stale = library_management.preferred_copy_preview(state_db, **{**args, 'source_sha256': '0'*64})
+    assert not stale['apply_available']
+    with mutation_lock_for_roots(house, temp, 'test-preferred-copy'):
+        conn = decision_store.connect_state_db(state_db)
+        backup = decision_store.backup_state_db(conn, library_management._backup_path(state_db, 'preferred_copy'))
+        decision_store.issue_actual_run_token(conn, str(backup), house_dir=house, temp_dir=temp)
+        conn.close()
+        run_id, _ = decision_store.prepare_actual_run(state_db, house, temp,
+            manifest_paths=[quarantined['dest_path'], str(paths[1])])
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            with mutation_lock(conn, 'test-adoption', run_id=run_id):
+                adopted = library_management._restore_quarantine_file(conn, plan=plan, run_id=run_id)
+                displaced = user_quarantine(conn, source_file_id=ids[1], keep_file_id=ids[0],
+                    quarantine_dir=temp/'displaced', run_id=run_id,
+                    keep_origin_operation_id=adopted['operation_id'], reason='audited_preferred_copy')
+            decision_store.finish_actual_run(conn, run_id, success=True)
+            assert conn.execute('SELECT count(*) FROM decisions').fetchone()[0] == 0
+            assert decision_store.doctor_issues(conn) == []
+            assert Path(adopted['dest_path']).read_bytes() == original[0]
+            assert Path(displaced['dest_path']).read_bytes() == original[1]
+            assert not Path(quarantined['dest_path']).exists()
+            assert not paths[1].exists()
+        finally:
+            conn.close()
+
+
+def test_audited_preferred_copy_rejects_protected_reference(tmp_path):
+    from mutation_io import inspect_regular_file
+    state_db, house, temp, index, paths, ids = _fixture(tmp_path)
+    q = quarantine_preview(state_db, temp_dir=temp, source_file_id=ids[0], keep_file_id=ids[1])
+    result = apply_quarantine(state_db, house_dir=house, temp_dir=temp, index_path=index,
+        source_file_id=ids[0], keep_file_id=ids[1], confirm_count=1, confirm_plan_sha256=q['plan_sha256'])
+    with decision_store.connect_state_db(state_db) as conn:
+        conn.execute('UPDATE files SET protected=1 WHERE file_id=?', (ids[1],))
+    plan = library_management.preferred_copy_preview(state_db, house_dir=house,
+        operation_id=result['operation_id'], reference_file_id=ids[1], destination_rel='preferred.txt',
+        source_sha256=inspect_regular_file(result['dest_path']).sha256,
+        reference_sha256=inspect_regular_file(paths[1]).sha256, evidence_sha256='a'*64, note='audited')
+    assert not plan['apply_available']
+    assert 'preferred_copy_requires_unmanaged_unprotected_pair' in plan['blocked_reasons']
+
+
 def test_relationship_preview_apply_and_cancel_preserve_history(tmp_path):
     state_db, house, temp, _, _, ids = _fixture(tmp_path)
     result = _apply_relationship(state_db, house, temp, ids)
@@ -94,7 +156,7 @@ def test_relationship_preview_apply_and_cancel_preserve_history(tmp_path):
         conn.close()
 
 
-def test_scanner_preserves_human_variant_after_verified_ctime_only_change(tmp_path):
+def test_scanner_preserves_human_variant_after_ctime_only_change(tmp_path):
     from scanner import generate_file_list
 
     state_db, house, temp, index, paths, ids = _fixture(tmp_path)
@@ -121,22 +183,34 @@ def test_scanner_preserves_human_variant_after_verified_ctime_only_change(tmp_pa
         conn.close()
 
 
-def test_reconcile_does_not_preserve_human_assignment_for_same_size_rewrite(tmp_path):
-    import os
+def test_reconcile_stat_cache_cannot_detect_rewrite_with_restored_mtime(tmp_path, monkeypatch):
+    import mutation_io
 
     state_db, house, temp, _, paths, ids = _fixture(tmp_path)
     _apply_relationship(state_db, house, temp, ids)
-    before = paths[0].stat()
-    original = paths[0].read_bytes()
-    paths[0].write_bytes(b"x" * len(original))
-    os.utime(paths[0], ns=(before.st_atime_ns, before.st_mtime_ns))
     conn = decision_store.connect_state_db(state_db)
     try:
+        before_row = conn.execute("SELECT * FROM files WHERE file_id = ?", (ids[0],)).fetchone()
+        fingerprint_id = before_row["current_fingerprint_id"]
+        before = paths[0].stat()
+        original = paths[0].read_bytes()
+        paths[0].write_bytes(b"x" * len(original))
+        os.utime(paths[0], ns=(before.st_atime_ns, before.st_mtime_ns))
+        after_stat = paths[0].stat()
+        assert (after_stat.st_dev, after_stat.st_ino, after_stat.st_size, after_stat.st_mtime_ns) == (
+            before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns
+        )
+        assert after_stat.st_ctime_ns != before.st_ctime_ns
+
+        def unexpected_hash(*args, **kwargs):
+            pytest.fail("ctime drift must not trigger content hashing")
+
+        monkeypatch.setattr(mutation_io, "inspect_verified_destination", unexpected_hash)
         with decision_store.transaction(conn):
             decision_store.reconcile_file_metadata(conn, paths[0], source="house")
         after = conn.execute("SELECT * FROM files WHERE file_id = ?", (ids[0],)).fetchone()
-        assert after["assignment_state"] == "decision_required"
-        assert after["current_fingerprint_id"] is None
+        assert after["assignment_state"] == "managed"
+        assert after["current_fingerprint_id"] == fingerprint_id
     finally:
         conn.close()
 
@@ -235,7 +309,9 @@ def test_user_quarantine_retires_representative_and_restore_records_distinct_dec
 
 
 @pytest.mark.parametrize("device_rebound", [False, True])
-def test_explicit_restore_verifies_metadata_drift_without_rewriting_origin(tmp_path, device_rebound):
+def test_explicit_restore_verifies_metadata_drift_without_rewriting_origin(
+    tmp_path, device_rebound, monkeypatch
+):
     state_db, house, temp, index, paths, ids = _fixture(tmp_path)
     plan = quarantine_preview(state_db, temp_dir=temp, source_file_id=ids[0], keep_file_id=ids[1])
     quarantine = apply_quarantine(
@@ -244,19 +320,41 @@ def test_explicit_restore_verifies_metadata_drift_without_rewriting_origin(tmp_p
         confirm_plan_sha256=plan["plan_sha256"],
     )
     source = Path(quarantine["dest_path"])
+    before_ctime = source.stat().st_ctime_ns
     source.chmod(0o700)
     source.chmod(0o600)
+    assert source.stat().st_ctime_ns != before_ctime
     conn = decision_store.connect_state_db(state_db)
     if device_rebound:
         with decision_store.transaction(conn):
             conn.execute("UPDATE operations SET destination_dev = destination_dev + 1 WHERE operation_id = ?", (quarantine["operation_id"],))
     origin = dict(conn.execute("SELECT * FROM operations WHERE operation_id = ?", (quarantine["operation_id"],)).fetchone())
+    fingerprint_before = conn.execute(
+        "SELECT current_fingerprint_id FROM files WHERE file_id = ?", (ids[0],)
+    ).fetchone()[0]
+    fingerprint_count = conn.execute(
+        "SELECT COUNT(*) FROM fingerprints WHERE file_id = ?", (ids[0],)
+    ).fetchone()[0]
     conn.close()
+    if not device_rebound:
+        def reject_ctime_verification(*args, **kwargs):
+            raise AssertionError("ctime drift must not trigger extra verification")
+
+        monkeypatch.setattr(library_management, "inspect_verified_destination", reject_ctime_verification)
     restore = restore_preview(
         state_db, house_dir=house, operation_id=quarantine["operation_id"],
         reference_file_id=ids[1], verdict="same_work_distinct_variant",
     )
-    assert restore["apply_available"] and restore["source_identity_refreshed"]
+    assert restore["apply_available"]
+    assert restore["source_identity_refreshed"] is device_rebound
+    conn = decision_store.connect_state_db_readonly(state_db)
+    assert conn.execute(
+        "SELECT current_fingerprint_id FROM files WHERE file_id = ?", (ids[0],)
+    ).fetchone()[0] == fingerprint_before
+    assert conn.execute(
+        "SELECT COUNT(*) FROM fingerprints WHERE file_id = ?", (ids[0],)
+    ).fetchone()[0] == fingerprint_count
+    conn.close()
     result = apply_restore(
         state_db, house_dir=house, temp_dir=temp, index_path=index,
         operation_id=quarantine["operation_id"], reference_file_id=ids[1],

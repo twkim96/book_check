@@ -19,6 +19,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -27,6 +28,7 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
 
 import decision_store
 from normalizer import NORMALIZER_VERSION
+from state_schema import PLATFORM_TEXT_FIELDS
 
 
 PLATFORMS = ("series", "kakao", "novelpia")
@@ -56,6 +58,11 @@ _USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " \
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
 _KAKAO_BFF_ORIGIN = "https://bff-page.kakao.com"
 _NOVELPIA_ORIGIN = "https://novelpia.com"
+_NOVELPIA_PLACEHOLDER_PATHS = frozenset({
+    "/img/2025-novelpia2.jpg",
+    "/img/novel/adult_cover_img.jpg",
+    "/img/layout/readycover4.png",
+})
 NOVELPIA_EMAIL_ENV = "FILE_CHECK_NOVELPIA_EMAIL"
 NOVELPIA_PASSWORD_ENV = "FILE_CHECK_NOVELPIA_PASSWORD"
 NOVELPIA_AUTH_BATCH_SIZE = 20
@@ -275,12 +282,18 @@ class AuthenticatedNovelpiaClient:
             raise
         except Exception as exc:
             return _error("novelpia", exc)
-        cover_url = _parse_open_graph_cover(detail_page)
+        cover_url = _parse_open_graph_cover(detail_page, novelpia=True)
+        if cover_url is None:
+            cover_url = _parse_verified_novelpia_detail_cover(
+                detail_page, remote_id_text, str(remote_title or title),
+            )
         try:
             tags = _parse_novelpia_tags(detail_page)
         except Exception:
             tags = None
-        if cover_url is None and tags is None:
+        detail_title = str(remote_title or title).strip()
+        synopsis = _parse_novelpia_synopsis(detail_page, remote_id_text, detail_title)
+        if cover_url is None and tags is None and synopsis is None:
             return _error(
                 "novelpia",
                 RuntimeError("NovelPia detail response has no cover or tag metadata"),
@@ -289,11 +302,12 @@ class AuthenticatedNovelpiaClient:
             platform="novelpia",
             status="ok",
             remote_id=remote_id_text,
-            remote_title=str(remote_title or title).strip(),
+            remote_title=detail_title,
             remote_url=f"{_NOVELPIA_ORIGIN}/novel/{remote_id_text}",
             cover_url=cover_url,
             genre=(tags[0] if tags else "") if tags is not None else None,
             tags=tags,
+            synopsis=synopsis,
             message=("" if cover_url is not None else "no https cover in detail response"),
             metadata_lookup_mode="authenticated",
         )
@@ -437,6 +451,8 @@ class PlatformStat:
     tags: Optional[Tuple[str, ...]] = None
     message: str = ""
     metadata_lookup_mode: Optional[str] = None
+    remote_author: Optional[str] = None
+    synopsis: Optional[str] = None
 
 
 def utc_now() -> datetime:
@@ -468,27 +484,32 @@ _PRESENTATION_PUNCTUATION_RE = re.compile(
 )
 
 
-def _normalized_platform_title(value: str) -> str:
-    """Normalize only presentation punctuation; preserve identity-bearing symbols."""
-    text = unicodedata.normalize("NFKC", html.unescape(str(value or ""))).strip()
+def strip_platform_title_labels(text: str) -> str:
+    text = text.strip()
     text = re.sub(r"\s*:\s*네이버시리즈\s*$", "", text, flags=re.IGNORECASE)
     previous = None
     while text != previous:
         previous = text
         text = re.sub(
-            r"\s*\(\s*총\s*[\d,]+\s*(?:화|권|편)"
-            r"(?:\s*/\s*[^)]+)?\)\s*$",
+            r"\s*[\(（]\s*총\s*[\d,]+\s*(?:화|권|편)"
+            r"(?:\s*/\s*[^)）]+)?[\)）]\s*$",
             "",
             text,
             flags=re.IGNORECASE,
         ).strip()
         text = re.sub(
-            r"\s*\[\s*(?:단행본|독점|미니노블)\s*\]\s*$",
+            r"\s*[\[［]\s*(?:단행본|독점|미니노블)\s*[\]］]\s*$",
             "",
             text,
             flags=re.IGNORECASE,
         ).strip()
-    return _PRESENTATION_PUNCTUATION_RE.sub("", text.casefold())
+    return text
+
+
+def _normalized_platform_title(value: str) -> str:
+    """Normalize only presentation punctuation; preserve identity-bearing symbols."""
+    text = unicodedata.normalize("NFKC", html.unescape(str(value or "")))
+    return _PRESENTATION_PUNCTUATION_RE.sub("", strip_platform_title_labels(text).casefold())
 
 
 def titles_match(requested_title: str, candidate_title: str) -> bool:
@@ -644,6 +665,32 @@ def _strip_tags(value: object) -> str:
     return re.sub(r"\s+", " ", html.unescape(text)).strip()
 
 
+def _normalize_synopsis(value: object) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    text = value.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[^\S\n]+", " ", line).strip() for line in text.split("\n")]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip() or None
+
+
+def _synopsis_blocks(page: str, class_name: str) -> List[str]:
+    return re.findall(
+        r"""<div\b[^>]*class=["'][^"']*(?<![\w-])"""
+        + re.escape(class_name)
+        + r"""(?![\w-])[^"']*["'][^>]*>(.*?)</div>""",
+        page,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+
+def _plain_synopsis(fragment: str) -> Optional[str]:
+    fragment = re.sub(
+        r"<(script|style)\b[^>]*>.*?</\1>", "", fragment, flags=re.IGNORECASE | re.DOTALL
+    )
+    fragment = re.sub(r"<br\b[^>]*>|</p\s*>", "\n", fragment, flags=re.IGNORECASE)
+    return _normalize_synopsis(html.unescape(re.sub(r"<[^>]+>", "", fragment)))
+
+
 def _normalize_genre(value: str) -> str:
     if not isinstance(value, str):
         raise ValueError(f"platform genre must be text: {value!r}")
@@ -673,22 +720,40 @@ def _normalize_cover_url(value: object) -> Optional[str]:
     if url.startswith("//"):
         url = "https:" + url
     parsed = urlsplit(url)
-    if parsed.scheme.lower() != "https" or not parsed.netloc:
+    if parsed.scheme.lower() != "https" or not parsed.netloc or not parsed.path.strip("/"):
         return None
     return url
 
 
-def _parse_open_graph_cover(page: str) -> Optional[str]:
+def is_novelpia_placeholder_cover(url: Optional[str]) -> bool:
+    if not url:
+        return False
+    parsed = urlsplit(url)
+    return (
+        parsed.hostname in {"novelpia.com", "images.novelpia.com"}
+        and parsed.path.lower() in _NOVELPIA_PLACEHOLDER_PATHS
+    )
+
+
+def _cover_after_refresh(stat: PlatformStat, previous: Optional[str]) -> Optional[str]:
+    if stat.platform == "novelpia" and stat.cover_url is None:
+        # A response with a suppressed cover may still have valid tags or metrics.
+        return previous if not is_novelpia_placeholder_cover(previous) else None
+    return stat.cover_url
+
+
+def _parse_open_graph_cover(page: str, *, novelpia: bool = False) -> Optional[str]:
     for pattern in (
         r"<meta\b[^>]*(?:property|name)=[\"'](?:og:image|og:image:secure_url)"
         r"[\"'][^>]*content=[\"']([^\"']+)[\"']",
         r"<meta\b[^>]*content=[\"']([^\"']+)[\"'][^>]*"
         r"(?:property|name)=[\"'](?:og:image|og:image:secure_url)[\"']",
     ):
-        match = re.search(pattern, page, flags=re.IGNORECASE)
-        if match:
+        for match in re.finditer(pattern, page, flags=re.IGNORECASE):
             cover_url = _normalize_cover_url(match.group(1))
-            if cover_url is not None:
+            if cover_url is not None and not (
+                novelpia and is_novelpia_placeholder_cover(cover_url)
+            ):
                 return cover_url
     return None
 
@@ -1581,7 +1646,44 @@ def _validate_stat(
         stat = replace(stat, genre=_normalize_genre(stat.genre))
     if stat.tags is not None:
         stat = replace(stat, tags=_normalize_tags(stat.tags))
+    if stat.remote_author is not None:
+        stat = replace(stat, remote_author=stat.remote_author.strip() or None)
+    if stat.synopsis is not None:
+        stat = replace(stat, synopsis=_normalize_synopsis(stat.synopsis))
     return stat
+
+
+def _record_platform_text_metadata(
+    conn: sqlite3.Connection, title_key: str, stat: PlatformStat, collected_at: str
+) -> bool:
+    updated = False
+    for table, column, field in PLATFORM_TEXT_FIELDS:
+        value = getattr(stat, field)
+        if not value:
+            continue
+        conn.execute(f"""
+            CREATE TABLE IF NOT EXISTS {table} (
+                title_key TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                {column} TEXT NOT NULL CHECK (trim({column}) <> ''),
+                collected_at TEXT NOT NULL,
+                PRIMARY KEY (title_key, platform),
+                FOREIGN KEY (title_key, platform)
+                    REFERENCES catalog_platform_stats(title_key, platform) ON DELETE CASCADE
+            )
+        """)
+        change = conn.execute(
+            f"""
+            INSERT INTO {table}(title_key, platform, {column}, collected_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(title_key, platform) DO UPDATE SET
+                {column} = excluded.{column}, collected_at = excluded.collected_at
+            WHERE {column} <> excluded.{column}
+            """,
+            (title_key, stat.platform, value, collected_at),
+        ).rowcount
+        updated = updated or change == 1
+    return updated
 
 
 def _replace_platform_genre(
@@ -1601,25 +1703,59 @@ def _replace_platform_genre(
     )
 
 
-def _replace_platform_tags(
+def _append_tag_removal_candidates(conn: sqlite3.Connection, record: dict) -> None:
+    db_path = next(row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main")
+    if not db_path:
+        raise RuntimeError("tag removal candidates require a file-backed catalog")
+    path = Path(db_path + ".tag-removal-candidates.jsonl")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+    with os.fdopen(os.open(path, flags, 0o600), "a", encoding="utf-8") as log:
+        log.write(json.dumps(record, ensure_ascii=False) + "\n")
+        log.flush()
+        os.fsync(log.fileno())
+
+
+def _merge_platform_tags(
     conn: sqlite3.Connection,
     title_key: str,
-    platform: str,
-    tags: Tuple[str, ...],
+    stat: PlatformStat,
     collected_at: str,
-) -> None:
-    conn.execute(
-        "DELETE FROM catalog_platform_tags WHERE title_key = ? AND platform = ?",
-        (title_key, platform),
-    )
+) -> bool:
+    if stat.platform not in TAG_PLATFORMS or stat.tags is None:
+        return False
+
+    existing = conn.execute(
+        """
+        SELECT tag, position FROM catalog_platform_tags
+        WHERE title_key = ? AND platform = ? ORDER BY position
+        """,
+        (title_key, stat.platform),
+    ).fetchall()
+    previous = {row["tag"] for row in existing}
+    observed = set(stat.tags)
+    missing = [row["tag"] for row in existing if row["tag"] not in observed]
+    added = [tag for tag in stat.tags if tag not in previous]
+    if missing:
+        _append_tag_removal_candidates(conn, {
+            "observed_at": collected_at,
+            "title_key": title_key,
+            "platform": stat.platform,
+            "remote_id": str(stat.remote_id),
+            "remote_title": stat.remote_title,
+            "remote_url": stat.remote_url,
+            "observed_tags": list(stat.tags),
+            "missing_tags": missing,
+        })
+
+    last_position = existing[-1]["position"] if existing else 0
     conn.executemany(
         """
         INSERT INTO catalog_platform_tags(title_key, platform, tag, position)
         VALUES (?, ?, ?, ?)
         """,
         (
-            (title_key, platform, tag, position)
-            for position, tag in enumerate(tags, start=1)
+            (title_key, stat.platform, tag, position)
+            for position, tag in enumerate(added, start=last_position + 1)
         ),
     )
     conn.execute(
@@ -1628,8 +1764,9 @@ def _replace_platform_tags(
         SET tags_collected_at = ?, updated_at = CURRENT_TIMESTAMP
         WHERE title_key = ? AND platform = ?
         """,
-        (collected_at, title_key, platform),
+        (collected_at, title_key, stat.platform),
     )
+    return True
 
 
 def record_platform_metadata_results(
@@ -1691,6 +1828,19 @@ def record_platform_metadata_results(
                     outcomes[stat.platform] = "unavailable"
                 else:
                     outcomes[stat.platform] = stat.status
+                conn.execute(
+                    """
+                    UPDATE catalog_platform_stats
+                    SET last_attempt_at = ?, error_message = ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE title_key = ? AND platform = ? AND status = 'ok'
+                      AND remote_id = ?
+                    """,
+                    (
+                        collected_at, stat.message or None,
+                        title_key, stat.platform, row["remote_id"],
+                    ),
+                )
                 continue
             if (
                 row["remote_id"] is None
@@ -1700,6 +1850,19 @@ def record_platform_metadata_results(
                 outcomes[stat.platform] = "identity_conflict"
                 continue
 
+            conn.execute(
+                """
+                UPDATE catalog_platform_stats
+                SET last_attempt_at = ?, error_message = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE title_key = ? AND platform = ? AND status = 'ok'
+                  AND remote_id = ?
+                """,
+                (
+                    collected_at, stat.message or None,
+                    title_key, stat.platform, row["remote_id"],
+                ),
+            )
             identity_refreshed = bool(
                 (stat.remote_title and stat.remote_title != row["remote_title"])
                 or (stat.remote_url and stat.remote_url != row["remote_url"])
@@ -1722,7 +1885,8 @@ def record_platform_metadata_results(
                     ),
                 )
 
-            cover_changed = stat.cover_url != row["cover_url"]
+            cover_url = _cover_after_refresh(stat, row["cover_url"])
+            cover_changed = cover_url != row["cover_url"]
             if cover_changed:
                 conn.execute(
                     """
@@ -1730,10 +1894,11 @@ def record_platform_metadata_results(
                     SET cover_url = ?, updated_at = CURRENT_TIMESTAMP
                     WHERE title_key = ? AND platform = ? AND remote_id = ?
                     """,
-                    (stat.cover_url, title_key, stat.platform, row["remote_id"]),
+                    (cover_url, title_key, stat.platform, row["remote_id"]),
                 )
 
-            updated = cover_changed
+            text_changed = _record_platform_text_metadata(conn, title_key, stat, collected_at)
+            updated = cover_changed or text_changed
             if stat.genre is not None:
                 _replace_platform_genre(
                     conn,
@@ -1743,14 +1908,7 @@ def record_platform_metadata_results(
                     collected_at,
                 )
                 updated = True
-            if stat.platform in TAG_PLATFORMS and stat.tags is not None:
-                _replace_platform_tags(
-                    conn,
-                    title_key,
-                    stat.platform,
-                    stat.tags,
-                    collected_at,
-                )
+            if _merge_platform_tags(conn, title_key, stat, collected_at):
                 updated = True
             if updated:
                 outcomes[stat.platform] = "updated"
@@ -1933,7 +2091,8 @@ def record_platform_stats(
                     WHERE title_key = ? AND platform = ? AND status = 'ok' AND remote_id = ?
                     """,
                     (
-                        stat.remote_title, stat.remote_url, stat.cover_url,
+                        stat.remote_title, stat.remote_url,
+                        _cover_after_refresh(stat, row["cover_url"]),
                         _monotonic_count(row["download_count"], stat.download_count),
                         _monotonic_count(row["view_count"], stat.view_count),
                         _monotonic_count(row["recommend_count"], stat.recommend_count),
@@ -2008,14 +2167,14 @@ def record_platform_stats(
             if stat.status == "ok" and outcomes.get(stat.platform) not in {
                 "identity_conflict", "stale_target", "tombstoned",
             }:
+                if _record_platform_text_metadata(conn, title_key, stat, attempted_at):
+                    if outcomes[stat.platform] == "unchanged":
+                        outcomes[stat.platform] = "updated"
                 if stat.genre is not None:
                     _replace_platform_genre(
                         conn, title_key, stat.platform, stat.genre, attempted_at
                     )
-                if stat.platform in TAG_PLATFORMS and stat.tags is not None:
-                    _replace_platform_tags(
-                        conn, title_key, stat.platform, stat.tags, attempted_at
-                    )
+                _merge_platform_tags(conn, title_key, stat, attempted_at)
             _mark_metadata_completion_primary(
                 conn, completion_cycle_id, title_key, stat.platform,
                 outcome=outcomes[stat.platform], stat=stat,
@@ -2223,6 +2382,19 @@ def record_increased_platform_stats(
                     outcomes[stat.platform] = "unavailable"
                 else:
                     outcomes[stat.platform] = stat.status
+                conn.execute(
+                    """
+                    UPDATE catalog_platform_stats
+                    SET last_attempt_at = ?, error_message = ?,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE title_key = ? AND platform = ? AND status = 'ok'
+                      AND remote_id = ?
+                    """,
+                    (
+                        attempted_at, stat.message or None,
+                        title_key, stat.platform, row["remote_id"],
+                    ),
+                )
                 continue
             if (
                 row["remote_id"] is None
@@ -2236,7 +2408,8 @@ def record_increased_platform_stats(
             increased = (
                 _growth_metric_increased(row, stat) if has_growth_metric else False
             )
-            cover_changed = stat.cover_url != row["cover_url"]
+            cover_url = _cover_after_refresh(stat, row["cover_url"])
+            cover_changed = cover_url != row["cover_url"]
             if increased or cover_changed:
                 conn.execute(
                     """
@@ -2254,7 +2427,7 @@ def record_increased_platform_stats(
                     (
                         stat.remote_title,
                         stat.remote_url,
-                        stat.cover_url,
+                        cover_url,
                         _monotonic_count(row["download_count"], stat.download_count),
                         _monotonic_count(row["view_count"], stat.view_count),
                         _monotonic_count(
@@ -2272,6 +2445,19 @@ def record_increased_platform_stats(
                 )
                 outcomes[stat.platform] = "updated"
             elif has_growth_metric:
+                conn.execute(
+                    """
+                    UPDATE catalog_platform_stats
+                    SET last_attempt_at = ?, last_success_at = ?,
+                        error_message = NULL, updated_at = CURRENT_TIMESTAMP
+                    WHERE title_key = ? AND platform = ? AND status = 'ok'
+                      AND remote_id = ?
+                    """,
+                    (
+                        attempted_at, attempted_at,
+                        title_key, stat.platform, row["remote_id"],
+                    ),
+                )
                 outcomes[stat.platform] = "unchanged"
             else:
                 outcomes[stat.platform] = "skipped"
@@ -2280,10 +2466,9 @@ def record_increased_platform_stats(
                 _replace_platform_genre(
                     conn, title_key, stat.platform, stat.genre, attempted_at
                 )
-            if stat.platform in TAG_PLATFORMS and stat.tags is not None:
-                _replace_platform_tags(
-                    conn, title_key, stat.platform, stat.tags, attempted_at
-                )
+            _merge_platform_tags(conn, title_key, stat, attempted_at)
+            if _record_platform_text_metadata(conn, title_key, stat, attempted_at):
+                outcomes[stat.platform] = "updated"
     return outcomes
 
 
@@ -2342,9 +2527,26 @@ def _parse_series_genre(page: str) -> Optional[str]:
     return _normalize_genre(_strip_tags(genre.group(1))) if genre else None
 
 
+def _parse_series_synopsis(page: str) -> Optional[str]:
+    blocks = _synopsis_blocks(page, "_synopsis")
+    if not blocks:
+        return None
+    # Series emits the full text after its shortened preview.
+    full = re.sub(
+        r"""<span\b[^>]*class=["'][^"']*\bal_r\b[^"']*["'][^>]*>.*?</span>""",
+        "",
+        blocks[-1],
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    return _plain_synopsis(full)
+
+
 def _parse_series_detail(
     page: str,
-) -> Tuple[str, Optional[int], Optional[float], Optional[str], Optional[str]]:
+) -> Tuple[
+    str, Optional[int], Optional[float], Optional[str], Optional[str], Optional[str],
+    Optional[str],
+]:
     title_match = (
         re.search(r"<meta[^>]+property=[\"']og:title[\"'][^>]+content=[\"']([^\"']+)[\"']", page, flags=re.IGNORECASE)
         or re.search(r"<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+property=[\"']og:title[\"']", page, flags=re.IGNORECASE)
@@ -2362,12 +2564,24 @@ def _parse_series_detail(
         page,
         flags=re.IGNORECASE,
     )
+    info = re.search(
+        r"""<ul\b[^>]*class=["'][^"']*\bend_info\b[^"']*["'][^>]*>(.*?)</ul>""",
+        page,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    author = re.search(
+        r"<li\b[^>]*>\s*<span\b[^>]*>\s*(?:글|작가)\s*</span>(.*?)</li>",
+        info.group(1),
+        flags=re.IGNORECASE | re.DOTALL,
+    ) if info else None
     return (
         title,
         _count(_strip_tags(download.group(1))) if download else None,
         _rating(rating.group(1), maximum=RATING_SCALES["series"]) if rating else None,
         _parse_series_genre(page),
         _parse_open_graph_cover(page),
+        (_strip_tags(author.group(1)) or None) if author else None,
+        _parse_series_synopsis(page),
     )
 
 
@@ -2388,7 +2602,7 @@ def _lookup_series_remote(
     detail_url = "https://series.naver.com/novel/detail.series?" + urlencode(
         {"productNo": remote_id}
     )
-    detail_title, download_count, rating, genre, cover_url = _parse_series_detail(
+    detail_title, download_count, rating, genre, cover_url, author, synopsis = _parse_series_detail(
         fetch_text(detail_url, timeout)
     )
     if _series_detail_is_unavailable(detail_title):
@@ -2406,6 +2620,8 @@ def _lookup_series_remote(
         remote_url=detail_url,
         cover_url=cover_url,
         download_count=download_count,
+        remote_author=author,
+        synopsis=synopsis,
         rating=rating,
         genre=genre,
     )
@@ -2423,7 +2639,9 @@ def _lookup_series_metadata_remote(
     detail_url = "https://series.naver.com/novel/detail.series?" + urlencode(
         {"productNo": remote_id}
     )
-    detail_title, _download_count, _rating_value, genre, cover_url = _parse_series_detail(
+    (
+        detail_title, _download_count, _rating_value, genre, cover_url, author, synopsis,
+    ) = _parse_series_detail(
         fetch_text(detail_url, timeout)
     )
     if not detail_title:
@@ -2437,6 +2655,8 @@ def _lookup_series_metadata_remote(
         status="ok",
         remote_id=str(remote_id),
         remote_title=detail_title,
+        remote_author=author,
+        synopsis=synopsis,
         remote_url=detail_url,
         cover_url=cover_url,
         genre=genre,
@@ -2507,7 +2727,8 @@ def _kakao_api_candidates(data: object) -> List[Dict[str, object]]:
 def _parse_kakao_overview(
     data: object,
 ) -> Tuple[
-    str, Optional[int], Optional[float], Optional[int], Optional[str], Optional[str]
+    str, Optional[int], Optional[float], Optional[int], Optional[str], Optional[str],
+    Optional[str], Optional[str],
 ]:
     result = data.get("result") if isinstance(data, dict) else None
     content = result.get("content") if isinstance(result, dict) else None
@@ -2521,6 +2742,11 @@ def _parse_kakao_overview(
         if rating_sum is not None and rating_count:
             rating_value = rating_sum / rating_count
     genre_value = _first_value(content, ("sub_category", "subCategory"))
+    credits = content.get("authors")
+    if isinstance(credits, (list, tuple)):
+        author = ", ".join(filter(None, map(_candidate_author, credits))) or None
+    else:
+        author = _search_candidate_author(content)
     return (
         str(_first_value(content, ("title", "name", "seoTitle")) or ""),
         _count(_first_value(props, ("viewCount", "view_count", "readCount", "read_count"))),
@@ -2528,6 +2754,8 @@ def _parse_kakao_overview(
         rating_count,
         _normalize_genre(str(genre_value)) if genre_value is not None else None,
         _kakao_cover_url(_first_value(content, ("thumbnail", "coverImage", "image"))),
+        author,
+        _normalize_synopsis(content.get("description")),
     )
 
 
@@ -2565,7 +2793,9 @@ def _lookup_kakao_remote(
         f"{_KAKAO_BFF_ORIGIN}/api/gateway/api/v1/content/overview?"
         + urlencode({"series_id": content_id})
     )
-    detail_title, views, rating, rating_count, genre, cover_url = _parse_kakao_overview(
+    (
+        detail_title, views, rating, rating_count, genre, cover_url, author, synopsis,
+    ) = _parse_kakao_overview(
         fetch_json(overview_url, timeout)
     )
     matched_title = detail_title
@@ -2589,6 +2819,8 @@ def _lookup_kakao_remote(
         status="ok",
         remote_id=content_id,
         remote_title=matched_title,
+        remote_author=author,
+        synopsis=synopsis,
         remote_url=detail_url,
         cover_url=cover_url,
         view_count=views if views is not None else fallback_view_count,
@@ -2613,7 +2845,9 @@ def _lookup_kakao_metadata_remote(
         f"{_KAKAO_BFF_ORIGIN}/api/gateway/api/v1/content/overview?"
         + urlencode({"series_id": content_id})
     )
-    detail_title, _views, _rating, _rating_count, genre, cover_url = _parse_kakao_overview(
+    (
+        detail_title, _views, _rating, _rating_count, genre, cover_url, author, synopsis,
+    ) = _parse_kakao_overview(
         fetch_json(overview_url, timeout)
     )
     if not detail_title:
@@ -2635,6 +2869,8 @@ def _lookup_kakao_metadata_remote(
         status="ok",
         remote_id=content_id,
         remote_title=detail_title,
+        remote_author=author,
+        synopsis=synopsis,
         remote_url=f"https://page.kakao.com/content/{content_id}",
         cover_url=cover_url,
         genre=genre,
@@ -2731,16 +2967,78 @@ def _parse_novelpia_tags(page: str) -> Tuple[str, ...]:
 def _novelpia_search_cover(record: object) -> Optional[str]:
     if not isinstance(record, dict):
         return None
-    value = _first_value(record, (
+    for key in (
         "cover_url", "coverUrl", "novel_thumb_all", "novelThumbAll",
         "novel_thumb", "novelThumb",
-    ))
-    if value is None:
+    ):
+        value = record.get(key)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        text = value.strip()
+        if text.startswith("/") and not text.startswith("//"):
+            text = urljoin(_NOVELPIA_ORIGIN + "/", text)
+        url = _normalize_cover_url(text)
+        if url and not is_novelpia_placeholder_cover(url):
+            return url
+    return None
+
+
+class _NovelpiaDetailCoverParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.canonical_urls: set[str] = set()
+        self.titles: set[str] = set()
+        self.covers: set[str] = set()
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if tag == "meta":
+            value = attributes.get("content")
+            if value and attributes.get("property") == "og:url":
+                self.canonical_urls.add(value)
+            if value and attributes.get("property") == "og:title":
+                self.titles.add(value)
+        if tag == "img" and "cover_img" in (attributes.get("class") or "").split():
+            cover = _novelpia_search_cover({"cover_url": attributes.get("src")})
+            if cover:
+                self.covers.add(cover)
+
+
+def _verified_novelpia_detail(
+    page: str, remote_id: str, remote_title: str,
+) -> Optional[_NovelpiaDetailCoverParser]:
+    parser = _NovelpiaDetailCoverParser()
+    parser.feed(page)
+    detail_url = f"{_NOVELPIA_ORIGIN}/novel/{remote_id}"
+    title_prefix = "노벨피아 - 웹소설로 꿈꾸는 세상! - "
+    expected_title = _normalized_platform_title(remote_title)
+    titles = {
+        _normalized_platform_title(title.removeprefix(title_prefix))
+        for title in parser.titles
+    }
+    if parser.canonical_urls != {detail_url} or not expected_title or titles != {expected_title}:
         return None
-    text = str(value).strip()
-    if text.startswith("/") and not text.startswith("//"):
-        text = urljoin(_NOVELPIA_ORIGIN + "/", text)
-    return _normalize_cover_url(text)
+    return parser
+
+
+def _parse_verified_novelpia_detail_cover(
+    page: str, remote_id: str, remote_title: str,
+) -> Optional[str]:
+    """Read the displayed cover from a detail response proven to be this work."""
+    parser = _verified_novelpia_detail(page, remote_id, remote_title)
+    if parser is None:
+        return None
+    og_cover = _parse_open_graph_cover(page, novelpia=True)
+    if og_cover:
+        return og_cover
+    return next(iter(parser.covers)) if len(parser.covers) == 1 else None
+
+
+def _parse_novelpia_synopsis(page: str, remote_id: str, remote_title: str) -> Optional[str]:
+    blocks = _synopsis_blocks(page, "synopsis-story")
+    if len(blocks) != 1 or _verified_novelpia_detail(page, remote_id, remote_title) is None:
+        return None
+    return _plain_synopsis(blocks[0])
 
 
 def _lookup_novelpia_metadata_remote(
@@ -2751,38 +3049,38 @@ def _lookup_novelpia_metadata_remote(
     timeout: float,
     fallback_title: Optional[str] = None,
 ) -> PlatformStat:
-    """Read cover/tags from one stored NovelPia detail ID without title search."""
+    """Read metadata from one stored NovelPia detail ID without title search."""
     remote_id_text = str(remote_id)
     detail_url = f"{_NOVELPIA_ORIGIN}/novel/{remote_id_text}"
     detail_page = fetch_text(detail_url, timeout)
-    cover_url = _parse_open_graph_cover(detail_page)
+    cover_url = _parse_open_graph_cover(detail_page, novelpia=True)
     try:
         tags = _parse_novelpia_tags(detail_page)
     except Exception:
         tags = None
-    if cover_url is None and tags is None:
-        raise ValueError("NovelPia detail response has no cover or tag metadata")
+    detail_title = str(fallback_title or title).strip()
+    synopsis = _parse_novelpia_synopsis(detail_page, remote_id_text, detail_title)
+    if cover_url is None and tags is None and synopsis is None:
+        raise ValueError("NovelPia detail response has no cover, tags, or synopsis")
     return PlatformStat(
         platform="novelpia",
         status="ok",
         remote_id=remote_id_text,
-        remote_title=str(fallback_title or title).strip(),
+        remote_title=detail_title,
         remote_url=detail_url,
         cover_url=cover_url,
         genre=(tags[0] if tags else "") if tags is not None else None,
         tags=tags,
+        synopsis=synopsis,
         message=("" if cover_url is not None else "no https cover in detail response"),
     )
 
 
-def lookup_novelpia(
+def _fetch_novelpia_search(
     title: str,
-    fetch_json: Callable[[str, float], object] = _http_json,
-    fetch_text: Optional[Callable[[str, float], str]] = None,
-    *,
-    author: Optional[str] = None,
-    timeout: float = DEFAULT_TIMEOUT_SECONDS,
-) -> PlatformStat:
+    fetch_json: Callable[[str, float], object],
+    timeout: float,
+) -> list:
     params = {
         "cmd": "novel_search",
         "page": "1",
@@ -2806,7 +3104,18 @@ def lookup_novelpia(
     data = fetch_json("https://novelpia.com/proc/novel?" + urlencode(params), timeout)
     if not isinstance(data, dict) or not isinstance(data.get("list"), list):
         raise ValueError("Novelpia search response has no list array")
-    items = data["list"]
+    return data["list"]
+
+
+def lookup_novelpia(
+    title: str,
+    fetch_json: Callable[[str, float], object] = _http_json,
+    fetch_text: Optional[Callable[[str, float], str]] = None,
+    *,
+    author: Optional[str] = None,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+) -> PlatformStat:
+    items = _fetch_novelpia_search(title, fetch_json, timeout)
     raw_candidates = [item for item in items if isinstance(item, dict) and _novelpia_title(item)]
     if items and not raw_candidates:
         raise ValueError("Novelpia search result items have an unexpected structure")
@@ -2836,6 +3145,7 @@ def lookup_novelpia(
     except Exception:
         tags = None
     cover_url = _novelpia_search_cover(candidate)
+    synopsis = None
     detail_fetch = fetch_text
     if detail_fetch is None and fetch_json is _http_json:
         detail_fetch = _http_text
@@ -2848,7 +3158,10 @@ def lookup_novelpia(
             # Search metrics and an authoritative search cover remain usable.
             detail_page = None
         if detail_page is not None:
-            detail_cover = _parse_open_graph_cover(detail_page)
+            synopsis = _parse_novelpia_synopsis(
+                detail_page, remote_id_text, _novelpia_title(candidate)
+            )
+            detail_cover = _parse_open_graph_cover(detail_page, novelpia=True)
             if detail_cover is not None:
                 cover_url = detail_cover
             if tags is None:
@@ -2862,6 +3175,8 @@ def lookup_novelpia(
         status="ok",
         remote_id=remote_id_text,
         remote_title=_novelpia_title(candidate),
+        remote_author=_candidate_author(candidate.get("writer_nick")) or candidate_ref["author"],
+        synopsis=synopsis,
         remote_url=(f"https://novelpia.com/novel/{remote_id_text}" if remote_id_text else None),
         cover_url=cover_url,
         view_count=_count(_first_value(candidate, ("count_view", "view_count", "viewCount", "hit", "hits"))),

@@ -132,6 +132,7 @@ def test_folderling_journals_unpacked_book_then_discards_wrapper_assets(tmp_path
     assert (temp / "unpack").is_dir()
     assert list((temp / "unpack").iterdir()) == []
     assert not cover.exists()
+    assert not (house / "_최근").exists()
     conn = decision_store.connect_state_db(state_db)
     try:
         assert decision_store.doctor_issues(conn) == []

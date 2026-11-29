@@ -70,11 +70,11 @@ def test_queue_refreshes_metadata_and_keeps_review_fingerprint(tmp_path, monkeyp
     assert Path(result["dest_path"]).read_bytes() == b"maybe"
     assert reference.read_bytes() == b"keep"
     after = dict(conn.execute("SELECT * FROM files WHERE file_id = ?", (reference_id,)).fetchone())
-    assert after["ctime_ns"] == reference.stat().st_ctime_ns != before["ctime_ns"]
+    assert after["ctime_ns"] == before["ctime_ns"] != reference.stat().st_ctime_ns
     assert after["current_fingerprint_id"] == before["current_fingerprint_id"]
     assert dict(conn.execute("SELECT * FROM fingerprints WHERE fingerprint_id = ?", (fingerprint["fingerprint_id"],)).fetchone()) == fingerprint
     assert conn.execute("SELECT state FROM operations WHERE operation_id = ?", (result["operation_id"],)).fetchone()[0] == "committed"
-    assert conn.execute("SELECT value FROM settings WHERE key = ?", (
+    assert not conn.execute("SELECT value FROM settings WHERE key = ?", (
         f"actual_run_file_ctime_refresh:{run_id}:{reference_id}",
     )).fetchone()
     assert not decision_store.doctor_issues(conn, allowed_active_run_id=run_id)

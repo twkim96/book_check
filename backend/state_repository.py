@@ -41,14 +41,19 @@ def _connection_main_path(conn):
 
 
 
-def connect_state_db(path: os.PathLike | str, *, create: bool = False) -> sqlite3.Connection:
+def connect_state_db(
+    path: os.PathLike | str, *, create: bool = False, check_same_thread: bool = True,
+) -> sqlite3.Connection:
     db_path = Path(path)
     if create:
         db_path.parent.mkdir(parents=True, exist_ok=True)
     elif not db_path.is_file():
         raise FileNotFoundError(db_path)
 
-    conn = sqlite3.connect(str(db_path), timeout=DEFAULT_BUSY_TIMEOUT_MS / 1000)
+    conn = sqlite3.connect(
+        str(db_path), timeout=DEFAULT_BUSY_TIMEOUT_MS / 1000,
+        check_same_thread=check_same_thread,
+    )
     conn.row_factory = sqlite3.Row
     # Schema v19 INSERT triggers call this connection-local function.  A writer
     # from 1.5.0 or older has no such function and therefore fails before it can

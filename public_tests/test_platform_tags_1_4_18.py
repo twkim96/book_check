@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import json
 
 import decision_store
 import library_catalog
@@ -476,8 +477,14 @@ def test_metadata_progress_persistence_is_throttled():
     assert library_services._should_emit_platform_progress("identity_progress", 10, 25)
 
 
-def test_tag_rows_replace_only_after_authoritative_success(tmp_path):
-    _db_path, conn = _catalog_db(tmp_path)
+@pytest.mark.parametrize("writer", [
+    platform_catalog.record_platform_stats,
+    platform_catalog.record_platform_metadata_results,
+    platform_catalog.record_increased_platform_stats,
+])
+def test_tag_refresh_adds_new_values_and_logs_missing_tags(tmp_path, writer):
+    db_path, conn = _catalog_db(tmp_path)
+    log = db_path.with_suffix(".sqlite3.tag-removal-candidates.jsonl")
     try:
         first = datetime(2026, 8, 15, 1, tzinfo=timezone.utc)
         platform_catalog.record_platform_stats(
@@ -493,34 +500,70 @@ def test_tag_rows_replace_only_after_authoritative_success(tmp_path):
         ).fetchone()[0]
         assert collected == "2026-08-15T01:00:00+00:00"
 
-        platform_catalog.record_platform_stats(
+        writer(
             conn,
             "작품",
             [platform_catalog.PlatformStat("kakao", "error", message="temporary")],
         )
+        writer(conn, "작품", [_ok_stat("kakao", view_count=100, tags=None)])
         assert _tags(conn, "kakao") == ["게임", "방송"]
         assert conn.execute(
             "SELECT tags_collected_at FROM catalog_platform_stats "
             "WHERE title_key = '작품' AND platform = 'kakao'"
         ).fetchone()[0] == collected
+        assert not log.exists()
 
-        platform_catalog.record_platform_stats(
+        partial = platform_catalog._parse_kakao_tags({"result": {
+            "theme_keyword_list": [{"title": "게임"}, {"title": "성장"}],
+        }})
+        writer(
             conn,
             "작품",
-            [_ok_stat("kakao", view_count=101, tags=("게임", "성장"))],
+            [_ok_stat("kakao", view_count=101, tags=partial)],
         )
-        assert _tags(conn, "kakao") == ["게임", "성장"]
+        assert _tags(conn, "kakao") == ["게임", "방송", "성장"]
 
-        platform_catalog.record_platform_stats(
+        empty = platform_catalog._parse_kakao_tags({"result": {"theme_keyword_list": []}})
+        writer(
             conn,
             "작품",
-            [_ok_stat("kakao", view_count=102, tags=())],
+            [_ok_stat("kakao", view_count=102, tags=empty)],
         )
-        assert _tags(conn, "kakao") == []
-        assert conn.execute(
-            "SELECT tags_collected_at IS NOT NULL FROM catalog_platform_stats "
-            "WHERE title_key = '작품' AND platform = 'kakao'"
-        ).fetchone()[0] == 1
+        writer(conn, "작품", [_ok_stat("kakao", view_count=103, tags=("성장", "방송", "게임"))])
+        assert _tags(conn, "kakao") == ["게임", "방송", "성장"]
+        observations = [json.loads(line) for line in log.read_text().splitlines()]
+        assert [(row["observed_tags"], row["missing_tags"]) for row in observations] == [
+            (["게임", "성장"], ["방송"]), ([], ["게임", "방송", "성장"]),
+        ]
+        assert {(row["title_key"], row["platform"], row["remote_id"]) for row in observations} == {
+            ("작품", "kakao", "22"),
+        }
+        assert log.stat().st_mode & 0o777 == 0o600
+    finally:
+        conn.close()
+
+
+def test_web_refresh_preserves_series_app_tags(tmp_path):
+    db_path, conn = _catalog_db(tmp_path)
+    try:
+        platform_catalog.record_platform_stats(conn, "작품", [_ok_stat("series", download_count=100)])
+        with decision_store.transaction(conn):
+            conn.execute(
+                "INSERT INTO catalog_platform_tags VALUES ('작품', 'series', '성장물', 1)"
+            )
+            conn.execute(
+                "UPDATE catalog_platform_stats SET tags_collected_at = '2026-08-15T01:00:00+00:00' "
+                "WHERE title_key = '작품' AND platform = 'series'"
+            )
+        outcomes = platform_catalog.record_increased_platform_stats(
+            conn, "작품", [_ok_stat("series", download_count=200, tags=())],
+        )
+        assert outcomes == {"series": "updated"}
+        assert _tags(conn, "series") == ["성장물"]
+        assert tuple(conn.execute(
+            "SELECT download_count, tags_collected_at FROM catalog_platform_stats WHERE platform = 'series'"
+        ).fetchone()) == (200, "2026-08-15T01:00:00+00:00")
+        assert not db_path.with_suffix(".sqlite3.tag-removal-candidates.jsonl").exists()
     finally:
         conn.close()
 
@@ -1110,7 +1153,7 @@ def test_metadata_auth_failure_keeps_public_platform_partial_success(tmp_path):
         conn.close()
 
 
-def test_consistency_pass_rewrites_metadata_from_same_stored_id_only(tmp_path):
+def test_consistency_pass_merges_metadata_from_same_stored_id_only(tmp_path):
     house = tmp_path / "house"
     house.mkdir()
     path = house / "ID 검증 작품 1-10화.txt"
@@ -1200,7 +1243,11 @@ def test_consistency_pass_rewrites_metadata_from_same_stored_id_only(tmp_path):
                 "WHERE title_key = ? AND platform = 'kakao' ORDER BY position",
                 (title_key,),
             )
-        ] == ["성장", "먼치킨"]
+        ] == ["오염태그", "성장", "먼치킨"]
+        log = db_path.with_suffix(".sqlite3.tag-removal-candidates.jsonl")
+        candidate = json.loads(log.read_text())
+        assert candidate["remote_id"] == "99"
+        assert candidate["missing_tags"] == ["오염태그"]
     finally:
         conn.close()
 
@@ -1346,7 +1393,7 @@ def test_existing_metric_refresh_still_updates_metadata_without_growth_counter(t
             "WHERE title_key = '작품' AND platform = 'kakao'"
         ).fetchone()
         assert tuple(row) == (8.0, "무협")
-        assert _tags(conn, "kakao") == ["회귀"]
+        assert _tags(conn, "kakao") == ["성장", "회귀"]
     finally:
         conn.close()
 

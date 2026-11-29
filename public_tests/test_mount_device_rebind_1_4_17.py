@@ -93,7 +93,7 @@ def _change_ctime_only(path):
     return after
 
 
-def test_verified_managed_ctime_refresh_preserves_content_and_assignment(tmp_path):
+def test_managed_ctime_drift_needs_no_repair_or_hash(tmp_path, monkeypatch):
     house, temp, state_db, conn = _fixture(tmp_path)
     path = house / "managed.txt"
     file_id = _record_house_file(conn, path)
@@ -103,10 +103,12 @@ def test_verified_managed_ctime_refresh_preserves_content_and_assignment(tmp_pat
     current = _change_ctime_only(path)
     backup = _backup(conn, state_db, "before_ctime.sqlite3")
 
-    assert any(
-        issue["kind"] == "stale_identity" and issue["file_id"] == file_id
-        for issue in decision_store.doctor_issues(conn)
-    )
+    assert not decision_store.doctor_issues(conn)
+
+    def unexpected_hash(*args, **kwargs):
+        raise AssertionError("ctime drift must not cause an extra SHA pass")
+
+    monkeypatch.setattr(decision_store, "sha256_file", unexpected_hash)
     with mutation_lock_for_roots(house, temp, "test-ctime-refresh"):
         result = decision_store.refresh_verified_managed_ctime_identities(
             conn,
@@ -115,8 +117,8 @@ def test_verified_managed_ctime_refresh_preserves_content_and_assignment(tmp_pat
             temp_dir=temp,
         )
 
-    assert result["applied"] is True
-    assert result["file_count"] == 1
+    assert result["applied"] is False
+    assert result["file_count"] == 0
     assert not decision_store.doctor_issues(conn)
     row = conn.execute(
         """
@@ -127,7 +129,7 @@ def test_verified_managed_ctime_refresh_preserves_content_and_assignment(tmp_pat
     ).fetchone()
     assert row["assignment_state"] == "managed"
     assert row["current_fingerprint_id"] == fingerprint_id
-    assert row["ctime_ns"] == current.st_ctime_ns
+    assert row["ctime_ns"] == stored.st_ctime_ns != current.st_ctime_ns
     fingerprint = conn.execute(
         "SELECT ctime_ns FROM fingerprints WHERE fingerprint_id = ?",
         (fingerprint_id,),
@@ -136,7 +138,7 @@ def test_verified_managed_ctime_refresh_preserves_content_and_assignment(tmp_pat
     conn.close()
 
 
-def test_verified_managed_ctime_refresh_rejects_restored_mtime_content_change(
+def test_removed_ctime_repair_does_not_hide_mtime_content_change(
     tmp_path,
 ):
     house, temp, state_db, conn = _fixture(tmp_path)
@@ -144,23 +146,19 @@ def test_verified_managed_ctime_refresh_rejects_restored_mtime_content_change(
     file_id = _record_house_file(conn, path)
     _, stored = _mark_managed_with_current_fingerprint(conn, file_id, path)
     path.write_bytes(b"evil bytes")
-    os.utime(path, ns=(stored.st_atime_ns, stored.st_mtime_ns))
     assert path.stat().st_ino == stored.st_ino
     assert path.stat().st_size == stored.st_size
-    assert path.stat().st_mtime_ns == stored.st_mtime_ns
+    assert path.stat().st_mtime_ns != stored.st_mtime_ns
     backup = _backup(conn, state_db, "before_changed_ctime.sqlite3")
 
     with mutation_lock_for_roots(house, temp, "test-ctime-refresh"):
-        with pytest.raises(RuntimeError, match="raw SHA-256 mismatch"):
-            decision_store.refresh_verified_managed_ctime_identities(
-                conn,
-                backup_path=backup,
-                house_dir=house,
-                temp_dir=temp,
-            )
+        result = decision_store.refresh_verified_managed_ctime_identities(
+            conn, backup_path=backup, house_dir=house, temp_dir=temp,
+        )
+        assert result["applied"] is False
 
     assert any(
-        issue["kind"] == "stale_identity" and issue["file_id"] == file_id
+        issue["kind"] == "stale_snapshot" and issue["file_id"] == file_id
         for issue in decision_store.doctor_issues(conn)
     )
     conn.close()
@@ -442,16 +440,16 @@ def test_one_button_records_noop_device_rebind_in_preflight_event(
     }
 
 
-def test_one_button_repairs_verified_managed_ctime_before_doctor(
+def test_one_button_ignores_managed_ctime_without_repair(
     tmp_path, monkeypatch
 ):
     house, temp, state_db, conn = _fixture(tmp_path)
     path = house / "managed.txt"
     file_id = _record_house_file(conn, path)
-    fingerprint_id, _ = _mark_managed_with_current_fingerprint(
+    fingerprint_id, stored = _mark_managed_with_current_fingerprint(
         conn, file_id, path
     )
-    current = _change_ctime_only(path)
+    _change_ctime_only(path)
     conn.close()
     events = []
 
@@ -473,15 +471,15 @@ def test_one_button_repairs_verified_managed_ctime_before_doctor(
 
     assert result["failure_count"] == 0
     preflight = next(event for event in events if event["phase"] == "preflight_result")
-    assert preflight["verified_ctime_refresh"]["applied"] is True
-    assert preflight["verified_ctime_refresh"]["file_count"] == 1
+    assert preflight["verified_ctime_refresh"]["applied"] is False
+    assert preflight["verified_ctime_refresh"]["file_count"] == 0
     check = decision_store.connect_state_db(state_db)
     row = check.execute(
         "SELECT assignment_state, current_fingerprint_id, ctime_ns FROM files "
         "WHERE file_id = ?",
         (file_id,),
     ).fetchone()
-    assert tuple(row) == ("managed", fingerprint_id, current.st_ctime_ns)
+    assert tuple(row) == ("managed", fingerprint_id, stored.st_ctime_ns)
     assert not decision_store.doctor_issues(check)
     check.close()
 

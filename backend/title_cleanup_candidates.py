@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import html
 import json
 import sqlite3
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence
 
@@ -19,6 +21,7 @@ from normalizer import (
 )
 from project_paths import FILE_INDEX, STATE_DB
 from title_cleanup_rules import apply_title_cleanup_rules, rule_ids
+from platform_catalog import strip_platform_title_labels, titles_match
 
 
 PLATFORMS = ("series", "kakao", "novelpia")
@@ -53,7 +56,7 @@ def _logical_snapshot(conn: sqlite3.Connection) -> Dict[str, str]:
     return {
         "active_house": _hash_rows(conn.execute(
             """
-            SELECT file_id, canonical_path, size, mtime_ns, ctime_ns, active, source
+            SELECT file_id, canonical_path, size, mtime_ns, dev, ino, active, source
             FROM files WHERE active = 1 AND source = 'house'
             ORDER BY file_id
             """
@@ -62,7 +65,7 @@ def _logical_snapshot(conn: sqlite3.Connection) -> Dict[str, str]:
             """
             SELECT file_id, normalizer_version, analyzed_name, core_title,
                    readable_title, catalog_query_title, title_override_json, analyzed_size,
-                   analyzed_mtime_ns, analyzed_ctime_ns
+                   analyzed_mtime_ns
             FROM file_analysis ORDER BY file_id
             """
         )),
@@ -130,6 +133,86 @@ def _source_state(states: Mapping[str, dict], title_key: str) -> dict:
         "has_ok": False,
         "all_not_found": False,
     })
+
+
+def _is_title_character(char: str) -> bool:
+    return char.isalnum() or unicodedata.category(char).startswith("M")
+
+
+def _title_character_key(title: str) -> str:
+    text = unicodedata.normalize("NFC", html.unescape(title))
+    return "".join(char for char in text.lower() if _is_title_character(char))
+
+
+def same_title_text(local_title: str, platform_title: str) -> bool:
+    """Compare complete title text while allowing punctuation and spacing differences."""
+    key = _title_character_key(local_title)
+    return bool(key) and key in {
+        _title_character_key(platform_title),
+        _title_character_key(strip_platform_title_labels(html.unescape(platform_title))),
+    }
+
+
+def _title_search_form(text: str, separator: str) -> str:
+    return " ".join("".join(
+        char if char.isspace() or _is_title_character(char) else separator
+        for char in text
+    ).split())
+
+
+def symbol_search_titles(title: str) -> tuple[str, ...]:
+    text = unicodedata.normalize("NFC", html.unescape(title))
+    variants = []
+    for separator in ("", " "):
+        variant = _title_search_form(text, separator)
+        if (
+            variant not in variants
+            and same_title_text(title, variant)
+            and not titles_match(title, variant)
+        ):
+            variants.append(variant)
+    return tuple(variants)
+
+
+def _embedded_search_titles(title: str) -> list[dict[str, str]]:
+    text = unicodedata.normalize("NFC", html.unescape(title))
+    candidates = {}
+    for position, char in enumerate(text):
+        if unicodedata.category(char)[0] not in {"P", "S"}:
+            continue
+        left, right = text[:position].strip(), text[position + 1:].strip()
+        if not _title_character_key(left) or not _title_character_key(right):
+            continue
+        for fragment, omitted in ((right, left), (left, right)):
+            query = _title_search_form(fragment, "")
+            candidates[(query, omitted)] = {"search_title": query, "omitted_text": omitted}
+    return list(candidates.values())
+
+
+def _symbol_review_candidates(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT DISTINCT a.core_title, a.catalog_query_title
+        FROM files f JOIN file_analysis a ON a.file_id = f.file_id
+        WHERE f.active = 1 AND f.source = 'house' AND a.catalog_query_title <> ''
+          AND NULLIF(a.title_override_json, '') IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM catalog_platform_stats p
+              WHERE p.title_key = a.core_title AND p.status = 'ok'
+          )
+        ORDER BY a.core_title, a.catalog_query_title
+        """
+    )
+    candidates = []
+    for key, title in rows:
+        variants = symbol_search_titles(title)
+        embedded = _embedded_search_titles(title)
+        if variants or embedded:
+            candidates.append({
+                "title_key": key, "query_title": title, "search_titles": variants,
+                "embedded_search_titles": embedded,
+            })
+    return candidates
 
 
 def _candidate_rows(conn: sqlite3.Connection, states: Mapping[str, dict]) -> List[dict]:
@@ -261,6 +344,7 @@ def audit_candidates(
         before = _logical_snapshot(conn)
         states = _title_states(conn)
         candidates = _candidate_rows(conn, states)
+        symbol_candidates = _symbol_review_candidates(conn)
         after = _logical_snapshot(conn)
         if conn.total_changes != 0 or before != after:
             raise RuntimeError("read-only audit changed the logical SQLite snapshot")
@@ -302,6 +386,7 @@ def audit_candidates(
         "protected_diff_count": len(_unique_by_source(protected_diffs)),
         "protected_diffs": protected_diffs,
         "candidates": candidates,
+        "symbol_review_candidates": symbol_candidates,
     }
 
 
@@ -360,6 +445,7 @@ def _print_summary(report: Mapping[str, object]) -> None:
     print(f"  target 충돌        : {combined['target_collisions']:,}")
     print(f"  보호 target 충돌   : {combined['protected_target_collisions']:,}")
     print(f"  입력 불변 확인      : {'ok' if report['input_unchanged'] else 'failed'}")
+    print(f"  기호·공백 재검색 작품: {len({row['title_key'] for row in report['symbol_review_candidates']}):,}")
     for rule_id, stats in report["rules"].items():
         if not stats["matched_files"]:
             continue

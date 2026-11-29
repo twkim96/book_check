@@ -4,13 +4,25 @@ from pathlib import Path
 import decision_store
 import pytest
 from normalizer import analyze_name, extract_catalog_query_title
-from title_cleanup_candidates import audit_candidates
+from title_cleanup_candidates import audit_candidates, same_title_text, symbol_search_titles
 from title_cleanup_rules import apply_title_cleanup_rules
 
 
 def _query_after(name):
     proposal = apply_title_cleanup_rules(name)
     return proposal, extract_catalog_query_title(proposal.candidate_name)
+
+
+def test_symbol_title_candidates_keep_title_characters_in_order():
+    assert symbol_search_titles("빌어÷먹을>회귀") == ("빌어먹을회귀", "빌어 먹을 회귀")
+    assert same_title_text("빌어÷먹을>회귀", "빌어먹을회귀 [단행본]")
+    assert same_title_text("빌어÷먹을>회귀", "빌어>먹을÷회귀")
+    assert not same_title_text("빌어÷먹을>회귀", "빌어먹을복귀")
+    assert not same_title_text("빌어÷먹을>회귀", "빌어회귀먹을")
+    assert not same_title_text("빌어÷먹을>회귀", "빌어먹을회귀 외전")
+    assert not same_title_text("TM", "™")
+    assert not same_title_text("÷> @", "÷> @")
+    assert symbol_search_titles("빌어먹을 회귀") == ()
 
 
 def test_closed_cleanup_rules_cover_confirmed_127_shapes():
@@ -182,6 +194,28 @@ def test_read_only_audit_reports_zero_protected_diff_and_keeps_inputs(tmp_path):
     assert report["combined"]["changed_source_keys"] == 1
     assert report["protected_diff_count"] == 0
     assert before == after
+
+
+def test_read_only_audit_finds_symbol_and_embedded_titles_without_existing_match(tmp_path):
+    state_db = tmp_path / "dedup_decisions.sqlite3"
+    house = tmp_path / "house"
+    house.mkdir()
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        _add_catalog_file(conn, house, "빌어÷먹을>회귀 1-100화.txt", {"series": "not_found"})
+        _add_catalog_file(conn, house, "목마>빌어%먹을<회귀 1-100화.txt", {"series": "not_found"})
+        _add_catalog_file(conn, house, "이미÷확인>작품 1-100화.txt", {"kakao": "ok"})
+    finally:
+        conn.close()
+
+    result = audit_candidates(state_db)
+    candidates = {row["query_title"]: row for row in result["symbol_review_candidates"]}
+    assert candidates["빌어÷먹을>회귀"]["search_titles"][0] == "빌어먹을회귀"
+    assert {"search_title": "빌어먹을회귀", "omitted_text": "목마"} in candidates[
+        "목마>빌어%먹을<회귀"
+    ]["embedded_search_titles"]
+    assert "이미÷확인>작품" not in candidates
+    assert result["input_unchanged"]
 
 
 def test_read_only_audit_exposes_protected_source_diff(tmp_path):

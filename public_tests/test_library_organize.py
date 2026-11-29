@@ -5,12 +5,15 @@ import pytest
 import decision_store
 from dedup_mutations import _ensure_intake_fingerprint, _file_state
 import library_organize
+import mutation_io
 from library_organize import (
+    apply_confirmed_title_corrections,
     apply_folder_quarantine,
     apply_file_relocate,
     apply_managed_folder_create,
     apply_managed_folder_adopt,
     apply_managed_folder_relocate,
+    confirmed_title_corrections_preview,
     file_relocate_preview,
     folder_quarantine_preview,
     managed_folder_preview,
@@ -19,7 +22,7 @@ from library_organize import (
 )
 
 
-def _fixture(tmp_path):
+def _fixture(tmp_path, *, source_name="기존 작품 01권 noPic ver.epub"):
     state_db = tmp_path / ".dedup_state" / "dedup.sqlite3"
     house = tmp_path / "house"
     temp = tmp_path / "temp"
@@ -28,7 +31,7 @@ def _fixture(tmp_path):
     source_dir.mkdir(parents=True)
     target_dir.mkdir(parents=True)
     temp.mkdir()
-    source = source_dir / "기존 작품 01권 noPic ver.epub"
+    source = source_dir / source_name
     source.write_bytes(b"synthetic epub bytes")
     conn = decision_store.initialize_state_db(state_db)
     try:
@@ -101,6 +104,177 @@ def test_analysis_changing_rename_routes_to_title_correction(tmp_path):
     assert "analysis_change_requires_title_correction" in plan["blocked_reasons"]
 
 
+def test_confirmed_title_correction_preserves_house_file_id_and_range(tmp_path):
+    state_db, house, temp, index, source, _, file_id = _fixture(
+        tmp_path, source_name="빌어÷먹을>회귀 1-20화 완.txt"
+    )
+    arguments = {
+        "house_dir": house,
+        "file_id": file_id,
+        "target_directory": str(source.parent),
+        "new_name": "빌어먹을회귀 1-20화 완.txt",
+    }
+    assert not file_relocate_preview(state_db, **arguments)["apply_available"]
+    wrong_title = file_relocate_preview(state_db, confirmed_title="빌어먹을복귀", **arguments)
+    assert not wrong_title["apply_available"]
+    plan = file_relocate_preview(state_db, confirmed_title="빌어먹을회귀", **arguments)
+    assert plan["route"] == "journaled_title_correction" and plan["apply_available"]
+    result = apply_file_relocate(
+        state_db, temp_dir=temp, index_path=index, confirmed_title="빌어먹을회귀",
+        confirm_count=1, confirm_plan_sha256=plan["plan_sha256"], **arguments,
+    )
+
+    destination = Path(result["destination_path"])
+    assert destination.read_bytes() == b"synthetic epub bytes"
+    assert not source.exists() and list(temp.iterdir()) == []
+    conn = decision_store.connect_state_db_readonly(state_db)
+    try:
+        row = conn.execute("""
+            SELECT f.source, f.active, f.episode_start, f.episode_end, a.catalog_query_title
+            FROM files f JOIN file_analysis a USING(file_id)
+            WHERE f.file_id = ?
+        """, (file_id,)).fetchone()
+        assert tuple(row) == ("house", 1, 1, 20, "빌어먹을회귀")
+        assert conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 1
+        assert decision_store.doctor_issues(conn) == []
+    finally:
+        conn.close()
+
+
+def test_embedded_author_title_correction_checks_alias_before_rename(tmp_path):
+    state_db, house, temp, index, source, _, file_id = _fixture(
+        tmp_path, source_name="목마>빌어%먹을<회귀 1-20화 완.txt"
+    )
+    arguments = {
+        "house_dir": house,
+        "file_id": file_id,
+        "target_directory": str(source.parent),
+        "new_name": "빌어먹을 회귀 [목마] 1-20화 완.txt",
+        "confirmed_title": "빌어먹을 회귀",
+    }
+    unconfirmed = file_relocate_preview(state_db, **arguments)
+    assert "title_key_change_lacks_title_or_author_evidence" in unconfirmed["blocked_reasons"]
+    work_id = _work(state_db)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with decision_store.transaction(conn):
+            conn.execute(
+                "INSERT INTO work_aliases(alias_kind,alias_key,alias_display,work_bucket_id) "
+                "VALUES ('readable_title','빌어먹을 회귀','빌어먹을 회귀',?)", (work_id,),
+            )
+        aliased = file_relocate_preview(state_db, confirmed_author="목마", **arguments)
+        assert "title_key_change_conflicts_with_local_work" in aliased["blocked_reasons"]
+        with decision_store.transaction(conn):
+            conn.execute("UPDATE work_aliases SET active=0")
+    finally:
+        conn.close()
+    plan = file_relocate_preview(state_db, confirmed_author="목마", **arguments)
+    assert plan["apply_available"]
+    result = apply_file_relocate(
+        state_db, temp_dir=temp, index_path=index, confirmed_author="목마",
+        confirm_count=1, confirm_plan_sha256=plan["plan_sha256"], **arguments,
+    )
+    assert Path(result["destination_path"]).read_bytes() == b"synthetic epub bytes"
+    assert not source.exists() and list(temp.iterdir()) == []
+    conn = decision_store.connect_state_db_readonly(state_db)
+    try:
+        row = conn.execute("""
+            SELECT f.active, f.episode_start, f.episode_end, a.core_title, a.author
+            FROM files f JOIN file_analysis a USING(file_id) WHERE f.file_id=?
+        """, (file_id,)).fetchone()
+        assert tuple(row) == (1, 1, 20, "빌어먹을회귀", "목마")
+        assert decision_store.doctor_issues(conn) == []
+    finally:
+        conn.close()
+
+
+def test_batch_title_correction_scopes_manifest_and_operations_to_selected_files(tmp_path):
+    state_db, house, temp, index, first, _, first_id = _fixture(
+        tmp_path, source_name="작가A -나무-이야기 1-20화.txt"
+    )
+    second = first.with_name("작가B -별빛-산책 1-30화.txt")
+    untouched = first.with_name("유지 작품 1-10화.txt")
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        ids = []
+        for path, content in ((second, b"second body"), (untouched, b"untouched body")):
+            path.write_bytes(content)
+            with decision_store.transaction(conn):
+                row = decision_store.reconcile_file_metadata(conn, path, source="house")
+            ids.append(row["file_id"])
+            _ensure_intake_fingerprint(conn, _file_state(conn, row["file_id"]))
+    finally:
+        conn.close()
+    changes = [
+        {"file_id": first_id, "target_directory": str(first.parent),
+         "new_name": "나무 이야기 [작가A] 1-20화.txt", "confirmed_title": "나무 이야기",
+         "confirmed_author": "작가A"},
+        {"file_id": ids[0], "target_directory": str(first.parent),
+         "new_name": "별빛 산책 [작가B] 1-30화.txt", "confirmed_title": "별빛 산책",
+         "confirmed_author": "작가B"},
+    ]
+    plan = confirmed_title_corrections_preview(state_db, house_dir=house, changes=changes)
+    assert plan["apply_available"] and plan["item_count"] == 2
+    assert not confirmed_title_corrections_preview(
+        state_db, house_dir=house, changes=changes + changes[:1]
+    )["apply_available"]
+    result = apply_confirmed_title_corrections(
+        state_db, house_dir=house, temp_dir=temp, index_path=index, changes=changes,
+        confirm_count=2, confirm_plan_sha256=plan["plan_sha256"],
+    )
+    assert {row["file_id"] for row in result["operations"]} == {first_id, ids[0]}
+    assert result["doctor_issue_count"] == 0 and result["index_updated"]
+    assert untouched.read_bytes() == b"untouched body" and not first.exists() and not second.exists()
+    assert list(temp.iterdir()) == []
+
+
+def test_confirmed_title_correction_refuses_catalog_match_added_after_copy(tmp_path, monkeypatch):
+    state_db, house, temp, index, source, _, file_id = _fixture(
+        tmp_path, source_name="목마>빌어%먹을<회귀 1-20화 완.txt"
+    )
+    arguments = {
+        "house_dir": house, "file_id": file_id, "target_directory": str(source.parent),
+        "new_name": "빌어먹을회귀 [목마] 1-20화 완.txt", "confirmed_title": "빌어먹을회귀",
+        "confirmed_author": "목마",
+    }
+    plan = file_relocate_preview(state_db, **arguments)
+    assert plan["apply_available"]
+    original = decision_store.copy_record_consume_operation
+
+    def add_catalog_match_after_copy(conn, *args, **kwargs):
+        evidence = original(conn, *args, **kwargs)
+        with decision_store.transaction(conn):
+            conn.execute("""
+                INSERT INTO catalog_titles(title_key,display_title,query_title,normalizer_version)
+                SELECT core_title,readable_title,catalog_query_title,normalizer_version
+                FROM file_analysis WHERE file_id=?
+            """, (file_id,))
+            conn.execute("""
+                INSERT INTO catalog_platform_stats(title_key,platform,status,remote_id,remote_title)
+                SELECT core_title,'series','ok','11','빌어먹을회귀'
+                FROM file_analysis WHERE file_id=?
+            """, (file_id,))
+        return evidence
+
+    monkeypatch.setattr(decision_store, "copy_record_consume_operation", add_catalog_match_after_copy)
+    with pytest.raises(RuntimeError, match="constraints changed after approval"):
+        apply_file_relocate(
+            state_db, temp_dir=temp, index_path=index, confirm_count=1,
+            confirm_plan_sha256=plan["plan_sha256"], **arguments,
+        )
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        operation, = conn.execute("SELECT operation_id FROM operations").fetchone()
+        assert decision_store.recover_interrupted_operation(conn, operation) == "rolled_back"
+        assert tuple(conn.execute(
+            "SELECT title_key, status FROM catalog_platform_stats"
+        ).fetchone()) == ("목마빌어먹을회귀", "ok")
+        assert decision_store.doctor_issues(conn) == []
+    finally:
+        conn.close()
+    assert source.is_file() and not Path(plan["destination_path"]).exists()
+
+
 def test_file_relocate_refuses_destination_collision(tmp_path):
     state_db, house, _, _, _, target, file_id = _fixture(tmp_path)
     occupied = target / "기존 작품 01권.epub"
@@ -168,6 +342,14 @@ def test_interrupted_file_relocate_rolls_back_to_original_path(tmp_path, monkeyp
             "WHERE action = 'library_file_relocate'"
         ).fetchone()
         assert operation["state"] == "fs_done"
+        def interrupt_first_rollback(_copy):
+            raise RuntimeError("injected interruption after restoring source")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mutation_io, "consume_copied_source", interrupt_first_rollback)
+            with pytest.raises(RuntimeError, match="injected interruption after restoring source"):
+                decision_store.recover_interrupted_operation(conn, operation["operation_id"])
+        assert source.is_file() and destination.is_file()
         assert decision_store.recover_interrupted_operation(
             conn, operation["operation_id"]
         ) == "rolled_back"

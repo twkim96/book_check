@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from difflib import SequenceMatcher
 from pathlib import Path
+from copy_selection import needs_copy_review
 
 from normalizer import (
     SUPPORTED_EXTENSIONS,
@@ -105,7 +106,7 @@ FOLDERLING_REBASELINE_DEEP_PAIRS_PER_FILE = 128
 FOLDERLING_REBASELINE_STOP_REASONS = frozenset({
     "body_budget_exhausted", "deep_check_deferred",
 })
-STRONG_PROOF_POLICY_VERSION = "1.5.5-declared-coverage-v1"
+STRONG_PROOF_POLICY_VERSION = "1.5.5-copy-selection-v2"
 HOUSE_NEAR_DUPLICATE_MIN_COVERAGE_PPM = 990_000
 _DISTRIBUTION_SUFFIX_RE = re.compile(
     r"(?:^|[-_\s])(?:현|로)?판\d{6}(?=(?:[^0-9]|$))", re.IGNORECASE
@@ -161,6 +162,12 @@ def _current_strong_proof_not_sufficient(evidence_json):
 
 def _current_review_evidence_precludes_action(classification, evidence_json):
     """Return true when current persisted evidence already disproves a rule."""
+    try:
+        current = json.loads(evidence_json or "{}")
+        if current.get("title_independent_candidate_only") or needs_copy_review(current.get("copy_selection")):
+            return True
+    except (TypeError, ValueError):
+        pass
     if _current_strong_proof_not_sufficient(evidence_json):
         return True
     if classification not in {"near_identical", "longer_unresolved"}:
@@ -1932,15 +1939,7 @@ def cleanup_pending_queue_strong_reviews(
         )
         if os.path.lexists(destination):
             return None, None
-        recent_path = os.path.join(
-            house_dir, "_최근", os.path.basename(destination)
-        )
-        if os.path.lexists(recent_path):
-            from folderling import recent_link_matches_destination
-
-            if not recent_link_matches_destination(recent_path, destination):
-                return None, None
-        return destination, recent_path
+        return destination, None
 
     query = """
         SELECT r.review_id, r.classification,
@@ -2130,14 +2129,6 @@ def cleanup_pending_queue_strong_reviews(
                         "reverse_max_unmatched_chars"
                     ],
                 }
-            if recent_path is not None and record["ingest_operation_id"] is not None:
-                from folderling import create_recent_link
-
-                create_recent_link(
-                    record["keep_path"],
-                    os.path.basename(record["keep_path"]),
-                    os.path.dirname(recent_path),
-                )
             records.append(record)
             settled.update(pair_ids)
     finally:
@@ -2178,6 +2169,9 @@ def _review_id_for_unordered_pair(conn, left_file_id, right_file_id, classificat
 
 def _auditor_relation_queue_eligible(classification, left, right, evidence=None):
     """본문을 읽지 못한 서로 다른 제목을 유사도만으로 격리하지 않는다."""
+    evidence = evidence if isinstance(evidence, dict) else {}
+    if evidence.get("title_independent_candidate_only") or needs_copy_review(evidence.get("copy_selection")):
+        return False
     # The auditor keeps this classification as evidence for a human/reporting
     # surface, but it has not established comparable declared coverage.  It
     # must stay at its original path; sending it through the generic warning
@@ -2198,6 +2192,9 @@ def _auditor_relation_queue_eligible(classification, left, right, evidence=None)
 
 def _contained_upgrade_direction(relation):
     """Return (shorter, longer) only for an automatic strict-version upgrade."""
+    evidence = relation.get("evidence") or {}
+    if evidence.get("title_independent_candidate_only") or needs_copy_review(evidence.get("copy_selection")):
+        return None
     if relation.get("classification") not in {"contained_exact", "contained_version"}:
         return None
     evidence = relation.get("evidence") or {}
@@ -2301,6 +2298,9 @@ def _contained_upgrade_direction(relation):
 
 def _ordered_body_direction(relation):
     """Return (discard, keep, coordinate mode) for a proven 1.4.1 relation."""
+    evidence = relation.get("evidence") or {}
+    if evidence.get("title_independent_candidate_only") or needs_copy_review(evidence.get("copy_selection")):
+        return None
     if relation.get("classification") != "ordered_body_match":
         return None
     left, right = relation["left"], relation["right"]
@@ -2348,7 +2348,10 @@ def _ordered_body_direction(relation):
         evidence = relation.get("evidence") or {}
         left_length = evidence.get("left_normalized_length")
         right_length = evidence.get("right_normalized_length")
-        if _legacy_marker_discard_allowed(left, right):
+        preferred = (evidence.get("copy_selection") or {}).get("preferred_side")
+        if preferred in {"left", "right"}:
+            keep = left if preferred == "left" else right
+        elif _legacy_marker_discard_allowed(left, right):
             keep = right
         elif _legacy_marker_discard_allowed(right, left):
             keep = left
@@ -2408,6 +2411,9 @@ def _bidirectional_near_direction(relation):
     markers or managed relationships.  The mutation boundary independently
     replays both directions and raises the house/house threshold to 99%.
     """
+    evidence = relation.get("evidence") or {}
+    if evidence.get("title_independent_candidate_only") or needs_copy_review(evidence.get("copy_selection")):
+        return None
     classification = relation.get("classification")
     if classification not in {"near_identical", "longer_unresolved"}:
         return None
@@ -3027,14 +3033,6 @@ def _managed_auditor_queue_records(
                 )
                 if os.path.lexists(destination):
                     continue
-                recent_path = os.path.join(house_dir, "_최근", os.path.basename(destination))
-                if os.path.lexists(recent_path):
-                    from folderling import recent_link_matches_destination
-
-                    if not recent_link_matches_destination(
-                        recent_path, destination
-                    ):
-                        continue
 
             record = {
                 "dry_run": dry_run,
@@ -3055,14 +3053,6 @@ def _managed_auditor_queue_records(
                 "containment_evidence": dry_containment_evidence,
             }
             if not dry_run:
-                if recent_path is not None:
-                    from folderling import ensure_recent_link_slot
-
-                    ensure_recent_link_slot(
-                        os.path.basename(destination),
-                        os.path.dirname(recent_path),
-                        destination,
-                    )
                 try:
                     result = apply_contained_upgrade(
                         conn,
@@ -3094,14 +3084,7 @@ def _managed_auditor_queue_records(
                         "anchor_offset_span",
                     )
                 }
-                if recent_path is not None:
-                    from folderling import create_recent_link
-
-                    create_recent_link(
-                        result["ingested_path"],
-                        os.path.basename(result["ingested_path"]),
-                        os.path.dirname(recent_path),
-                    )
+                if result["ingest_operation_id"] is not None:
                     longer["path"] = result["ingested_path"]
                     longer["name"] = os.path.basename(result["ingested_path"])
                     longer["rel_path"] = normalize_nfc(
@@ -3161,16 +3144,6 @@ def _managed_auditor_queue_records(
                 )
                 if os.path.lexists(destination):
                     continue
-                recent_path = os.path.join(
-                    house_dir, "_최근", os.path.basename(destination)
-                )
-                if os.path.lexists(recent_path):
-                    from folderling import recent_link_matches_destination
-
-                    if not recent_link_matches_destination(
-                        recent_path, destination
-                    ):
-                        continue
 
             record = {
                 "dry_run": dry_run,
@@ -3192,14 +3165,6 @@ def _managed_auditor_queue_records(
                 "ordered_body_evidence": relation.get("evidence") or {},
             }
             if not dry_run:
-                if recent_path is not None:
-                    from folderling import ensure_recent_link_slot
-
-                    ensure_recent_link_slot(
-                        os.path.basename(destination),
-                        os.path.dirname(recent_path),
-                        destination,
-                    )
                 try:
                     result = apply_ordered_body_quarantine(
                         conn,
@@ -3220,6 +3185,7 @@ def _managed_auditor_queue_records(
                 record["operation_id"] = result["quarantine_operation_id"]
                 record["ingest_operation_id"] = result["ingest_operation_id"]
                 record["house_destination"] = result["ingested_path"]
+                record["copy_selection"] = result.get("copy_selection")
                 record["ordered_body_evidence"] = {
                     key: result[key] for key in (
                         "source_normalized_sha256",
@@ -3233,14 +3199,7 @@ def _managed_auditor_queue_records(
                         "coordinate_mode",
                     )
                 }
-                if recent_path is not None:
-                    from folderling import create_recent_link
-
-                    create_recent_link(
-                        result["ingested_path"],
-                        os.path.basename(result["ingested_path"]),
-                        os.path.dirname(recent_path),
-                    )
+                if result["ingest_operation_id"] is not None:
                     keep["path"] = result["ingested_path"]
                     keep["name"] = os.path.basename(result["ingested_path"])
                     keep["rel_path"] = normalize_nfc(

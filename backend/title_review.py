@@ -69,7 +69,6 @@ def _revision_payload(row: Mapping[str, object]) -> dict:
         "mtime_ns": row["mtime_ns"],
         "dev": row["dev"],
         "ino": row["ino"],
-        "ctime_ns": row["ctime_ns"],
         "assignment_state": row["assignment_state"],
         "variant_id": row["variant_id"],
         "protected": row["protected"],
@@ -326,15 +325,15 @@ def preview_title_change(
         else:
             stat = source.stat()
             expected = (
-                row["dev"], row["ino"], row["ctime_ns"], row["size"], row["mtime_ns"]
+                row["dev"], row["ino"], row["size"], row["mtime_ns"]
             )
             actual = (
-                stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_size, stat.st_mtime_ns
+                stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
             )
-            if any(value is not None for value in expected[:3]):
+            if any(value is not None for value in expected[:2]):
                 if actual != expected:
                     blockers.append("source_identity_stale")
-            elif actual[3:] != expected[3:]:
+            elif actual[2:] != expected[2:]:
                 blockers.append("source_snapshot_stale")
 
         try:

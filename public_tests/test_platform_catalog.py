@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import threading
@@ -6,6 +7,7 @@ import threading
 import pytest
 
 import decision_store
+from library_catalog import catalog_listing
 import migrate_fingerprint_payloads as payload_migration
 import platform_catalog
 import run_platform_catalog
@@ -166,6 +168,8 @@ def test_file_metadata_rekey_preserves_success_and_drops_failed_lookup(tmp_path)
             [
                 _identified_stat(
                     "series", remote_title="최강 헌터의 자화상 1",
+                    remote_author="시리즈 작가",
+                    synopsis="줄거리 첫 문단\n\n둘째 문단",
                     cover_url="https://images.example/rekey-cover.jpg",
                     download_count=125_000, rating=9.8,
                 ),
@@ -202,6 +206,10 @@ def test_file_metadata_rekey_preserves_success_and_drops_failed_lookup(tmp_path)
         ).fetchone()
         assert tuple(series) == (
             "ok", 125_000, 9.8, "https://images.example/rekey-cover.jpg"
+        )
+        series_metadata = catalog_listing(state_db)["items"][0]["platforms"]["series"]
+        assert (series_metadata["remote_author"], series_metadata["synopsis"]) == (
+            "시리즈 작가", "줄거리 첫 문단\n\n둘째 문단",
         )
         assert conn.execute(
             "SELECT COUNT(*) FROM catalog_platform_stats "
@@ -462,6 +470,133 @@ def test_existing_metric_refresh_selects_only_successful_platforms_with_counts(t
         conn.close()
 
 
+def test_existing_platform_text_is_collected_and_preserved_without_metric_growth(tmp_path):
+    state_db = _make_db(tmp_path, "합성작품 1-20화.txt")
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        platform_catalog.sync_catalog_titles(conn)
+        key = conn.execute("SELECT title_key FROM catalog_titles").fetchone()[0]
+        assert catalog_listing(state_db)["items"][0]["platforms"]["series"]["status"] == "missing"
+        platform_catalog.record_platform_stats(
+            conn,
+            key,
+            [
+                _identified_stat("series", download_count=123),
+                _identified_stat(
+                    "kakao", view_count=456, remote_author=" 이전 작가 ",
+                    synopsis="이전 카카오 소개",
+                ),
+                platform_catalog.PlatformStat("novelpia", "not_found"),
+            ],
+        )
+        kakao = catalog_listing(state_db)["items"][0]["platforms"]["kakao"]
+        assert (kakao["remote_author"], kakao["synopsis"]) == ("이전 작가", "이전 카카오 소개")
+        platform_catalog.record_platform_stats(
+            conn,
+            key,
+            [_identified_stat(
+                "novelpia", view_count=789, remote_author="재검사 작가",
+                synopsis="재검사에서 수집한 소개",
+            )],
+        )
+        novelpia = catalog_listing(state_db)["items"][0]["platforms"]["novelpia"]
+        assert (novelpia["remote_author"], novelpia["synopsis"]) == (
+            "재검사 작가", "재검사에서 수집한 소개",
+        )
+
+        def fetch_text(url, _timeout):
+            if "productNo=11" in url:
+                return """
+                    <title>합성작품 : 네이버시리즈</title>
+                    <a class="btn_download"><span>123</span></a>
+                    <ul class="end_info">
+                        <li><span>글</span><a>시리즈 작가</a></li>
+                        <li><span>출판사</span><a>가상 출판사</a></li>
+                    </ul>
+                    <div class="end_dsc">
+                        <div class="_synopsis">짧은 미리보기<span class="al_r">더보기</span></div>
+                        <div class="_synopsis" style="display: none">
+                            첫째 &amp; 둘째<br><br/>셋째
+                            <span class="al_r"><a>접기</a></span>
+                        </div>
+                    </div>
+                """
+            assert url == "https://novelpia.com/novel/33"
+            return """
+                <meta property="og:url" content="https://novelpia.com/novel/33">
+                <meta property="og:title" content="노벨피아 - 웹소설로 꿈꾸는 세상! - 합성작품">
+                <div class="synopsis-story">첫 문장<br />둘째 문장</div>
+                <span class="more-synopsis">더보기</span>
+            """
+
+        def fetch_json(url, _timeout):
+            if "/overview?" in url:
+                return {"result": {"content": {
+                    "title": "합성작품", "authors": "카카오 작가, 공동 작가",
+                    "description": " 카카오 소개 첫 줄\r\n\r\n둘째 줄 ",
+                    "service_property": {"view_count": 456},
+                }}}
+            if "/about?" in url:
+                return {"result": {"theme_keyword_list": []}}
+            assert "novelpia.com/proc/novel" in url
+            return {"list": [{
+                "novel_no": "33", "novel_name": "합성작품",
+                "count_view": 789, "writer_nick": "노벨피아 작가",
+            }]}
+
+        results = platform_catalog.lookup_existing_platform_metrics(
+            "합성작품", ("series", "kakao", "novelpia"),
+            remote_ids={"series": "11", "kakao": "22", "novelpia": "33"},
+            fetch_text=fetch_text, fetch_json=fetch_json,
+        )
+        assert platform_catalog.record_increased_platform_stats(conn, key, results) == {
+            "series": "updated", "kakao": "updated", "novelpia": "updated",
+        }
+        platform_catalog.record_increased_platform_stats(
+            conn, key, [replace(results[0], remote_author="  ", synopsis="  ")]
+        )
+        assert platform_catalog.record_increased_platform_stats(
+            conn, key, [replace(
+                results[2], remote_id="34", remote_author="다른 상품 작가",
+                synopsis="다른 상품 소개",
+            )]
+        ) == {"novelpia": "identity_conflict"}
+
+        platforms = catalog_listing(state_db)["items"][0]["platforms"]
+        assert (platforms["series"]["download_count"], platforms["series"]["remote_author"]) == (
+            123, "시리즈 작가",
+        )
+        assert (platforms["kakao"]["view_count"], platforms["kakao"]["remote_author"]) == (
+            456, "카카오 작가, 공동 작가",
+        )
+        assert (platforms["novelpia"]["view_count"], platforms["novelpia"]["remote_author"]) == (
+            789, "노벨피아 작가",
+        )
+        assert {platform: platforms[platform]["synopsis"] for platform in platforms} == {
+            "series": "첫째 & 둘째\n\n셋째",
+            "kakao": "카카오 소개 첫 줄\n\n둘째 줄",
+            "novelpia": "첫 문장\n둘째 문장",
+        }
+    finally:
+        conn.close()
+
+
+def test_novelpia_ignores_synopsis_from_wrong_detail_page():
+    page = """
+        <meta property="og:url" content="https://novelpia.com/novel/99">
+        <meta property="og:title" content="합성작품">
+        <div class="synopsis-story">다른 상품 소개</div>
+    """
+    stat = platform_catalog.lookup_novelpia(
+        "합성작품",
+        fetch_json=lambda *_: {
+            "list": [{"novel_no": "33", "novel_name": "합성작품", "count_view": 789}]
+        },
+        fetch_text=lambda *_: page,
+    )
+    assert (stat.status, stat.remote_id, stat.synopsis) == ("ok", "33", None)
+
+
 def test_existing_metric_update_is_monotonic_and_rating_follows_growth(tmp_path):
     state_db = _make_db(tmp_path, "합성작품 1-20화.txt")
     conn = decision_store.initialize_state_db(state_db)
@@ -521,6 +656,118 @@ def test_existing_metric_update_is_monotonic_and_rating_follows_growth(tmp_path)
         assert rows["series"]["download_count"] == 120
         assert rows["series"]["rating"] == 8.7
         assert rows["novelpia"]["status"] == "ok"
+    finally:
+        conn.close()
+
+
+def test_existing_metric_failure_records_attempt_without_erasing_other_platforms(tmp_path):
+    state_db = _make_db(tmp_path, "합성작품 1-20화.txt")
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        platform_catalog.sync_catalog_titles(conn)
+        key = conn.execute("SELECT title_key FROM catalog_titles").fetchone()[0]
+        platform_catalog.record_platform_stats(
+            conn,
+            key,
+            [
+                _identified_stat("series", download_count=100, rating=9.0),
+                _identified_stat(
+                    "kakao", view_count=200, rating=8.5,
+                    cover_url="https://images.example/kakao.jpg",
+                ),
+            ],
+        )
+        before = conn.execute(
+            "SELECT last_success_at FROM catalog_platform_stats "
+            "WHERE title_key = ? AND platform = 'kakao'",
+            (key,),
+        ).fetchone()[0]
+        attempted_at = datetime(2026, 9, 24, tzinfo=timezone.utc)
+        outcomes = platform_catalog.record_increased_platform_stats(
+            conn,
+            key,
+            [
+                _identified_stat("series", download_count=120, rating=9.2),
+                platform_catalog.PlatformStat(
+                    "kakao", "error", message="overview temporarily unavailable",
+                    metadata_lookup_mode="direct_unavailable",
+                ),
+            ],
+            now=attempted_at,
+        )
+        assert outcomes == {"series": "updated", "kakao": "unavailable"}
+        rows = {
+            row["platform"]: row
+            for row in conn.execute("SELECT * FROM catalog_platform_stats")
+        }
+        assert rows["series"]["download_count"] == 120
+        assert rows["kakao"]["status"] == "ok"
+        assert rows["kakao"]["view_count"] == 200
+        assert rows["kakao"]["rating"] == 8.5
+        assert rows["kakao"]["cover_url"] == "https://images.example/kakao.jpg"
+        assert rows["kakao"]["last_success_at"] == before
+        assert rows["kakao"]["last_attempt_at"] == platform_catalog._utc_text(attempted_at)
+        assert rows["kakao"]["error_message"] == "overview temporarily unavailable"
+    finally:
+        conn.close()
+
+
+def test_metadata_failure_records_attempt_without_erasing_successful_snapshot(tmp_path):
+    state_db = _make_db(tmp_path, "합성작품 1-20화.txt")
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        platform_catalog.sync_catalog_titles(conn)
+        key = conn.execute("SELECT title_key FROM catalog_titles").fetchone()[0]
+        platform_catalog.record_platform_stats(
+            conn,
+            key,
+            [_identified_stat(
+                "kakao", view_count=200, rating=8.5,
+                cover_url="https://images.example/kakao.jpg",
+            )],
+        )
+        attempted_at = datetime(2026, 9, 24, tzinfo=timezone.utc)
+        outcomes = platform_catalog.record_platform_metadata_results(
+            conn,
+            key,
+            [platform_catalog.PlatformStat(
+                "kakao", "error", message="about temporarily unavailable",
+                metadata_lookup_mode="direct_unavailable",
+            )],
+            now=attempted_at,
+        )
+        assert outcomes == {"kakao": "unavailable"}
+        row = conn.execute(
+            "SELECT * FROM catalog_platform_stats "
+            "WHERE title_key = ? AND platform = 'kakao'",
+            (key,),
+        ).fetchone()
+        assert row["status"] == "ok"
+        assert row["view_count"] == 200
+        assert row["rating"] == 8.5
+        assert row["cover_url"] == "https://images.example/kakao.jpg"
+        assert row["last_attempt_at"] == platform_catalog._utc_text(attempted_at)
+        assert row["error_message"] == "about temporarily unavailable"
+
+        recovered_at = attempted_at + timedelta(minutes=1)
+        assert platform_catalog.record_platform_metadata_results(
+            conn,
+            key,
+            [_identified_stat(
+                "kakao", genre="판타지", tags=("성장",),
+                cover_url="https://images.example/kakao.jpg",
+            )],
+            now=recovered_at,
+        ) == {"kakao": "updated"}
+        recovered = conn.execute(
+            "SELECT view_count, rating, cover_url, last_attempt_at, error_message "
+            "FROM catalog_platform_stats WHERE title_key = ? AND platform = 'kakao'",
+            (key,),
+        ).fetchone()
+        assert tuple(recovered) == (
+            200, 8.5, "https://images.example/kakao.jpg",
+            platform_catalog._utc_text(recovered_at), None,
+        )
     finally:
         conn.close()
 

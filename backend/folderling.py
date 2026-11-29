@@ -99,70 +99,23 @@ def recent_link_matches_destination(link_path, dst_path):
 
 
 def retarget_owned_recent_link(recent_dir, source_path, destination_path):
-    """Atomically retarget only a recent symlink proven to name ``source_path``."""
-
-    link_path = os.path.join(recent_dir, os.path.basename(source_path))
-    if not os.path.lexists(link_path):
-        return "missing"
-    if not recent_link_matches_destination(link_path, source_path):
-        return "preserved"
-    temporary = os.path.join(
-        recent_dir,
-        f".folderling-retarget-{os.getpid()}-{time.time_ns()}",
-    )
-    if os.path.lexists(temporary):
-        raise RuntimeError(f"unexpected recent retarget path exists: {temporary}")
-    try:
-        os.symlink(os.path.abspath(destination_path), temporary)
-        os.replace(temporary, link_path)
-    finally:
-        if os.path.lexists(temporary):
-            os.unlink(temporary)
-    return "retargeted"
+    """Compatibility no-op: physical recent links have been retired."""
+    return "disabled"
 
 
 def create_recent_link(dst_path, clean_name, recent_dir):
-    """최근 파일에 대한 심볼릭 링크 생성"""
-    from mutation_io import ensure_directory_nofollow
-    ensure_directory_nofollow(recent_dir)
-    link_path = os.path.join(recent_dir, clean_name)
-    abs_dst_path = os.path.abspath(dst_path)
-
-    if os.path.lexists(link_path):
-        if recent_link_matches_destination(link_path, abs_dst_path):
-            return False
-        raise FileExistsError(
-            f"_최근 기존 경로는 소유권을 증명할 수 없어 보존합니다: {link_path}"
-        )
-
-    os.symlink(abs_dst_path, link_path)
-    return True
+    """Compatibility no-op for older review/recovery callers."""
+    return False
 
 
 def ensure_recent_link_slot(clean_name, recent_dir, dst_path=None):
-    """Fail before intake when a user-owned non-link occupies the recent path."""
-    link_path = os.path.join(recent_dir, clean_name)
-    if os.path.lexists(link_path):
-        if dst_path is not None and recent_link_matches_destination(
-            link_path, dst_path
-        ):
-            return
-        raise FileExistsError(
-            f"_최근 기존 경로는 소유권을 증명할 수 없어 입고를 중단합니다: {link_path}"
-        )
+    """Retired recent paths no longer block a managed book intake."""
+    return None
 
 
 def cleanup_recent_links(recent_dir, max_days=30):
-    """소유권 정보가 없는 기존 recent link를 보존한다."""
-    if not os.path.exists(recent_dir):
-        return
-
-    for item in os.listdir(recent_dir):
-        link_path = os.path.join(recent_dir, item)
-
-        if os.path.islink(link_path):
-            # 1.2.2: 기존 링크의 creator identity가 없으므로 사용자 데이터로 보존한다.
-            continue
+    """Compatibility no-op; explicit retirement preserves historical evidence."""
+    return None
 
 
 def parse_args(argv):
@@ -335,9 +288,9 @@ def _cleanup_unpack_tree_owned(root, *, reusable, files, directories):
             try:
                 current = os.stat(parts[-1], dir_fd=directory_fd, follow_symlinks=False)
                 if (
-                    current.st_dev, current.st_ino, current.st_ctime_ns,
+                    current.st_dev, current.st_ino, 0,
                     current.st_size, current.st_mtime_ns,
-                ) != (dev, ino, ctime_ns, size, mtime_ns):
+                ) != (dev, ino, 0, size, mtime_ns):
                     raise OSError(f"unpack file changed during cleanup: {path}")
                 os.unlink(parts[-1], dir_fd=directory_fd)
             finally:
@@ -628,7 +581,6 @@ def _validate_directory_resume_sources(source_root, manifest):
         if (
             item["dev"] != expected_item["dev"]
             or item["ino"] != expected_item["ino"]
-            or item["ctime_ns"] != expected_item["ctime_ns"]
             or item["size"] != expected_item["size"]
             or item["mtime_ns"] != expected_item["mtime_ns"]
             or item["sha256"] != expected_item["sha256"]
@@ -664,12 +616,12 @@ def _committed_directory_item(conn, manifest, item, destination):
         return False
     evidence = inspect_regular_file(destination)
     operation_identity = (
-        row["destination_dev"], row["destination_ino"], row["destination_ctime_ns"],
+        row["destination_dev"], row["destination_ino"], 0,
         row["destination_size"], row["destination_mtime_ns"],
         row["destination_sha256"],
     )
     current_identity = (
-        evidence.dev, evidence.ino, evidence.ctime_ns, evidence.size,
+        evidence.dev, evidence.ino, 0, evidence.size,
         evidence.mtime_ns, evidence.sha256,
     )
     if (
@@ -691,7 +643,7 @@ def _committed_directory_item(conn, manifest, item, destination):
         or file_row["source"] != "house"
         or file_row["canonical_path"] != canonical_destination
         or (
-            file_row["dev"], file_row["ino"], file_row["ctime_ns"],
+            file_row["dev"], file_row["ino"], 0,
             file_row["size"], file_row["mtime_ns"],
         ) != current_identity[:5]
     ):
@@ -1239,10 +1191,6 @@ def move_to_house(
             dst_path = unique_path(target_folder, final_name_candidate, conflict_suffix)
     else:
         dst_path = candidate_path
-    final_name = os.path.basename(dst_path)
-
-    ensure_recent_link_slot(final_name, recent_dir, dst_path)
-
     from mutation_io import ensure_directory_nofollow
     ensure_directory_nofollow(target_folder)
     if state_db_path and os.path.isfile(src_path):
@@ -1313,8 +1261,6 @@ def move_to_house(
     s_log.write(
         f"[{get_now()}] {pass_flag} {source_label}{src_path} -> {dst_path}\n"
     )
-    create_recent_link(dst_path, final_name, recent_dir)
-
     return dst_path
 def iter_process_items(src_dir, pass_dir):
     normal_items = []
@@ -2120,18 +2066,9 @@ def _process_items_authorized(
     recent_preserved_count = 0
     with open(success_log, "a", encoding="utf-8") as s_log:
         for moved in auto_volume_moved:
-            recent_status = retarget_owned_recent_link(
-                recent_dir,
-                moved["source_path"],
-                moved["destination"],
-            )
-            if recent_status == "retargeted":
-                recent_retargeted_count += 1
-            elif recent_status == "preserved":
-                recent_preserved_count += 1
             s_log.write(
                 f"[{get_now()}] [series-auto] {moved['source_path']} -> "
-                f"{moved['destination']} | recent={recent_status}\n"
+                f"{moved['destination']}\n"
             )
     performance_metrics["series_group_seconds"] = round(
         time.perf_counter() - stage_started_at, 6
@@ -2159,8 +2096,6 @@ def _process_items_authorized(
             "  - 사람 승인 필요: "
             f"{auto_volume_summary['remaining_summary']['review_required']}개 관계"
         )
-
-    cleanup_recent_links(recent_dir, max_days=30)
 
     print(f"✅ 폴더링 완료: 입고 {move_count}개")
     if empty_dir_cleanup_count:

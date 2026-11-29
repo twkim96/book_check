@@ -151,6 +151,91 @@ def test_cover_parser_drops_non_https_and_writer_rejects_it(tmp_path):
         conn.close()
 
 
+def test_novelpia_default_og_image_does_not_replace_search_cover():
+    placeholder = "//images.novelpia.com/img/2025-novelpia2.jpg"
+    cover = "https://images.novelpia.com/imagebox/cover/work.wimg"
+    page = (
+        f'<meta property="og:image" content="{placeholder}">'
+        '<p class="writer-tag"><span class="tag">판타지</span></p>'
+    )
+    search = {
+        "list": [{"novel_no": "33", "novel_name": "작품",
+                  "cover_url": placeholder,
+                  "novel_thumb_all": cover, "count_view": "100"}],
+    }
+
+    result = platform_catalog.lookup_novelpia(
+        "작품", lambda *_: search, lambda *_: page,
+    )
+    assert result.status == "ok"
+    assert result.remote_id == "33"
+    assert result.cover_url == cover
+
+    [metadata] = platform_catalog.lookup_platform_metadata(
+        "작품", ("novelpia",), remote_ids={"novelpia": "33"},
+        fetch_text=lambda *_: page,
+    )
+    assert metadata.status == "ok"
+    assert metadata.cover_url is None
+    assert metadata.tags == ("판타지",)
+
+    search["list"][0]["novel_thumb_all"] = placeholder
+    assert platform_catalog.lookup_novelpia(
+        "작품", lambda *_: search, lambda *_: page,
+    ).cover_url is None
+
+
+def test_novelpia_refresh_preserves_known_cover_when_response_has_no_cover(tmp_path):
+    _db_path, conn = _catalog_db(tmp_path)
+    cover = "https://images.novelpia.com/imagebox/cover/work.wimg"
+    try:
+        platform_catalog.record_platform_stats(
+            conn, "작품", [_stat("novelpia", cover, view_count=10)],
+        )
+        platform_catalog.record_platform_metadata_results(
+            conn, "작품", [_stat("novelpia", None, tags=("판타지",))],
+        )
+        platform_catalog.record_platform_stats(
+            conn, "작품", [_stat("novelpia", None, view_count=11)],
+        )
+        platform_catalog.record_increased_platform_stats(
+            conn, "작품", [_stat("novelpia", None, view_count=12)],
+        )
+        row = conn.execute(
+            "SELECT cover_url, view_count FROM catalog_platform_stats"
+        ).fetchone()
+        assert tuple(row) == (cover, 12)
+    finally:
+        conn.close()
+
+
+def test_authenticated_detail_uses_visible_cover_only_for_verified_work(monkeypatch):
+    cover = "https://images.novelpia.com/imagebox/cover/work.file"
+    page = f"""
+        <meta property="og:url" content="https://novelpia.com/novel/33">
+        <meta property="og:title" content="노벨피아 - 웹소설로 꿈꾸는 세상! - 작품">
+        <meta property="og:image" content="//images.novelpia.com/img/2025-novelpia2.jpg">
+        <img class="cover_img" src="{cover}">
+    """
+    client = platform_catalog.AuthenticatedNovelpiaClient("reader@example.test", "fixture")
+    monkeypatch.setattr(client, "login", lambda: None)
+    monkeypatch.setattr(client, "verify_session", lambda: None)
+    monkeypatch.setattr(client, "fetch_text", lambda *_: page)
+
+    assert client.lookup_metadata("작품", "33").cover_url == cover
+    assert client.lookup_metadata("작품", "99").cover_url is None
+    assert client.lookup_metadata("다른 작품", "33").cover_url is None
+    for value in (
+        "//images.novelpia.com/img/novel/adult_cover_img.jpg",
+        "//images.novelpia.com",
+        "//images.novelpia.com/",
+    ):
+        assert platform_catalog._parse_verified_novelpia_detail_cover(
+            page.replace(cover, value), "33", "작품",
+        ) is None
+        assert platform_catalog._novelpia_search_cover({"novel_thumb_all": value}) is None
+
+
 def test_existing_refresh_writers_replace_and_clear_cover_url(tmp_path):
     _db_path, conn = _catalog_db(tmp_path)
     first = "https://images.example/first.jpg"

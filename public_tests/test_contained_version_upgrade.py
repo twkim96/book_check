@@ -128,8 +128,8 @@ def test_managed_short_version_is_replaced_by_strictly_containing_intake(tmp_pat
     assert summary["contained_upgrade_count"] == 1
     assert summary["warning_count"] == 0
     recent = house / "_최근" / replacement.name
-    assert recent.is_symlink()
-    assert os.path.realpath(recent) == str(replacement)
+    assert not os.path.lexists(recent)
+    assert not recent.parent.exists()
     report = json.loads(Path(summary["report_path"]).read_text(encoding="utf-8"))
     [record] = [
         item for item in report["suspect_move_records"]

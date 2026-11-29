@@ -125,11 +125,11 @@ def build_requeue_plan(
         elif row is not None:
             stat_result = source.stat()
             actual = (
-                stat_result.st_dev, stat_result.st_ino, stat_result.st_ctime_ns,
+                stat_result.st_dev, stat_result.st_ino,
                 stat_result.st_size, stat_result.st_mtime_ns,
             )
             expected = (
-                row["dev"], row["ino"], row["ctime_ns"],
+                row["dev"], row["ino"],
                 row["size"], row["mtime_ns"],
             )
             if actual != expected:

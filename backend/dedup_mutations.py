@@ -18,7 +18,6 @@ from mutation_io import (
     contained_anchor_proof_sufficient,
     evidence_matches,
     FileEvidence,
-    SourceIdentityChanged,
     ensure_directory_nofollow,
     inspect_contained_text,
     inspect_epub_content,
@@ -30,8 +29,8 @@ from mutation_io import (
     inspect_normalized_text,
     mutation_lock,
 )
-from text_preview import ordered_body_coverage_sufficient
-from normalizer import analyze_name, has_legacy_marker
+from text_preview import NormalizationDeferred, ordered_body_coverage_sufficient
+from normalizer import analyze_name, has_legacy_marker, normalize_filename
 
 
 STRONG_QUEUE_CLASSES = frozenset({"text_equivalent", "epub_equivalent"})
@@ -205,13 +204,13 @@ def _ensure_intake_fingerprint(conn, source):
             """
             SELECT fingerprint_id FROM fingerprints
             WHERE file_id = ? AND canonical_path = ? AND size = ? AND mtime_ns = ?
-              AND dev = ? AND ino = ? AND ctime_ns = ? AND raw_sha256 = ?
+              AND dev = ? AND ino = ? AND raw_sha256 = ?
             ORDER BY fingerprint_id DESC LIMIT 1
             """,
             (
                 source["file_id"], source["canonical_path"], source["size"],
                 source["mtime_ns"], evidence.dev, evidence.ino,
-                evidence.ctime_ns, evidence.sha256,
+                evidence.sha256,
             ),
         ).fetchone()
         if existing is not None:
@@ -559,8 +558,7 @@ def house_review_move(
                 raise RuntimeError("house cleanup source changed before consume")
             if current_keep["current_fingerprint_id"] != keep["current_fingerprint_id"]:
                 raise RuntimeError("house cleanup keep changed before consume")
-            if not evidence_matches(inspect_regular_file(keep_path), keep_evidence):
-                raise RuntimeError("house cleanup keep identity changed")
+            inspect_verified_destination(keep_path, keep_evidence)
 
         destination_evidence = _copy_record_consume(
             conn, operation_id, move_path, destination, move_evidence, guard=guard
@@ -648,10 +646,8 @@ def apply_strong_equivalent_quarantine(
             discard, keep, discard_path, keep_path, review
         )
 
-    if not evidence_matches(inspect_regular_file(discard_path), discard_evidence):
-        raise RuntimeError("strong-equivalent discard identity changed")
-    if not evidence_matches(inspect_regular_file(keep_path), keep_evidence):
-        raise RuntimeError("strong-equivalent keep identity changed")
+    inspect_verified_destination(discard_path, discard_evidence)
+    inspect_verified_destination(keep_path, keep_evidence)
     return user_quarantine(
         conn,
         source_file_id=discard_file_id,
@@ -863,8 +859,6 @@ def _file_state(conn, file_id, *, run_id=None):
     ).fetchone()
     if row is None:
         raise ValueError(f"active file not found: {file_id}")
-    if run_id is not None:
-        row = _refresh_actual_file_ctime(conn, run_id, row)
     return row
 
 
@@ -885,118 +879,27 @@ def _preflight(row):
 
 def _assert_row_identity(row, evidence, path):
     if hasattr(evidence, "dev"):
+        if "raw_sha256" in row.keys() and row["raw_sha256"] is not None and evidence.sha256 != row["raw_sha256"]:
+            raise RuntimeError(f"cached raw SHA does not match current bytes: {path}")
         actual = (
-            evidence.dev, evidence.ino, evidence.ctime_ns,
-            evidence.size, evidence.mtime_ns,
+            evidence.dev, evidence.ino, evidence.size, evidence.mtime_ns,
         )
     else:
-        actual = tuple(evidence)
+        observed = tuple(evidence)
+        actual = observed[:2] + observed[3:]
     expected = (
-        row["dev"], row["ino"], row["ctime_ns"], row["size"], row["mtime_ns"]
+        row["dev"], row["ino"], row["size"], row["mtime_ns"]
     )
     # Legacy rows are populated by reconcile before actual execution. Keeping
     # nullable identity compatible here still prevents a partial legacy row
     # from authorizing a mutation by size/mtime alone.
-    identity_fields = expected[:3]
+    identity_fields = expected[:2]
     if any(value is not None for value in identity_fields):
         if any(value is None for value in identity_fields) or actual != expected:
             raise RuntimeError(f"stale source identity: {path}")
-    elif actual[3:] != expected[3:]:
+    elif actual[2:] != expected[2:]:
         raise RuntimeError(f"stale source snapshot: {path}")
 
-
-def _refresh_actual_file_ctime(conn, run_id, row):
-    """Refresh ctime at an active-run boundary after proving unchanged bytes.
-
-    A reference may have been ingested earlier in this run, so its immutable
-    fingerprint can describe the original inode. Keep that fingerprint and the
-    review relationship intact; refresh only the current file projection.
-    Sources still require manifest authorization and strict unlink checks.
-    """
-    path = Path(row["canonical_path"])
-    current = path.lstat()
-    actual = (
-        current.st_dev, current.st_ino, current.st_ctime_ns,
-        current.st_size, current.st_mtime_ns,
-    )
-    expected = (row["dev"], row["ino"], row["ctime_ns"], row["size"], row["mtime_ns"])
-    if actual == expected:
-        return row
-    if actual[:2] + actual[3:] != expected[:2] + expected[3:]:
-        _assert_row_identity(row, actual, path)
-    if any(value is None for value in expected) or not row["raw_sha256"]:
-        _assert_row_identity(row, actual, path)
-        raise RuntimeError(f"file lacks verified identity for ctime refresh: {path}")
-    assert_mutation_lock_held(conn, run_id=run_id)
-    run = decision_store.assert_active_actual_run(conn, run_id)
-    decision_store.assert_actual_run_path(
-        run, path, "house_root" if row["source"] == "house" else "temp_root"
-    )
-    fingerprint = conn.execute(
-        "SELECT file_id, size, raw_sha256 FROM fingerprints WHERE fingerprint_id = ?",
-        (row["current_fingerprint_id"],),
-    ).fetchone()
-    if fingerprint is None or tuple(fingerprint) != (
-        row["file_id"], row["size"], row["raw_sha256"],
-    ):
-        raise RuntimeError(f"file fingerprint is stale for ctime refresh: {path}")
-    try:
-        evidence = inspect_verified_destination(path, FileEvidence(*expected, row["raw_sha256"]))
-    except SourceIdentityChanged as exc:
-        raise SourceIdentityChanged(f"stale source identity: {path}; ctime verification failed: {exc}") from exc
-    with decision_store.transaction(conn):
-        decision_store.assert_active_actual_run(conn, run_id)
-        if dict(_file_state(conn, row["file_id"])) != dict(row):
-            raise RuntimeError(f"file row changed during ctime verification: {path}")
-        latest = path.lstat()
-        _assert_row_identity(
-            {**dict(row), "ctime_ns": evidence.ctime_ns},
-            (latest.st_dev, latest.st_ino, latest.st_ctime_ns, latest.st_size, latest.st_mtime_ns),
-            path,
-        )
-        receipt_key = f"actual_run_file_ctime_refresh:{run_id}:{row['file_id']}"
-        previous = conn.execute("SELECT value FROM settings WHERE key = ?", (receipt_key,)).fetchone()
-        previous = json.loads(previous[0]) if previous is not None else {}
-        identity = {"path": str(path), "dev": evidence.dev, "ino": evidence.ino,
-                    "size": evidence.size, "mtime_ns": evidence.mtime_ns,
-                    "raw_sha256": evidence.sha256, "fingerprint_id": row["current_fingerprint_id"]}
-        prior_ctimes = previous.get("verified_from_ctimes", []) if all(
-            previous.get(key) == value for key, value in identity.items()
-        ) and previous.get("verified_ctime_ns") == row["ctime_ns"] else []
-        # A prior-run copy can already have metadata drift at activation, while
-        # its DB projection still holds the old ctime. Bind the frozen snapshot
-        # too, but only for this exact inode/size/mtime whose bytes we just proved.
-        root_field = "house_root" if row["source"] == "house" else "temp_root"
-        source_kind = "house" if row["source"] == "house" else "temp"
-        relative = decision_store._manifest_relative_path_key(
-            path.relative_to(Path(run[root_field])).as_posix()
-        )
-        record = decision_store._actual_run_manifest_lookup(run).get((source_kind, relative))
-        if record is not None and tuple(record.get(key) for key in ("dev", "ino", "size", "mtime_ns")) == (
-            evidence.dev, evidence.ino, evidence.size, evidence.mtime_ns,
-        ) and record.get("ctime_ns") is not None:
-            prior_ctimes = prior_ctimes + [record["ctime_ns"]]
-        receipt = {**identity, "previous_ctime_ns": row["ctime_ns"],
-                   "verified_ctime_ns": evidence.ctime_ns,
-                   "verified_from_ctimes": sorted(set(prior_ctimes + [row["ctime_ns"]]))}
-        conn.execute(
-            "UPDATE files SET ctime_ns = ?, last_seen_at = CURRENT_TIMESTAMP WHERE file_id = ?",
-            (evidence.ctime_ns, row["file_id"]),
-        )
-        conn.execute(
-            "UPDATE file_analysis SET analyzed_ctime_ns = ?, updated_at = CURRENT_TIMESTAMP "
-            "WHERE file_id = ? AND analyzed_size = ? AND analyzed_mtime_ns = ? "
-            "AND (analyzed_ctime_ns IS NULL OR analyzed_ctime_ns = ?)",
-            (evidence.ctime_ns, row["file_id"], row["size"], row["mtime_ns"], row["ctime_ns"]),
-        )
-        conn.execute(
-            "INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE "
-            "SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
-            (
-                receipt_key, json.dumps(receipt),
-            ),
-        )
-    return _file_state(conn, row["file_id"])
 
 
 def _ensure_mutable_source(row, *, allow_unassigned_house_exact=False):
@@ -1348,8 +1251,7 @@ def _exact_quarantine(
             "unassigned", "legacy_unresolved", "decision_required"
         }:
             raise RuntimeError("exact keep assignment changed before consume")
-        if not evidence_matches(inspect_regular_file(keep_path), keep_evidence):
-            raise RuntimeError("exact keep identity changed before consume")
+        inspect_verified_destination(keep_path, keep_evidence)
 
     destination_evidence = _copy_record_consume(
         conn, operation_id, source_path, destination, source_evidence, guard=exact_guard
@@ -1453,6 +1355,9 @@ def user_quarantine(
         replacement_evidence = (
             inspect_regular_file(replacement_path) if replacement_path is not None else None
         )
+        for row, evidence in ((source, source_evidence), (keep, keep_evidence), (replacement, replacement_evidence)):
+            if row is not None:
+                _assert_row_identity(row, evidence, row["canonical_path"])
         if source["source"] == "queue":
             decision_store.assert_manifest_or_same_run_queue_source(
                 conn,
@@ -1479,14 +1384,6 @@ def user_quarantine(
                     "SELECT * FROM operations WHERE operation_id = ?",
                     (int(keep_origin_operation_id),),
                 ).fetchone()
-                expected_destination = (
-                    keep_evidence.dev,
-                    keep_evidence.ino,
-                    keep_evidence.ctime_ns,
-                    keep_evidence.size,
-                    keep_evidence.mtime_ns,
-                    keep_evidence.sha256,
-                )
                 recorded_destination = (
                     keep_origin["destination_dev"],
                     keep_origin["destination_ino"],
@@ -1505,11 +1402,14 @@ def user_quarantine(
                     or keep_origin["state"] != "committed"
                     or keep_origin["file_id"] != keep_file_id
                     or keep_origin["dest_path"] != str(keep_path)
-                    or recorded_destination != expected_destination
                 ):
                     raise RuntimeError(
                         "user-discard keep is not owned by the current ingest"
                     )
+                if not evidence_matches(
+                    FileEvidence(*recorded_destination), keep_evidence
+                ):
+                    raise RuntimeError("user-discard keep is not owned by the current ingest")
         if replacement_path is not None and replacement_path != keep_path:
             decision_store.assert_manifest_or_same_run_house_source(
                 conn, actual_run, replacement_path, replacement_evidence
@@ -1544,14 +1444,13 @@ def user_quarantine(
                 raise RuntimeError("user-discard source fingerprint changed")
             if keep is not None and current_keep["current_fingerprint_id"] != keep["current_fingerprint_id"]:
                 raise RuntimeError("user-discard keep fingerprint changed")
-            if keep_path is not None and not evidence_matches(inspect_regular_file(keep_path), keep_evidence):
-                raise RuntimeError("user-discard keep identity changed")
+            if keep_path is not None:
+                inspect_verified_destination(keep_path, keep_evidence)
             if replacement is not None:
                 current_replacement = _file_state(conn, replacement_file_id, run_id=run_id)
                 if current_replacement["current_fingerprint_id"] != replacement["current_fingerprint_id"]:
                     raise RuntimeError("replacement representative fingerprint changed")
-                if not evidence_matches(inspect_regular_file(replacement_path), replacement_evidence):
-                    raise RuntimeError("replacement representative identity changed")
+                inspect_verified_destination(replacement_path, replacement_evidence)
 
         destination_evidence = _copy_record_consume(
             conn,
@@ -2009,6 +1908,18 @@ def apply_contained_upgrade(
         raise ContainedUpgradeNotProven(
             "contained_version distributed-anchor proof is insufficient"
         )
+    if classification == "contained_version" and not prefix_proves_same_body:
+        from copy_selection import needs_copy_review
+        try:
+            current_copy = inspect_ordered_text(short_path, long_path, with_copy_selection=True)
+        except NormalizationDeferred as exc:
+            raise ContainedUpgradeNotProven("contained copy comparison deferred") from exc
+        _assert_row_identity(shorter, current_copy.source_file_evidence, short_path)
+        _assert_row_identity(longer, current_copy.target_file_evidence, long_path)
+        if needs_copy_review(current_copy.copy_selection) or (
+            current_copy.copy_selection and current_copy.copy_selection.get("preferred_side") == "left"
+        ):
+            raise ContainedUpgradeNotProven("contained upgrade needs AI source-span/copy review")
     short_root = "house_root" if shorter["source"] == "house" else "temp_root"
     long_root = "house_root" if longer["source"] == "house" else "temp_root"
     if shorter["source"] == "queue":
@@ -2236,9 +2147,15 @@ def apply_ordered_body_quarantine(
     bidirectional_review = classification in {
         "near_identical", "longer_unresolved"
     }
+    # The auditor and intake planner interpret normalized display names while
+    # the physical source keeps its original spelling until ingest. Revalidate
+    # coordinates in that same name domain (e.g. 1_11권 -> 1 11권), but keep all
+    # filesystem identity and body checks bound to the original physical paths.
+    discard_name = normalize_filename(Path(discard["canonical_path"]).name)
+    keep_name = normalize_filename(Path(keep["canonical_path"]).name)
     loose_upgrade_relation = classify_loose_title_upgrade_relation(
-        Path(discard["canonical_path"]).name,
-        Path(keep["canonical_path"]).name,
+        discard_name,
+        keep_name,
         left_span_ambiguous=bool(discard["span_ambiguous"]),
         right_span_ambiguous=bool(keep["span_ambiguous"]),
     )
@@ -2252,8 +2169,8 @@ def apply_ordered_body_quarantine(
         ).ratio() >= 0.90
     )
     declared_coordinate_relation = classify_dedup_coordinate_relation(
-        Path(discard["canonical_path"]).name,
-        Path(keep["canonical_path"]).name,
+        discard_name,
+        keep_name,
         left_span_ambiguous=bool(discard["span_ambiguous"]),
         right_span_ambiguous=bool(keep["span_ambiguous"]),
     )
@@ -2340,11 +2257,11 @@ def apply_ordered_body_quarantine(
 
             profiles = (
                 episode_profile(
-                    Path(discard["canonical_path"]).name,
+                    discard_name,
                     span_ambiguous=bool(discard["span_ambiguous"]),
                 ),
                 episode_profile(
-                    Path(keep["canonical_path"]).name,
+                    keep_name,
                     span_ambiguous=bool(keep["span_ambiguous"]),
                 ),
             )
@@ -2354,7 +2271,7 @@ def apply_ordered_body_quarantine(
 
     discard_path = _preflight(discard)
     keep_path = _preflight(keep)
-    proof = inspect_ordered_text(discard_path, keep_path)
+    proof = inspect_ordered_text(discard_path, keep_path, with_copy_selection=True)
     _assert_row_identity(discard, proof.source_file_evidence, discard_path)
     _assert_row_identity(keep, proof.target_file_evidence, keep_path)
     if (
@@ -2370,10 +2287,16 @@ def apply_ordered_body_quarantine(
         and coordinate_relation.mode == "same_coordinates"
         and not legacy_marker_discard
         and proof.source_normalized_length > proof.target_normalized_length
+        and not (proof.copy_selection and proof.copy_selection.get("preferred_side") == "right")
     ):
         raise OrderedBodyMatchNotProven(
             "same-coordinate ordered body must quarantine the shorter body"
         )
+    from copy_selection import needs_copy_review
+    if needs_copy_review(proof.copy_selection) or (
+        proof.copy_selection and proof.copy_selection.get("preferred_side") == "left"
+    ):
+        raise OrderedBodyMatchNotProven("current copy evidence requires another keep or AI source-span review")
     if not ordered_body_coverage_sufficient(proof.coverage):
         raise OrderedBodyMatchNotProven(
             "ordered body coverage fell below the current 1.4.1 contract"
@@ -2546,9 +2469,24 @@ def apply_ordered_body_quarantine(
         ),
     )
     coverage = proof.coverage
+    copy_evidence = {
+        **(proof.copy_selection or {"version": "copy-selection-v2", "action": "normalized_equal"}),
+        "origin": "deterministic_copy_selection",
+        "source_file_id": discard_file_id, "keep_file_id": keep_file_id,
+        "source_raw_sha256": proof.source_file_evidence.sha256,
+        "keep_raw_sha256": proof.target_file_evidence.sha256,
+        "ingest_operation_id": ingest_result["operation_id"] if ingest_result else None,
+        "quarantine_operation_id": quarantine_result["operation_id"],
+    }
+    with decision_store.transaction(conn):
+        metadata = json.loads(review["evidence_json"] or "{}")
+        metadata["copy_selection_revalidated"] = copy_evidence
+        conn.execute("UPDATE review_items SET evidence_json = ? WHERE review_id = ?",
+                     (json.dumps(metadata, ensure_ascii=False, sort_keys=True), review_id))
     return {
         "classification": classification,
         "discard_file_id": discard_file_id,
+        "copy_selection": copy_evidence,
         "keep_file_id": keep_file_id,
         "source_normalized_sha256": proof.source_normalized_sha256,
         "target_normalized_sha256": proof.target_normalized_sha256,
@@ -2798,6 +2736,8 @@ def _queue_candidate(
     reference_guard_evidence = (
         reference_evidence if strong else inspect_regular_file(reference["canonical_path"])
     )
+    _assert_row_identity(candidate, source_evidence, candidate_path)
+    _assert_row_identity(reference, reference_guard_evidence, reference["canonical_path"])
 
     def queue_guard():
         decision_store.assert_active_actual_run(conn, run_id)

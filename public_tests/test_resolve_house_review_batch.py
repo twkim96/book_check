@@ -388,30 +388,9 @@ def test_explicit_restore_destination_cannot_escape_house(tmp_path):
         )
 
 
-def test_recent_link_cleanup_only_removes_the_created_symlink(tmp_path):
-    recent = tmp_path / "house" / "_최근"
-    destination = tmp_path / "house" / "ㅇ" / "복원.txt"
-    other = tmp_path / "house" / "ㅇ" / "다른.txt"
-    link, evidence = resolve_house_review_batch._create_owned_recent_link(
-        destination, recent
-    )
-    assert link.is_symlink()
-    resolve_house_review_batch._remove_owned_recent_link(link, evidence)
-    assert not link.is_symlink()
-
-    link, evidence = resolve_house_review_batch._create_owned_recent_link(
-        destination, recent
-    )
-    link.unlink()
-    link.symlink_to(other)
-    with pytest.raises(RuntimeError, match="refusing cleanup"):
-        resolve_house_review_batch._remove_owned_recent_link(link, evidence)
-    assert link.is_symlink()
-    assert link.resolve(strict=False) == other
-
-
+@pytest.mark.parametrize("occupied", [False, True])
 def test_execute_restores_false_positive_and_records_distinct_work(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, occupied,
 ):
     house = tmp_path / "house"
     temp = tmp_path / "temp"
@@ -469,15 +448,21 @@ def test_execute_restores_false_positive_and_records_distinct_work(
     finally:
         conn.close()
 
+    recent = house / "_최근" / "오탐 후보.txt"
+    if occupied:
+        recent.parent.mkdir()
+        recent.write_text("foreign", encoding="utf-8")
     result = resolve_house_review_batch.execute(
         plan, state_db=state_db, house=house, temp=temp
     )
 
+    assert result["restored"][0]["recent_link"] is None
+    if occupied:
+        assert recent.read_text(encoding="utf-8") == "foreign"
+    else:
+        assert not recent.parent.exists()
     assert (house / "ㅇ" / "오탐 후보.txt").is_file()
     assert not restore_path.exists()
-    recent = house / "_최근" / "오탐 후보.txt"
-    assert recent.is_symlink()
-    assert recent.resolve() == house / "ㅇ" / "오탐 후보.txt"
     assert len(result["restore_decisions"]) == 1
     conn = decision_store.connect_state_db(state_db)
     try:
@@ -512,6 +497,45 @@ def test_execute_restores_false_positive_and_records_distinct_work(
         assert decision_store.doctor_issues(conn) == []
     finally:
         conn.close()
+
+
+def test_explicit_restores_allow_same_basename_in_different_directories(
+    tmp_path, monkeypatch,
+):
+    fixture = _restore_resume_fixture(tmp_path)
+    _patch_restore_indexes(monkeypatch)
+    other = fixture["temp"] / "trash_bin" / "warning" / "other" / "오탐 후보.txt"
+    other.parent.mkdir()
+    other.write_text("또 다른 후보 본문", encoding="utf-8")
+    conn = decision_store.connect_state_db(fixture["state_db"])
+    try:
+        with decision_store.transaction(conn):
+            row = decision_store.reconcile_file_metadata(conn, other, source="queue")
+        dedup_mutations.refresh_user_approved_snapshot(conn, row["file_id"])
+        decision_store.add_review_item(
+            conn, candidate_file_id=row["file_id"],
+            reference_file_id=fixture["reference"]["file_id"],
+            classification="manual_false_positive_restore", evidence_json="{}",
+        )
+        items = fixture["extra_plan"]["restore_distinct"] + [{
+            "restore_file_id": row["file_id"],
+            "reference_file_id": fixture["reference"]["file_id"],
+            "destination_rel": "ㅂ/오탐 후보.txt",
+            "reason": "confirmed_false_positive",
+            "note": "서로 다른 작품",
+        }]
+        plan = resolve_house_review_batch.build_plan(
+            conn, [], _bound_plan(conn, restore_distinct=items)
+        )
+    finally:
+        conn.close()
+    result = resolve_house_review_batch.execute(
+        plan, state_db=fixture["state_db"], house=fixture["house"], temp=fixture["temp"]
+    )
+    assert fixture["destination"].is_file()
+    assert (fixture["house"] / "ㅂ" / "오탐 후보.txt").is_file()
+    assert [item["recent_link"] for item in result["restored"]] == [None, None]
+    assert not fixture["recent"].parent.exists()
 
 
 @pytest.mark.parametrize("crash_stage", ["after_move", "after_decision", "after_disposition"])
@@ -575,6 +599,26 @@ def test_explicit_restore_retry_resumes_only_missing_steps(
             original,
         )
 
+    fixture["recent"].parent.mkdir()
+    fixture["recent"].symlink_to("foreign-target")
+    legacy_evidence = {"path": "legacy", "target": "old-target", "ino": 42}
+    if crash_stage == "after_disposition":
+        conn = decision_store.connect_state_db(fixture["state_db"])
+        try:
+            with decision_store.transaction(conn):
+                row = conn.execute(
+                    "SELECT evidence_json FROM review_items WHERE review_id = ?",
+                    (fixture["review_id"],),
+                ).fetchone()
+                evidence = json.loads(row["evidence_json"])
+                evidence["explicit_restore_disposition"]["recent_link"] = legacy_evidence
+                conn.execute(
+                    "UPDATE review_items SET evidence_json = ? WHERE review_id = ?",
+                    (json.dumps(evidence), fixture["review_id"]),
+                )
+        finally:
+            conn.close()
+
     conn = decision_store.connect_state_db_readonly(fixture["state_db"])
     try:
         retry_plan = resolve_house_review_batch.build_plan(
@@ -591,7 +635,8 @@ def test_explicit_restore_retry_resumes_only_missing_steps(
     )
 
     assert fixture["recent"].is_symlink()
-    assert fixture["recent"].resolve() == fixture["destination"]
+    assert os.readlink(fixture["recent"]) == "foreign-target"
+    assert result["restored"][0]["recent_link"] is None
     assert result["restore_decisions"][0]["resumed"] is True
     conn = decision_store.connect_state_db_readonly(fixture["state_db"])
     try:
@@ -613,7 +658,10 @@ def test_explicit_restore_retry_resumes_only_missing_steps(
         disposition = evidence["explicit_restore_disposition"]
         assert disposition["operation_id"] == \
             retry_plan["explicit_restore"][0]["resume_operation_id"]
-        assert disposition["recent_link"]["target"] == str(fixture["destination"])
+        if crash_stage == "after_disposition":
+            assert disposition["recent_link"] == legacy_evidence
+        else:
+            assert "recent_link" not in disposition
         assert [row["state"] for row in conn.execute(
             "SELECT state FROM actual_runs ORDER BY rowid"
         )] == ["failed", "finished", "finished"]

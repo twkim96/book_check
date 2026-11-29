@@ -18,7 +18,7 @@ import zipfile
 import xml.etree.ElementTree as ElementTree
 from collections import defaultdict
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 from pathlib import PurePosixPath
@@ -44,7 +44,7 @@ class SourceIdentityChanged(RuntimeError):
 class FileEvidence:
     dev: int
     ino: int
-    ctime_ns: int
+    ctime_ns: int = field(compare=False)
     size: int
     mtime_ns: int
     sha256: str
@@ -103,6 +103,7 @@ class OrderedTextEvidence:
     source_normalized_length: int
     target_normalized_length: int
     coverage: OrderedBodyCoverage
+    copy_selection: dict | None = None
 
 
 def contained_anchor_proof_sufficient(proof: ContainedTextEvidence) -> bool:
@@ -459,33 +460,29 @@ def opened_regular_file_nofollow(path, flags=os.O_RDONLY):
 def inspect_regular_file(path) -> FileEvidence:
     parent_fd, fd, _ = _open_regular_nofollow(path)
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise RuntimeError(f"source is not a regular file: {path}")
-        return _identity(info, _hash_fd(fd))
+        return inspect_open_regular_file_fd(fd)
     finally:
         os.close(fd)
         os.close(parent_fd)
 
 
 def inspect_open_regular_file_fd(fd: int) -> FileEvidence:
-    """Hash and identify one already pinned regular file descriptor."""
-    before = os.fstat(fd)
-    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-        raise RuntimeError("pinned source is not a single-link regular file")
-    if hasattr(os, "getuid") and before.st_uid != os.getuid():
-        raise RuntimeError("pinned source is not owned by the current user")
+    """Hash a pinned file; ctime is recorded metadata, not a content identity."""
+    def checked_info():
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RuntimeError("pinned source is not a single-link regular file")
+        if hasattr(os, "getuid") and info.st_uid != os.getuid():
+            raise RuntimeError("pinned source is not owned by the current user")
+        return info
+
+    def content_identity(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+    before = checked_info()
     sha256 = _hash_fd(fd)
-    after = os.fstat(fd)
-    before_identity = (
-        before.st_dev, before.st_ino, before.st_ctime_ns,
-        before.st_size, before.st_mtime_ns,
-    )
-    after_identity = (
-        after.st_dev, after.st_ino, after.st_ctime_ns,
-        after.st_size, after.st_mtime_ns,
-    )
-    if before_identity != after_identity:
+    after = checked_info()
+    if content_identity(before) != content_identity(after):
         raise SourceIdentityChanged("pinned source changed while read")
     return _identity(after, sha256)
 
@@ -507,12 +504,10 @@ def inspect_regular_file_at(directory_fd: int, leaf: str) -> FileEvidence:
         sha256 = _hash_fd(fd)
         after = os.fstat(fd)
         before_identity = (
-            before.st_dev, before.st_ino, before.st_ctime_ns,
-            before.st_size, before.st_mtime_ns,
+            before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
         )
         after_identity = (
-            after.st_dev, after.st_ino, after.st_ctime_ns,
-            after.st_size, after.st_mtime_ns,
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
         )
         if before_identity != after_identity:
             raise SourceIdentityChanged(f"source changed while read: {leaf}")
@@ -542,11 +537,9 @@ def read_json_with_evidence(path, *, max_bytes: int | None = None):
             raw.extend(chunk)
         after = os.fstat(fd)
         if (
-            before.st_dev, before.st_ino, before.st_ctime_ns,
-            before.st_size, before.st_mtime_ns,
+            before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
         ) != (
-            after.st_dev, after.st_ino, after.st_ctime_ns,
-            after.st_size, after.st_mtime_ns,
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
         ):
             raise SourceIdentityChanged(f"JSON evidence changed while read: {path}")
         evidence = _identity(after, digest.hexdigest())
@@ -619,8 +612,8 @@ def inspect_normalized_text(path):
                 raise RuntimeError("text decode failed: " + "; ".join(decode_errors))
             normalized_sha = legacy["normalized_sha256"]
         after = os.fstat(fd)
-        if (before.st_dev, before.st_ino, before.st_ctime_ns, before.st_size) != (
-            after.st_dev, after.st_ino, after.st_ctime_ns, after.st_size
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns
         ):
             raise SourceIdentityChanged(f"source changed during normalized hash: {path}")
         return _identity(after, raw_sha), normalized_sha
@@ -785,7 +778,7 @@ def _normalized_line_sequence_from_fd(fd, encoding, path, info):
     )
 
 
-def inspect_ordered_text(source_path, target_path) -> OrderedTextEvidence:
+def inspect_ordered_text(source_path, target_path, *, with_copy_selection=False) -> OrderedTextEvidence:
     """Revalidate one directional 95% ordered-body proof on pinned TXT files."""
     source_parent_fd, source_fd, _ = _open_regular_nofollow(source_path)
     target_parent_fd = target_fd = None
@@ -812,6 +805,7 @@ def inspect_ordered_text(source_path, target_path) -> OrderedTextEvidence:
             _,
             target_encoding,
         ) = _normalized_metrics_with_fallback(target_fd)
+        selection = None
         if source_sha == target_sha and source_length == target_length:
             # The auditor already treats exact normalized equality as a
             # complete ordered-body proof without allocating an LCS graph.
@@ -838,7 +832,12 @@ def inspect_ordered_text(source_path, target_path) -> OrderedTextEvidence:
             target_lines = _normalized_line_sequence_from_fd(
                 target_fd, target_encoding, target_path, target_before
             )
-            coverage = ordered_body_coverage_with_refinement(source_lines, target_lines)
+            if with_copy_selection:
+                from copy_selection import assess_copy_pair
+                selection = assess_copy_pair(source_lines, target_lines)
+                coverage = OrderedBodyCoverage(**selection["left_to_right"])
+            else:
+                coverage = ordered_body_coverage_with_refinement(source_lines, target_lines)
 
         source_after = os.fstat(source_fd)
         target_after = os.fstat(target_fd)
@@ -847,11 +846,9 @@ def inspect_ordered_text(source_path, target_path) -> OrderedTextEvidence:
             ("target", target_before, target_after),
         ):
             if (
-                before.st_dev, before.st_ino, before.st_ctime_ns,
-                before.st_size, before.st_mtime_ns,
+                before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
             ) != (
-                after.st_dev, after.st_ino, after.st_ctime_ns,
-                after.st_size, after.st_mtime_ns,
+                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
             ):
                 raise SourceIdentityChanged(
                     f"{label} source changed during ordered-text proof"
@@ -864,6 +861,7 @@ def inspect_ordered_text(source_path, target_path) -> OrderedTextEvidence:
             source_normalized_length=source_length,
             target_normalized_length=target_length,
             coverage=coverage,
+            copy_selection=selection,
         )
     finally:
         if target_fd is not None:
@@ -925,11 +923,9 @@ def inspect_contained_text(short_path, long_path) -> ContainedTextEvidence:
             ("long", long_before, long_after),
         ):
             if (
-                before.st_dev, before.st_ino, before.st_ctime_ns,
-                before.st_size, before.st_mtime_ns,
+                before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
             ) != (
-                after.st_dev, after.st_ino, after.st_ctime_ns,
-                after.st_size, after.st_mtime_ns,
+                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
             ):
                 raise SourceIdentityChanged(
                     f"{label} source changed during contained-text proof"
@@ -1103,13 +1099,11 @@ def inspect_epub_content(
         if (
             before.st_dev,
             before.st_ino,
-            before.st_ctime_ns,
             before.st_size,
             before.st_mtime_ns,
         ) != (
             after.st_dev,
             after.st_ino,
-            after.st_ctime_ns,
             after.st_size,
             after.st_mtime_ns,
         ):
@@ -1290,13 +1284,11 @@ def inspect_epub_reading_payload(
         if (
             before.st_dev,
             before.st_ino,
-            before.st_ctime_ns,
             before.st_size,
             before.st_mtime_ns,
         ) != (
             after.st_dev,
             after.st_ino,
-            after.st_ctime_ns,
             after.st_size,
             after.st_mtime_ns,
         ):
@@ -1567,11 +1559,9 @@ def inspect_epub_spine_text(
 
         after = os.fstat(fd)
         if (
-            before.st_dev, before.st_ino, before.st_ctime_ns,
-            before.st_size, before.st_mtime_ns,
+            before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
         ) != (
-            after.st_dev, after.st_ino, after.st_ctime_ns,
-            after.st_size, after.st_mtime_ns,
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
         ):
             raise SourceIdentityChanged(
                 f"source changed during EPUB spine text hash: {path}"
@@ -1595,9 +1585,9 @@ def inspect_epub_spine_text(
 
 def evidence_matches(left: FileEvidence, right: FileEvidence) -> bool:
     return (
-        left.dev, left.ino, left.ctime_ns, left.size, left.mtime_ns, left.sha256
+        left.dev, left.ino, left.size, left.mtime_ns, left.sha256
     ) == (
-        right.dev, right.ino, right.ctime_ns, right.size, right.mtime_ns, right.sha256
+        right.dev, right.ino, right.size, right.mtime_ns, right.sha256
     )
 
 
@@ -1708,8 +1698,8 @@ def copy_no_clobber(source, destination, *, expected: FileEvidence | None = None
         ):
             raise SourceIdentityChanged(f"destination pathname identity changed: {destination}")
         current_source = os.stat(source_leaf, dir_fd=source_parent_fd, follow_symlinks=False)
-        if (current_source.st_dev, current_source.st_ino, current_source.st_ctime_ns) != (
-            source_evidence.dev, source_evidence.ino, source_evidence.ctime_ns,
+        if (current_source.st_dev, current_source.st_ino, current_source.st_size, current_source.st_mtime_ns) != (
+            source_evidence.dev, source_evidence.ino, source_evidence.size, source_evidence.mtime_ns,
         ):
             raise SourceIdentityChanged(f"source pathname identity changed: {source}")
         os.close(destination_fd)
@@ -1740,7 +1730,7 @@ def copy_no_clobber(source, destination, *, expected: FileEvidence | None = None
 
 
 def inspect_verified_destination(path, expected: FileEvidence) -> FileEvidence:
-    """Verify owned destination bytes, allowing only metadata-only ctime drift."""
+    """Verify owned destination bytes and identity, independently of ctime."""
     path = Path(path)
     with opened_directory_nofollow(path.parent) as parent_fd:
         parent_info = os.fstat(parent_fd)
@@ -1748,7 +1738,10 @@ def inspect_verified_destination(path, expected: FileEvidence) -> FileEvidence:
             path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd
         )
         try:
-            evidence = inspect_open_regular_file_fd(fd)
+            try:
+                evidence = inspect_open_regular_file_fd(fd)
+            except SourceIdentityChanged as exc:
+                raise SourceIdentityChanged(f"{exc}: {path}") from exc
             if (
                 evidence.dev, evidence.ino, evidence.size,
                 evidence.mtime_ns, evidence.sha256,
@@ -1759,11 +1752,9 @@ def inspect_verified_destination(path, expected: FileEvidence) -> FileEvidence:
                 raise SourceIdentityChanged(f"destination pathname identity or content changed: {path}")
             final = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
             if (
-                final.st_dev, final.st_ino, final.st_ctime_ns,
-                final.st_size, final.st_mtime_ns, final.st_nlink,
+                final.st_dev, final.st_ino, final.st_size, final.st_mtime_ns, final.st_nlink,
             ) != (
-                evidence.dev, evidence.ino, evidence.ctime_ns,
-                evidence.size, evidence.mtime_ns, 1,
+                evidence.dev, evidence.ino, evidence.size, evidence.mtime_ns, 1,
             ):
                 raise SourceIdentityChanged(f"destination changed during verification: {path}")
             with opened_directory_nofollow(path.parent) as current_parent_fd:
@@ -1771,8 +1762,8 @@ def inspect_verified_destination(path, expected: FileEvidence) -> FileEvidence:
                 current_leaf = os.stat(path.name, dir_fd=current_parent_fd, follow_symlinks=False)
             if (current_parent.st_dev, current_parent.st_ino) != (
                 parent_info.st_dev, parent_info.st_ino,
-            ) or (current_leaf.st_dev, current_leaf.st_ino, current_leaf.st_ctime_ns) != (
-                evidence.dev, evidence.ino, evidence.ctime_ns,
+            ) or (current_leaf.st_dev, current_leaf.st_ino, current_leaf.st_size, current_leaf.st_mtime_ns) != (
+                evidence.dev, evidence.ino, evidence.size, evidence.mtime_ns,
             ):
                 raise SourceIdentityChanged(f"destination pathname changed during verification: {path}")
             return evidence
@@ -1816,9 +1807,11 @@ def unlink_owned(path, *, expected: FileEvidence):
         raise SourceIdentityChanged(f"unlink source identity changed: {path}")
     parent_fd, leaf = _open_parent_nofollow(path)
     final = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
-    if (final.st_dev, final.st_ino, final.st_ctime_ns) != (
-        expected.dev, expected.ino, expected.ctime_ns
-    ):
+    if (not stat.S_ISREG(final.st_mode) or final.st_nlink != 1
+            or (hasattr(os, "getuid") and final.st_uid != os.getuid())
+            or (final.st_dev, final.st_ino, final.st_size, final.st_mtime_ns) != (
+        expected.dev, expected.ino, expected.size, expected.mtime_ns
+    )):
         os.close(parent_fd)
         raise SourceIdentityChanged(f"unlink pathname identity changed: {path}")
     try:
@@ -1836,8 +1829,9 @@ def unlink_owned_at(directory_fd: int, leaf: str, *, expected: FileEvidence):
     if (
         not stat.S_ISREG(final.st_mode)
         or final.st_nlink != 1
-        or (final.st_dev, final.st_ino, final.st_ctime_ns)
-        != (expected.dev, expected.ino, expected.ctime_ns)
+        or (hasattr(os, "getuid") and final.st_uid != os.getuid())
+        or (final.st_dev, final.st_ino, final.st_size, final.st_mtime_ns)
+        != (expected.dev, expected.ino, expected.size, expected.mtime_ns)
     ):
         raise SourceIdentityChanged(f"unlink pathname identity changed: {leaf}")
     os.unlink(leaf, dir_fd=directory_fd)

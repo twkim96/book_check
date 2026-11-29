@@ -107,7 +107,7 @@ def _operation_destination_evidence(operation: Mapping[str, object]) -> FileEvid
     )
 
 
-def _stat_identity(path: Path) -> tuple[int, int, int, int, int] | None:
+def _stat_identity(path: Path) -> tuple[int, int, int, int] | None:
     try:
         info = os.stat(path, follow_symlinks=False)
     except FileNotFoundError:
@@ -117,7 +117,6 @@ def _stat_identity(path: Path) -> tuple[int, int, int, int, int] | None:
     return (
         info.st_dev,
         info.st_ino,
-        info.st_ctime_ns,
         info.st_size,
         info.st_mtime_ns,
     )
@@ -220,7 +219,6 @@ def build_restore_plan(
                 expected_identity = (
                     expected.dev,
                     expected.ino,
-                    expected.ctime_ns,
                     expected.size,
                     expected.mtime_ns,
                 )
@@ -236,8 +234,8 @@ def build_restore_plan(
                     current["canonical_path"] == str(source_path)
                     and source_identity is not None
                     and destination_identity is None
-                    and source_identity[3] == expected.size
-                    and source_identity[4] == expected.mtime_ns
+                    and source_identity[2] == expected.size
+                    and source_identity[3] == expected.mtime_ns
                 ):
                     status = "restored"
                 else:
@@ -676,14 +674,12 @@ def apply_restore_plan(
                     identity = (
                         info.st_dev,
                         info.st_ino,
-                        info.st_ctime_ns,
                         info.st_size,
                         info.st_mtime_ns,
                     )
                     expected_identity = (
                         source_evidence.dev,
                         source_evidence.ino,
-                        source_evidence.ctime_ns,
                         source_evidence.size,
                         source_evidence.mtime_ns,
                     )

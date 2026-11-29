@@ -63,6 +63,27 @@ def test_state_db_projection_matches_full_scanner(tmp_path):
     assert validate_index_snapshot(house, index, state_db)["valid"] is True
 
 
+@pytest.mark.parametrize("part_directory", [False, True])
+def test_part_only_coordinates_round_trip_in_verified_snapshot(tmp_path, part_directory):
+    state_db, house, _, file_list, index, _ = _fixture(tmp_path)
+    parent = house / "ㄱ"
+    name = "검증 작품 2부.txt"
+    if part_directory:
+        parent = parent / "검증 작품 2부"
+        parent.mkdir()
+        name = "검증 작품 3권.txt"
+    (parent / name).write_text("추가 본문", encoding="utf-8")
+    assert generate_file_list(
+        [str(house)], str(file_list), str(index), state_db_path=str(state_db)
+    )
+    result = generate_file_list_from_state_db(house, file_list, index, state_db)
+    assert result["ok"]
+    stored_entries = json.loads(index.read_text(encoding="utf-8"))["entries"]
+    projected, _ = build_index_entries_from_state_db(house, state_db)
+    assert projected == stored_entries
+    assert validate_index_snapshot(house, index, state_db)["valid"] is True
+
+
 def test_projection_receipt_covers_doctor_identity_not_later_db_change(
     tmp_path, monkeypatch
 ):

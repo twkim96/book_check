@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 import decision_store
 import dedup_mutations
 import deduplicator
@@ -196,7 +198,8 @@ def test_compound_part_prefix_chain_selects_widest_declared_house_version(
     assert Path(result["quarantine_path"]).is_file()
 
 
-def test_pending_queue_contained_exact_adopts_aggregate_suffix_version(tmp_path):
+@pytest.mark.parametrize("occupied", [False, True])
+def test_pending_queue_contained_exact_adopts_aggregate_suffix_version(tmp_path, occupied):
     house = tmp_path / "house"
     temp = tmp_path / "temp"
     house.mkdir()
@@ -222,6 +225,15 @@ def test_pending_queue_contained_exact_adopts_aggregate_suffix_version(tmp_path)
         review_id = _add_review(conn, shorter, longer, "contained_exact")
     finally:
         conn.close()
+
+    recent_dir = house / "_최근"
+    recent_dir.mkdir()
+    recent_name = deduplicator.materialize_title_markup(
+        deduplicator.normalize_filename(Path(longer["path"]).name)
+    )
+    occupant = recent_dir / recent_name
+    if occupied:
+        occupant.write_text("legacy occupant", encoding="utf-8")
 
     with mutation_lock_for_roots(house, temp, "test-queue-contained"):
         conn = decision_store.connect_state_db(state_db)
@@ -257,6 +269,9 @@ def test_pending_queue_contained_exact_adopts_aggregate_suffix_version(tmp_path)
     assert Path(adopted["canonical_path"]).is_file()
     assert retired["active"] == 0 and retired["source"] == "quarantine"
     assert review["state"] == "superseded"
+    assert sorted(recent_dir.iterdir()) == ([occupant] if occupied else [])
+    if occupied:
+        assert occupant.read_text(encoding="utf-8") == "legacy occupant"
 
 
 def test_pending_queue_ordered_match_discards_shorter_declared_copy(tmp_path):
@@ -647,8 +662,9 @@ def test_same_run_longer_unresolved_queue_copy_converges_at_bidirectional_95(
     assert Path(keep["path"]).is_file()
 
 
+@pytest.mark.parametrize("reuse_manifest_path", [False, True])
 def test_same_run_ingested_house_keep_converges_after_house_review_move(
-    tmp_path,
+    tmp_path, reuse_manifest_path,
 ):
     """Authorize the exact house destination produced earlier in this run."""
 
@@ -670,16 +686,18 @@ def test_same_run_ingested_house_keep_converges_after_house_review_move(
         for index in range(5_000)
     )
     conn = decision_store.initialize_state_db(state_db)
+    incoming_name = "실행중 입고 작품 1-200 완.txt" if reuse_manifest_path else "실행중 입고 작품.txt"
+    existing_name = incoming_name if reuse_manifest_path else "실행중 입고 작품 1-200 완 [2026.03.11].txt"
     try:
         incoming = _add_text(
             conn,
-            temp / "batch" / "실행중 입고 작품.txt",
+            temp / "batch" / incoming_name,
             "temp",
             incoming_body,
         )
         existing = _add_text(
             conn,
-            house / "ㅅ" / "실행중 입고 작품 1-200 완 [2026.03.11].txt",
+            house / "ㅅ" / existing_name,
             "house",
             existing_body,
         )
@@ -689,7 +707,7 @@ def test_same_run_ingested_house_keep_converges_after_house_review_move(
     finally:
         conn.close()
 
-    destination = house / "ㅅ" / "실행중 입고 작품.txt"
+    destination = house / "ㅅ" / incoming_name
     with mutation_lock_for_roots(house, temp, "test-same-run-house-keep"):
         conn = decision_store.connect_state_db(state_db)
         try:

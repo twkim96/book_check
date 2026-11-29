@@ -115,6 +115,7 @@ def _build_entry(
     name = normalize_nfc(os.path.basename(path))
     rel_path = normalize_nfc(os.path.relpath(path, base_dir))
     info = analysis or analyze_name(name)
+    volume_number = info.get("volume_number")
     entry = {
         "type": entry_type,
         "name": name,
@@ -126,7 +127,7 @@ def _build_entry(
         "max_number": info["max_number"],
         "effective_max": info["effective_max"],
         "unit": info["unit"],
-        "volume_number": info.get("volume_number"),
+        "volume_number": list(volume_number) if volume_number is not None else None,
         "start_number": info["start_number"],
         "end_number": info["end_number"],
         "span_ambiguous": info["span_ambiguous"],
@@ -441,7 +442,6 @@ def _strict_identity_matches(row, stat_result):
         and row["mtime_ns"] == stat_result.st_mtime_ns
         and (row["dev"] is None or row["dev"] == stat_result.st_dev)
         and (row["ino"] is None or row["ino"] == stat_result.st_ino)
-        and (row["ctime_ns"] is None or row["ctime_ns"] == stat_result.st_ctime_ns)
     )
 
 
@@ -451,10 +451,6 @@ def _analysis_identity_matches(row, name, stat_result):
         and row["analyzed_name"] == name
         and row["analyzed_size"] == stat_result.st_size
         and row["analyzed_mtime_ns"] == stat_result.st_mtime_ns
-        and (
-            row["analyzed_ctime_ns"] is None
-            or row["analyzed_ctime_ns"] == stat_result.st_ctime_ns
-        )
     )
 
 
@@ -672,7 +668,7 @@ def _build_verified_index_snapshot_from_state_db(
             seen_paths.add(relative)
             revision_rows.append((
                 row["file_id"], relative, stat_result.st_size,
-                stat_result.st_mtime_ns, stat_result.st_ctime_ns,
+                stat_result.st_mtime_ns, stat_result.st_dev, stat_result.st_ino,
                 row["analysis_normalizer_version"], row["core_title"],
                 row["variant_id"], row["assignment_state"], row["protected"],
                 row["work_bucket_id"], row["representative"],

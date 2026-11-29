@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Iterable, Mapping, Optional
 
 from state_repository import canonicalize_path
+from state_schema import existing_platform_text_fields
 from volume_policy import coordinate_fields_from_name
 
 
@@ -92,10 +93,6 @@ def file_analysis_snapshot_is_current(row: Mapping[str, object]) -> bool:
         == normalize_nfc(Path(str(canonical_path)).name)
         and item.get("analyzed_size") == item.get("size")
         and item.get("analyzed_mtime_ns") == item.get("mtime_ns")
-        and (
-            item.get("analyzed_ctime_ns") is None
-            or item.get("analyzed_ctime_ns") == item.get("ctime_ns")
-        )
     )
 
 
@@ -167,10 +164,6 @@ def _file_analysis_current(row, analysis: dict, stat_result) -> bool:
         and row["title_override_json"] == analysis.get("title_override_json")
         and row["analyzed_size"] == stat_result.st_size
         and row["analyzed_mtime_ns"] == stat_result.st_mtime_ns
-        and (
-            row["analyzed_ctime_ns"] is None
-            or row["analyzed_ctime_ns"] == stat_result.st_ctime_ns
-        )
     )
 
 
@@ -372,10 +365,6 @@ def sync_contextual_bare_volume_metadata(
             and row["analysis_analyzed_name"] == raw_name
             and row["analysis_analyzed_size"] == row["size"]
             and row["analysis_analyzed_mtime_ns"] == row["mtime_ns"]
-            and (
-                row["analysis_analyzed_ctime_ns"] is None
-                or row["analysis_analyzed_ctime_ns"] == row["ctime_ns"]
-            )
         )
         if current_analysis is not None and (
             row["source"] not in targets
@@ -455,10 +444,6 @@ def sync_contextual_bare_volume_metadata(
             and row["analysis_disambig"] == analysis["disambig"]
             and row["analysis_analyzed_size"] == row["size"]
             and row["analysis_analyzed_mtime_ns"] == row["mtime_ns"]
-            and (
-                row["analysis_analyzed_ctime_ns"] is None
-                or row["analysis_analyzed_ctime_ns"] == row["ctime_ns"]
-            )
         )
 
     for record in records:
@@ -652,6 +637,7 @@ def migrate_catalog_title_keys(
         "rating, rating_count, genre, genre_collected_at, tags_collected_at, last_attempt_at, "
         "last_success_at, retry_after, error_message, created_at, updated_at"
     )
+    text_fields = existing_platform_text_fields(conn)
     for old_key, new_key in sorted(mapping.items()):
         if old_key in active_keys:
             continue
@@ -737,6 +723,16 @@ def migrate_catalog_title_keys(
                 """,
                 (new_key, old_key, platform),
             )
+            for table, column, _field in text_fields:
+                conn.execute(
+                    f"""
+                    INSERT INTO {table}(title_key, platform, {column}, collected_at)
+                    SELECT ?, platform, {column}, collected_at
+                    FROM {table}
+                    WHERE title_key = ? AND platform = ?
+                    """,
+                    (new_key, old_key, platform),
+                )
             successful_rows_preserved += 1
 
         # Cascades any negative rows intentionally left on the obsolete key.
@@ -772,7 +768,7 @@ def file_analysis_sync_status(
     }
     has_analysis = "file_analysis" in tables
     query = """
-        SELECT f.file_id, f.canonical_path
+        SELECT f.file_id, f.canonical_path, f.dev, f.ino
         {analysis_columns}
         FROM files AS f
         {analysis_join}
@@ -813,10 +809,8 @@ def file_analysis_sync_status(
             and row["analyzed_name"] == normalize_nfc(Path(path).name)
             and row["analyzed_size"] == stat_result.st_size
             and row["analyzed_mtime_ns"] == stat_result.st_mtime_ns
-            and (
-                row["analyzed_ctime_ns"] is None
-                or row["analyzed_ctime_ns"] == stat_result.st_ctime_ns
-            )
+            and (row["dev"] is None or row["dev"] == stat_result.st_dev)
+            and (row["ino"] is None or row["ino"] == stat_result.st_ino)
         )
         if is_current:
             current += 1
@@ -1124,41 +1118,10 @@ def reconcile_file_metadata(
             or row["mtime_ns"] != stat.st_mtime_ns
             or (row["dev"] is not None and row["dev"] != stat.st_dev)
             or (row["ino"] is not None and row["ino"] != stat.st_ino)
-            or (row["ctime_ns"] is not None and row["ctime_ns"] != stat.st_ctime_ns)
         )
         assignment_state = row["assignment_state"]
         assignment_origin = row["assignment_origin"]
         current_fingerprint_id = row["current_fingerprint_id"]
-        ctime_only = (
-            changed and assignment_state == "managed"
-            and row["dev"] == stat.st_dev and row["ino"] == stat.st_ino
-            and row["size"] == stat.st_size and row["mtime_ns"] == stat.st_mtime_ns
-            and row["ctime_ns"] is not None and row["ctime_ns"] != stat.st_ctime_ns
-        )
-        if ctime_only and current_fingerprint_id is not None:
-            fingerprint = conn.execute(
-                "SELECT raw_sha256 FROM fingerprints WHERE fingerprint_id = ? AND file_id = ?",
-                (current_fingerprint_id, file_id),
-            ).fetchone()
-            if fingerprint is not None and fingerprint["raw_sha256"]:
-                from mutation_io import FileEvidence, inspect_verified_destination
-
-                try:
-                    evidence = inspect_verified_destination(
-                        physical_path,
-                        FileEvidence(row["dev"], row["ino"], row["ctime_ns"],
-                                     row["size"], row["mtime_ns"], fingerprint["raw_sha256"]),
-                    )
-                    stat = os.stat(physical_path, follow_symlinks=False)
-                    changed = (
-                        stat.st_dev, stat.st_ino, stat.st_ctime_ns,
-                        stat.st_size, stat.st_mtime_ns,
-                    ) != (evidence.dev, evidence.ino, evidence.ctime_ns,
-                          evidence.size, evidence.mtime_ns)
-                except (OSError, RuntimeError):
-                    # A content rewrite or replacement must still invalidate
-                    # the assignment; ctime alone never proves unchanged bytes.
-                    pass
         if changed:
             current_fingerprint_id = None
             if assignment_state == "managed":

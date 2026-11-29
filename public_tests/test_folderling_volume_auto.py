@@ -55,6 +55,11 @@ def _approve(state_db, house, temp):
 
 def test_folderling_auto_adds_non_overlapping_volume_to_existing_group(tmp_path):
     state_db, house, temp, existing, incoming = _fixture(tmp_path)
+    recent = house / "_최근"
+    recent.mkdir()
+    legacy_link = recent / "별빛 연대기 3권.txt"
+    legacy_target = house / "예전 경로.txt"
+    legacy_link.symlink_to(legacy_target)
     run_id = _approve(state_db, house, temp)
     log = StringIO()
     destination = move_to_house(
@@ -89,6 +94,8 @@ def test_folderling_auto_adds_non_overlapping_volume_to_existing_group(tmp_path)
         conn.close()
     assert Path(destination).parent == house / "ㅂ" / "별빛 연대기"
     assert "volume-auto" in log.getvalue()
+    assert list(recent.iterdir()) == [legacy_link]
+    assert legacy_link.readlink() == legacy_target
     assert all(row["file_id"] for row in existing + [incoming])
 
 
@@ -310,7 +317,7 @@ def test_auto_volume_pass_with_no_candidates_keeps_warm_analysis(
         conn.close()
 
 
-def test_recent_link_retarget_requires_exact_old_destination(tmp_path):
+def test_retired_recent_link_helper_preserves_existing_paths(tmp_path):
     recent = tmp_path / "recent"
     recent.mkdir()
     source = tmp_path / "house" / "작품 1권.txt"
@@ -325,12 +332,12 @@ def test_recent_link_retarget_requires_exact_old_destination(tmp_path):
     link = recent / source.name
     link.symlink_to(source)
 
-    assert retarget_owned_recent_link(recent, source, destination) == "retargeted"
-    assert link.resolve() == destination.resolve()
-    assert retarget_owned_recent_link(recent, source, foreign) == "preserved"
-    assert link.resolve() == destination.resolve()
+    assert retarget_owned_recent_link(recent, source, destination) == "disabled"
+    assert link.resolve() == source.resolve()
+    assert retarget_owned_recent_link(recent, source, foreign) == "disabled"
+    assert link.resolve() == source.resolve()
     link.unlink()
-    assert retarget_owned_recent_link(recent, source, destination) == "missing"
+    assert retarget_owned_recent_link(recent, source, destination) == "disabled"
 
 
 def test_human_alias_route_precedes_volume_and_links_incoming_file(tmp_path):

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -88,6 +90,13 @@ def _public_file(row) -> dict:
     }
 
 
+def _require_owned_regular_file(path) -> None:
+    info = os.stat(path, follow_symlinks=False)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or (hasattr(os, "getuid") and info.st_uid != os.getuid())):
+        raise RuntimeError(f"file is not an owned single-link regular file: {path}")
+
+
 def _require_current_file(
     row, *, source: str = "house", require_fingerprint: bool = True,
 ) -> None:
@@ -96,26 +105,14 @@ def _require_current_file(
     if require_fingerprint and row["current_fingerprint_id"] is None:
         raise RuntimeError(f"current fingerprint is missing: {row['file_id']}")
     try:
+        _require_owned_regular_file(row["canonical_path"])
         evidence = inspect_regular_file(row["canonical_path"])
     except OSError as exc:
         raise RuntimeError(f"file snapshot is unavailable: {row['file_id']}: {exc}") from exc
-    expected = (row["dev"], row["ino"], row["ctime_ns"], row["size"], row["mtime_ns"])
-    actual = (evidence.dev, evidence.ino, evidence.ctime_ns, evidence.size, evidence.mtime_ns)
-    if expected != actual:
-        if (
-            any(value is None for value in expected)
-            or actual[:2] + actual[3:] != expected[:2] + expected[3:]
-            or not row["raw_sha256"]
-        ):
-            raise RuntimeError(f"file snapshot is stale: {row['file_id']}")
-        # Preview remains read-only. The active-run loader refreshes the DB
-        # projection after backup and revalidates before the actual mutation.
-        try:
-            inspect_verified_destination(
-                row["canonical_path"], FileEvidence(*expected, row["raw_sha256"])
-            )
-        except OSError as exc:
-            raise RuntimeError(f"file snapshot is unavailable: {row['file_id']}: {exc}") from exc
+    expected = (row["dev"], row["ino"], row["size"], row["mtime_ns"])
+    actual = (evidence.dev, evidence.ino, evidence.size, evidence.mtime_ns)
+    if expected != actual or (row["raw_sha256"] and evidence.sha256 != row["raw_sha256"]):
+        raise RuntimeError(f"file snapshot is stale: {row['file_id']}")
 
 
 def _prepare_current_fingerprint(conn, file_id: str):
@@ -400,17 +397,9 @@ def apply_quarantine(
         conn = decision_store.connect_state_db(state_db)
         try:
             issues = decision_store.doctor_issues(conn)
-            backup = None
-            if issues and all(issue["kind"] == "stale_identity" for issue in issues):
-                backup = decision_store.backup_state_db(conn, _backup_path(state_db, "user_quarantine"))
-                decision_store.refresh_verified_managed_ctime_identities(
-                    conn, backup_path=backup, house_dir=house_dir, temp_dir=temp_dir,
-                )
-                issues = decision_store.doctor_issues(conn)
             if issues:
                 raise RuntimeError(f"doctor failed before quarantine: {issues[0]['kind']}")
-            if backup is None:
-                backup = decision_store.backup_state_db(conn, _backup_path(state_db, "user_quarantine"))
+            backup = decision_store.backup_state_db(conn, _backup_path(state_db, "user_quarantine"))
             preparation_ids = [source_file_id]
             for key in ("keep", "replacement_representative"):
                 item = plan[key]
@@ -480,13 +469,15 @@ def _quarantine_origin(conn, operation_id: int):
     return row
 
 
-def restore_preview(
+def _restore_preview(
     state_db: Path, *, house_dir: Path, operation_id: int,
     reference_file_id: str | None, verdict: str, note: str = "",
-    destination_rel: str | None = None,
+    destination_rel: str | None = None, preferred_copy: bool = False,
 ) -> dict:
-    if verdict not in RESTORE_VERDICTS:
+    if not preferred_copy and verdict not in RESTORE_VERDICTS:
         raise ValueError("restore verdict must preserve distinct content")
+    if preferred_copy and verdict is not None:
+        raise ValueError("preferred-copy adoption is not a distinct-content decision")
     conn = decision_store.connect_state_db_readonly(state_db)
     try:
         origin = _quarantine_origin(conn, operation_id)
@@ -525,6 +516,9 @@ def restore_preview(
                     blockers.append("explicit_destination_outside_house")
         if not quarantine_path.is_file() or quarantine_path.is_symlink():
             blockers.append("quarantine_bytes_missing")
+        elif (quarantine_path.stat().st_nlink != 1
+              or (hasattr(os, "getuid") and quarantine_path.stat().st_uid != os.getuid())):
+            blockers.append("quarantine_identity_stale")
         else:
             evidence = inspect_regular_file(quarantine_path)
             expected = (
@@ -536,7 +530,7 @@ def restore_preview(
                 evidence.dev, evidence.ino, evidence.ctime_ns, evidence.size,
                 evidence.mtime_ns, evidence.sha256,
             )
-            if expected != actual:
+            if expected[:2] + expected[3:] != actual[:2] + actual[3:]:
                 # An explicitly requested restore may encounter an APFS device
                 # rebind or metadata ctime drift in an inactive quarantine.
                 # Keep inode/size/mtime and the original owned bytes strict;
@@ -554,7 +548,7 @@ def restore_preview(
                                 evidence.dev, *expected[1:]
                             ),
                         )
-                        source_identity_refreshed = checked == evidence
+                        source_identity_refreshed = evidence_matches(checked, evidence)
                     except (OSError, RuntimeError):
                         source_identity_refreshed = False
                 if not source_identity_refreshed:
@@ -576,6 +570,10 @@ def restore_preview(
             except (KeyError, RuntimeError) as exc:
                 blockers.append(f"invalid_reference:{exc}")
         file_row = _file_row(conn, origin["file_id"], active=False)
+        if preferred_copy:
+            for row in (file_row, reference):
+                if row is not None and (row["protected"] or row["representative"] or row["variant_id"] is not None):
+                    blockers.append("preferred_copy_requires_unmanaged_unprotected_pair")
         payload = {
             "operation_id": int(operation_id), "file_id": origin["file_id"],
             "fingerprint_id": origin["file_fingerprint_id"],
@@ -584,7 +582,7 @@ def restore_preview(
             "verdict": verdict, "destination": str(destination),
             "destination_rel": str(destination_rel).strip() if destination_rel is not None else None,
             "note": note.strip(),
-            "verified_source": verified_source,
+            "verified_source": {k: v for k, v in verified_source.items() if k != "ctime_ns"} if verified_source else None,
         }
         return {
             "version": "1.3.2", "kind": "quarantine_restore", "item_count": 1,
@@ -600,12 +598,73 @@ def restore_preview(
         conn.close()
 
 
+def restore_preview(
+    state_db: Path, *, house_dir: Path, operation_id: int,
+    reference_file_id: str | None, verdict: str, note: str = "",
+    destination_rel: str | None = None,
+) -> dict:
+    return _restore_preview(
+        state_db, house_dir=house_dir, operation_id=operation_id,
+        reference_file_id=reference_file_id, verdict=verdict, note=note,
+        destination_rel=destination_rel,
+    )
+
+
+def preferred_copy_preview(
+    state_db: Path, *, house_dir: Path, operation_id: int,
+    reference_file_id: str, destination_rel: str, source_sha256: str,
+    reference_sha256: str, evidence_sha256: str, note: str,
+) -> dict:
+    """Pin an explicitly audited copy choice without asserting distinct works.
+
+    This is an opt-in disposition, not an automatic duplicate/keep rule.
+    The caller must preserve the displaced house copy with user_quarantine.
+    """
+    for digest in (source_sha256, reference_sha256, evidence_sha256):
+        if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError("preferred-copy approval requires full SHA256 evidence")
+    if not note.strip():
+        raise ValueError("preferred-copy approval requires a reviewed selection reason")
+    plan = _restore_preview(
+        state_db, house_dir=house_dir, operation_id=operation_id,
+        reference_file_id=reference_file_id, verdict=None, note=note,
+        destination_rel=destination_rel, preferred_copy=True,
+    )
+    if not plan.get("verified_source") or plan["verified_source"]["sha256"] != source_sha256:
+        plan["blocked_reasons"].append("audited_source_SHA_changed")
+    if plan.get("reference"):
+        current = inspect_regular_file(plan["reference"]["canonical_path"])
+        if current.sha256 != reference_sha256:
+            plan["blocked_reasons"].append("audited_reference_SHA_changed")
+    plan.update(kind="audited_preferred_copy_restore", source_sha256=source_sha256,
+                reference_sha256=reference_sha256, evidence_sha256=evidence_sha256)
+    plan["apply_available"] = not plan["blocked_reasons"]
+    plan["plan_sha256"] = _hash({
+        "restore_plan_sha256": plan["plan_sha256"], "kind": plan["kind"],
+        "source_sha256": source_sha256, "reference_sha256": reference_sha256,
+        "evidence_sha256": evidence_sha256,
+    })
+    return plan
+
+
 def _restore_quarantine_file(conn, *, plan: Mapping[str, object], run_id: str) -> dict:
+    preferred_copy = plan.get("kind") == "audited_preferred_copy_restore"
+    if plan.get("kind") not in {"quarantine_restore", "audited_preferred_copy_restore"}:
+        raise ValueError("unsupported quarantine restore disposition")
+    if not plan.get("apply_available"):
+        raise RuntimeError("restore plan is blocked")
     actual_run = decision_store.assert_active_actual_run(conn, run_id)
     origin = _quarantine_origin(conn, int(plan["operation_id"]))
     source = Path(str(plan["quarantine_path"]))
     destination = Path(str(plan["destination_path"]))
     reference = _file_row(conn, plan["reference"]["file_id"], active=True)
+    if preferred_copy:
+        candidate = _file_row(conn, origin["file_id"], active=False)
+        if any(row["protected"] or row["representative"] or row["variant_id"] is not None for row in (candidate, reference)):
+            raise RuntimeError("preferred-copy pair became managed or protected")
+        if (inspect_regular_file(source).sha256 != plan["source_sha256"]
+                or inspect_regular_file(reference["canonical_path"]).sha256 != plan["reference_sha256"]):
+            raise RuntimeError("preferred-copy audited bytes changed")
     decision_store.assert_actual_run_path(actual_run, source, "temp_root")
     decision_store.assert_actual_run_path(actual_run, destination, "house_root")
     decision_store.assert_actual_run_path(actual_run, reference["canonical_path"], "house_root")
@@ -613,7 +672,9 @@ def _restore_quarantine_file(conn, *, plan: Mapping[str, object], run_id: str) -
         raise FileExistsError(destination)
     ensure_directory_nofollow(destination.parent)
     source_evidence = inspect_regular_file(source)
-    if plan.get("verified_source") is not None and source_evidence != FileEvidence(**plan["verified_source"]):
+    if plan.get("verified_source") is not None and not evidence_matches(
+        source_evidence, FileEvidence(**plan["verified_source"])
+    ):
         raise RuntimeError("restore verified quarantine identity changed")
     reference_evidence = inspect_regular_file(reference["canonical_path"])
     decision_store.assert_manifest_source(actual_run, source, "temp_root", source_evidence)
@@ -682,34 +743,36 @@ def _restore_quarantine_file(conn, *, plan: Mapping[str, object], run_id: str) -
         decision_store.supersede_open_reviews_for_file(
             conn, origin["file_id"], reason="user_selected_restore"
         )
-        review_id = conn.execute(
-            """
-            INSERT INTO review_items(
-                candidate_file_id, reference_file_id, left_fingerprint_id,
-                right_fingerprint_id, classification, state, evidence_json
-            ) VALUES (?, ?, ?, ?, 'user_restore_review', 'pending', ?)
-            """,
-            (origin["file_id"], reference["file_id"], fingerprint_id,
-             reference["current_fingerprint_id"], json.dumps({
-                 "actor": "local_user", "human_disposition": "user_selected_restore",
-                 "origin_operation_id": origin["operation_id"],
-                 "plan_sha256": plan["plan_sha256"],
-             }, ensure_ascii=False, sort_keys=True)),
-        ).lastrowid
-        decision_id = decision_store.apply_decision(
-            conn, review_id=review_id, candidate_file_id=origin["file_id"],
-            reference_file_id=reference["file_id"], verdict=plan["verdict"],
-            variant_kind="other", note=plan["note"] or None,
-            allowed_active_run_id=run_id,
-        )
-        conn.execute(
-            "UPDATE decisions SET evidence_json = ? WHERE decision_id = ?",
-            (json.dumps({
-                "actor": "local_user", "source": "quarantine_restore",
-                "origin_operation_id": origin["operation_id"],
-                "plan_sha256": plan["plan_sha256"],
-            }, ensure_ascii=False, sort_keys=True), decision_id),
-        )
+        decision_id = None
+        if not preferred_copy:
+            review_id = conn.execute(
+                """
+                INSERT INTO review_items(
+                    candidate_file_id, reference_file_id, left_fingerprint_id,
+                    right_fingerprint_id, classification, state, evidence_json
+                ) VALUES (?, ?, ?, ?, 'user_restore_review', 'pending', ?)
+                """,
+                (origin["file_id"], reference["file_id"], fingerprint_id,
+                 reference["current_fingerprint_id"], json.dumps({
+                     "actor": "local_user", "human_disposition": "user_selected_restore",
+                     "origin_operation_id": origin["operation_id"],
+                     "plan_sha256": plan["plan_sha256"],
+                 }, ensure_ascii=False, sort_keys=True)),
+            ).lastrowid
+            decision_id = decision_store.apply_decision(
+                conn, review_id=review_id, candidate_file_id=origin["file_id"],
+                reference_file_id=reference["file_id"], verdict=plan["verdict"],
+                variant_kind="other", note=plan["note"] or None,
+                allowed_active_run_id=run_id,
+            )
+            conn.execute(
+                "UPDATE decisions SET evidence_json = ? WHERE decision_id = ?",
+                (json.dumps({
+                    "actor": "local_user", "source": "quarantine_restore",
+                    "origin_operation_id": origin["operation_id"],
+                    "plan_sha256": plan["plan_sha256"],
+                }, ensure_ascii=False, sort_keys=True), decision_id),
+            )
         decision_store.transition_operation(conn, operation_id, "db_done")
     with decision_store.transaction(conn):
         decision_store.transition_operation(conn, operation_id, "committed")

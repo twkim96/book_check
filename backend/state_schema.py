@@ -183,6 +183,22 @@ ON file_analysis(core_title);
 """
 
 
+PLATFORM_TEXT_FIELDS = (
+    ("catalog_platform_authors", "author", "remote_author"),
+    ("catalog_platform_synopses", "synopsis", "synopsis"),
+)
+
+
+def existing_platform_text_fields(conn):
+    tables = {
+        row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name IN ('catalog_platform_authors', 'catalog_platform_synopses')"
+        )
+    }
+    return tuple(field for field in PLATFORM_TEXT_FIELDS if field[0] in tables)
+
+
 CATALOG_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS catalog_titles (
     title_key TEXT PRIMARY KEY,

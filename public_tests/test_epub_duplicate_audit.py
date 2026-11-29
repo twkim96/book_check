@@ -69,6 +69,52 @@ def _general_args(index, house, temp, *extra):
     ])
 
 
+@pytest.mark.parametrize("resolved", [True, False])
+@pytest.mark.parametrize("prior_reasons", [[], ["deep_check_deferred", "stale_input"]])
+def test_deep_deferral_stop_tracks_final_ordered_body_results(
+    tmp_path, resolved, prior_reasons,
+):
+    house, temp = tmp_path / "house", tmp_path / "temp"
+    house.mkdir()
+    temp.mkdir()
+    body = "".join(
+        f"{number:04d} 서로 다른 합성 문장으로 구성된 이야기입니다.\n"
+        for number in range(300)
+    )
+    names = [
+        "첫번째 작품 1-100화.txt", "첫번째 작품 01-100화.txt",
+        "두번째 작품 1-100화.txt", "두번째 작품 01-100화.txt",
+    ]
+    bodies = [body, body + "추가 문장\n", body, body + "다른 문장\n"]
+    if not resolved:
+        bodies[3] = "".join(
+            f"{number:04d} 완전히 다른 독립 합성 내용입니다.\n"
+            for number in range(300)
+        )
+    entries = []
+    for name, content in zip(names, bodies):
+        path = house / name
+        path.write_text(content, encoding="utf-8")
+        entries.append(duplicate_auditor._entry_from_stat("house", name, name, path, None))
+    candidates = [
+        duplicate_auditor.AuditCandidate("a", entries[0], entries[1]),
+        duplicate_auditor.AuditCandidate("b", entries[2], entries[3]),
+    ]
+    args = _args(tmp_path / "index.json", house, temp, "--max-deep-pairs", "1")
+    initial_reasons = list(prior_reasons)
+
+    results, _, _, reasons = duplicate_auditor.analyze_candidates(
+        candidates, args, {}, initial_reasons,
+    )
+
+    deferred_pair = next(result for result in results if result.pair_id == "b")
+    assert deferred_pair.evidence["ordered_body_checked"] is True
+    assert deferred_pair.classification == (
+        "ordered_body_review" if resolved else "deep_check_deferred"
+    )
+    assert reasons == prior_reasons + ([] if resolved else ["deep_check_deferred"])
+
+
 def test_repacked_epub_is_compared_by_internal_content(tmp_path):
     house = tmp_path / "house"
     temp = tmp_path / "temp"
@@ -429,7 +475,7 @@ def test_epub_limit_semantics_use_new_cache_generation():
     assert duplicate_auditor.FINGERPRINT_VERSION == "5"
     assert duplicate_auditor.FINGERPRINT_POLICY_VERSION == "1.4.2"
     assert duplicate_auditor.FINGERPRINT_NORMALIZER_COMPAT_VERSION == "1.3.0"
-    assert duplicate_auditor.PAIR_POLICY_VERSION == "1.5.5-declared-coverage-v1"
+    assert duplicate_auditor.PAIR_POLICY_VERSION == "1.5.5-copy-selection-v2"
     assert duplicate_auditor.PAIR_NORMALIZER_COMPAT_VERSION == "1.3.0"
     assert duplicate_auditor.AUDITOR_VERSION == "1.5.5"
 
@@ -1268,3 +1314,72 @@ def test_managed_representative_scan_uses_shared_read_budget(
         result["classification"] != "text_equivalent"
         for result in report.results
     )
+
+
+@pytest.mark.parametrize("old_version", [False, True])
+def test_ctime_only_reuses_fingerprint_without_body_read(tmp_path, monkeypatch, old_version):
+    house, temp, index, state_db = _txt_cache_fixture(tmp_path)
+    args = _general_args(index, house, temp, "--house-only", "--state-db", str(state_db))
+    if old_version:
+        original = duplicate_auditor.PersistentAuditCache._identity_fingerprint_version
+        monkeypatch.setattr(
+            duplicate_auditor.PersistentAuditCache, "_identity_fingerprint_version",
+            lambda self, stat: f"{original(self, stat)}:{stat.st_ctime_ns}",
+        )
+    duplicate_auditor.run_audit(args)
+    if old_version:
+        monkeypatch.setattr(duplicate_auditor.PersistentAuditCache, "_identity_fingerprint_version", original)
+    for path in house.iterdir():
+        before = path.stat()
+        path.chmod(before.st_mode ^ 0o100)
+        assert path.stat().st_ctime_ns != before.st_ctime_ns
+    warm = duplicate_auditor.run_audit(args)
+    assert warm.stats["fingerprint_cache_hits"] == 2
+    assert warm.stats["metadata_reconcile_writes"] == 0
+    assert warm.stats["actual_read_bytes"] == 0
+
+
+@pytest.mark.parametrize("change", ["size", "mtime", "inode"])
+def test_text_preview_cache_invalidates_on_file_change(tmp_path, change):
+    from text_preview import TextAnalysisCache, clear_edge_preview_cache, read_text_edges
+
+    path = tmp_path / "book.txt"
+    path.write_text("original text")
+    cache = TextAnalysisCache()
+    clear_edge_preview_cache()
+    first = cache.analyze(path)
+    edges = read_text_edges(path)
+    before = path.stat()
+    path.chmod(before.st_mode ^ 0o100)
+    assert cache.analyze(path) is first
+    assert read_text_edges(path) is edges
+    if change == "size":
+        path.write_text("different and longer text")
+    elif change == "mtime":
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000))
+    else:
+        replacement = tmp_path / "replacement.txt"
+        replacement.write_text("changed! text")
+        os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+        replacement.replace(path)
+    assert cache.analyze(path) is not first
+    assert read_text_edges(path) is not edges
+
+
+def test_auditor_stat_cache_cannot_detect_rewrite_with_restored_mtime(tmp_path):
+    house, temp, index, state_db = _txt_cache_fixture(tmp_path)
+    args = _general_args(index, house, temp, "--house-only", "--state-db", str(state_db))
+    duplicate_auditor.run_audit(args)
+    path = next(house.iterdir())
+    before = path.stat()
+    original = path.read_bytes()
+    path.write_bytes(b"x" * len(original))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = path.stat()
+    assert (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns
+    )
+    assert after.st_ctime_ns != before.st_ctime_ns
+    warm = duplicate_auditor.run_audit(args)
+    assert warm.stats["fingerprint_cache_hits"] == 2
+    assert warm.stats["actual_read_bytes"] == 0

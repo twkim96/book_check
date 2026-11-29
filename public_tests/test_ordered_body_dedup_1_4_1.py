@@ -5,6 +5,7 @@ from pathlib import Path
 import decision_store
 import duplicate_auditor
 import library_catalog
+import mutation_io
 from dedup_episode_relation import classify_dedup_coordinate_relation
 from deduplicator import _ordered_body_direction, clean_duplicates
 from scanner import generate_file_list
@@ -332,6 +333,56 @@ def test_same_coordinate_96_percent_body_uses_choose_keep_and_final_quarantine(t
     assert not old.exists() and not incoming.exists()
     assert (house / incoming.name).exists()
     assert record["coordinate_mode"] == "same_coordinates"
+
+
+def test_ordered_cleanup_keeps_ingested_file_when_ctime_changes_during_quarantine(tmp_path, monkeypatch):
+    house, temp, state_db, index, old = _prepare_managed_reference(
+        tmp_path, "합성동일 1-150화.txt", _lines()
+    )
+    incoming = temp / "합성동일 1-150화 완결.txt"
+    incoming.write_text(_lines(changed=range(0, 5_000, 25)), encoding="utf-8")
+    expected = incoming.read_bytes()
+    keep = house / incoming.name
+    copy = mutation_io.copy_no_clobber
+    touched = []
+
+    def copy_then_metadata(source, *args, **kwargs):
+        copied = copy(source, *args, **kwargs)
+        if Path(source) == old:
+            keep.chmod(0o600)
+            keep.chmod(0o700)
+            touched.append(keep)
+        return copied
+
+    monkeypatch.setattr(mutation_io, "copy_no_clobber", copy_then_metadata)
+    summary = _run(house, temp, state_db, index)
+    record = _assert_ordered_quarantine(summary, temp)
+    assert touched == [keep]
+    assert not old.exists() and not incoming.exists()
+    assert keep.read_bytes() == expected
+    assert Path(record["dest_path"]).read_text(encoding="utf-8") == _lines()
+    conn = decision_store.connect_state_db_readonly(state_db)
+    try:
+        assert not decision_store.doctor_issues(conn)
+    finally:
+        conn.close()
+
+
+def test_ordered_cleanup_uses_same_normalized_range_as_auditor(tmp_path):
+    house, temp, state_db, index, old = _prepare_managed_reference(
+        tmp_path, "합성표기[1~11권](완).txt", _lines()
+    )
+    incoming = temp / "합성표기[1_11권](완).txt"
+    incoming.write_text(
+        _lines() + "추가 후기의 고유한 합성 문장입니다.\n" * 50,
+        encoding="utf-8",
+    )
+    expected = incoming.read_bytes()
+    summary = _run(house, temp, state_db, index)
+    record = _assert_ordered_quarantine(summary, temp)
+    assert not old.exists() and not incoming.exists()
+    assert Path(record["keep"]["path"]).read_bytes() == expected
+    assert Path(record["dest_path"]).read_text(encoding="utf-8") == _lines()
 
 
 def test_same_coordinate_keeps_larger_body_even_below_five_percent_length_gap(tmp_path):

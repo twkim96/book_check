@@ -91,7 +91,7 @@ def _missing_review_candidates(conn):
             continue
         expected_identity = (
             row["destination_dev"], row["destination_ino"],
-            row["destination_ctime_ns"], row["destination_size"],
+            0, row["destination_size"],
             row["destination_mtime_ns"], row["destination_sha256"],
         )
         if any(value is None for value in expected_identity):
@@ -238,7 +238,6 @@ def _validate_purge_candidate(conn, row):
             and revalidation["file_id"] == row["file_id"]
             and revalidation["source_dev"] == quarantine_evidence.dev
             and revalidation["source_ino"] == quarantine_evidence.ino
-            and revalidation["source_ctime_ns"] == quarantine_evidence.ctime_ns
             and revalidation["expected_size"] == quarantine_evidence.size
             and revalidation["expected_mtime_ns"] == quarantine_evidence.mtime_ns
             and revalidation["source_sha256"] == quarantine_evidence.sha256
@@ -249,17 +248,17 @@ def _validate_purge_candidate(conn, row):
         keep_evidence = inspect_regular_file(keep_path)
         current_keep = (
             revalidation["keep_dev"], revalidation["keep_ino"],
-            revalidation["keep_ctime_ns"], revalidation["keep_size"],
+            0, revalidation["keep_size"],
             revalidation["keep_mtime_ns"],
         )
         actual_keep = (
-            keep_evidence.dev, keep_evidence.ino, keep_evidence.ctime_ns,
+            keep_evidence.dev, keep_evidence.ino, 0,
             keep_evidence.size, keep_evidence.mtime_ns,
         )
         recorded_keep = (
             revalidation["destination_dev"],
             revalidation["destination_ino"],
-            revalidation["destination_ctime_ns"],
+            0,
             revalidation["destination_size"],
             revalidation["destination_mtime_ns"],
             revalidation["destination_sha256"],
@@ -304,11 +303,11 @@ def _validate_purge_candidate(conn, row):
                 return False
             evidence = inspect_regular_file(path)
             expected_identity = (
-                file_row["dev"], file_row["ino"], file_row["ctime_ns"],
+                file_row["dev"], file_row["ino"], 0,
                 file_row["size"], file_row["mtime_ns"],
             )
             actual_identity = (
-                evidence.dev, evidence.ino, evidence.ctime_ns,
+                evidence.dev, evidence.ino, 0,
                 evidence.size, evidence.mtime_ns,
             )
             return (
@@ -387,11 +386,11 @@ def _validate_purge_candidate(conn, row):
                 raise RuntimeError("user purge keep file is missing or outside house")
             keep_evidence = inspect_regular_file(keep["canonical_path"])
             expected_keep = (
-                keep["dev"], keep["ino"], keep["ctime_ns"],
+                keep["dev"], keep["ino"], 0,
                 keep["size"], keep["mtime_ns"],
             )
             actual_keep = (
-                keep_evidence.dev, keep_evidence.ino, keep_evidence.ctime_ns,
+                keep_evidence.dev, keep_evidence.ino, 0,
                 keep_evidence.size, keep_evidence.mtime_ns,
             )
             if expected_keep != actual_keep:

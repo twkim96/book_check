@@ -297,7 +297,10 @@ def _plan_hash_payload(plan) -> dict:
         "referenced_paths": plan["referenced_paths"],
         "retained_unreferenced_paths": plan["retained_unreferenced_paths"],
         "unsafe_paths": plan["unsafe_paths"],
-        "items": plan["items"],
+        "items": [
+            {key: value for key, value in item.items() if key != "ctime_ns"}
+            for item in plan["items"]
+        ],
     }
 
 
@@ -444,11 +447,11 @@ def _inspect_compressed_archive(
             digest.update(chunk)
         after = os.fstat(descriptor)
         before_identity = (
-            before.st_dev, before.st_ino, before.st_ctime_ns,
+            before.st_dev, before.st_ino, 0,
             before.st_size, before.st_mtime_ns,
         )
         after_identity = (
-            after.st_dev, after.st_ino, after.st_ctime_ns,
+            after.st_dev, after.st_ino, 0,
             after.st_size, after.st_mtime_ns,
         )
         if before_identity != after_identity:
@@ -521,11 +524,11 @@ def _inspect_gzip_archive(
                 pass
         after = os.fstat(descriptor)
         before_identity = (
-            before.st_dev, before.st_ino, before.st_ctime_ns,
+            before.st_dev, before.st_ino, 0,
             before.st_size, before.st_mtime_ns,
         )
         after_identity = (
-            after.st_dev, after.st_ino, after.st_ctime_ns,
+            after.st_dev, after.st_ino, 0,
             after.st_size, after.st_mtime_ns,
         )
         if before_identity != after_identity:
@@ -573,11 +576,11 @@ def _compress_backup(
         with opened_regular_file_nofollow(source) as source_fd:
             before = os.fstat(source_fd)
             identity = (
-                before.st_dev, before.st_ino, before.st_ctime_ns,
+                before.st_dev, before.st_ino, 0,
                 before.st_size, before.st_mtime_ns,
             )
             expected_identity = (
-                expected.dev, expected.ino, expected.ctime_ns,
+                expected.dev, expected.ino, 0,
                 expected.size, expected.mtime_ns,
             )
             if identity != expected_identity:
@@ -600,7 +603,7 @@ def _compress_backup(
                 os.fsync(raw_output.fileno())
             after = os.fstat(source_fd)
             after_identity = (
-                after.st_dev, after.st_ino, after.st_ctime_ns,
+                after.st_dev, after.st_ino, 0,
                 after.st_size, after.st_mtime_ns,
             )
             if (
@@ -711,10 +714,10 @@ def _load_metadata(path: Path, *, directory_fd: int | None = None) -> dict:
                 raw.extend(chunk)
             after = os.fstat(descriptor)
             if (
-                before.st_dev, before.st_ino, before.st_ctime_ns,
+                before.st_dev, before.st_ino, 0,
                 before.st_size, before.st_mtime_ns,
             ) != (
-                after.st_dev, after.st_ino, after.st_ctime_ns,
+                after.st_dev, after.st_ino, 0,
                 after.st_size, after.st_mtime_ns,
             ):
                 raise SourceIdentityChanged(
@@ -785,11 +788,11 @@ def archive_backup_path(state_db, item) -> dict:
     ensure_directory_nofollow(expected_archive_root)
     current = source.lstat()
     identity = (
-        current.st_dev, current.st_ino, current.st_ctime_ns,
+        current.st_dev, current.st_ino, 0,
         current.st_mtime_ns, current.st_size,
     )
     planned = (
-        item["dev"], item["ino"], item["ctime_ns"],
+        item["dev"], item["ino"], 0,
         item["mtime_ns"], item["size"],
     )
     if identity != planned or not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:

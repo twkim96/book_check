@@ -244,10 +244,6 @@ def classify_folderling_volume_target(
               OR fa.normalizer_version != ?
               OR fa.analyzed_size != f.size
               OR fa.analyzed_mtime_ns != f.mtime_ns
-              OR (
-                  fa.analyzed_ctime_ns IS NOT NULL
-                  AND (f.ctime_ns IS NULL OR fa.analyzed_ctime_ns != f.ctime_ns)
-              )
               OR length(f.canonical_path) <= length(fa.analyzed_name)
               OR substr(f.canonical_path, -length(fa.analyzed_name)) != fa.analyzed_name
               OR substr(
@@ -663,8 +659,8 @@ def _remove_empty_directory_owned(path: Path) -> bool:
     with opened_directory_nofollow(path.parent) as parent_fd:
         current = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
         if not stat.S_ISDIR(current.st_mode) or (
-            current.st_dev, current.st_ino, current.st_ctime_ns
-        ) != (expected.st_dev, expected.st_ino, expected.st_ctime_ns):
+            current.st_dev, current.st_ino
+        ) != (expected.st_dev, expected.st_ino):
             raise RuntimeError(f"volume staging directory identity changed: {path}")
         os.rmdir(path.name, dir_fd=parent_fd)
     return True

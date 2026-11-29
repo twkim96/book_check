@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 
 import decision_store
+from general_book_metadata import metadata_by_file
 from genre_flattening import resolve_canonical_genre
+from state_schema import PLATFORM_TEXT_FIELDS, existing_platform_text_fields
 
 
 PLATFORMS = ("series", "kakao", "novelpia")
@@ -137,6 +139,9 @@ def catalog_listing(
             file_rows = conn.execute(
                 f"""
                 SELECT a.core_title AS title_key, f.file_id, f.canonical_path,
+                       f.size, f.mtime_ns, f.current_fingerprint_id, f.coordinate_kind,
+                       f.volume_num, f.volume_den, f.part_num, f.part_den,
+                       a.catalog_query_title AS title,
                        a.readable_title, a.author, a.effective_max, a.unit, a.complete,
                        f.variant_id, v.work_bucket_id,
                        CASE WHEN r.file_id IS NULL THEN 0 ELSE 1 END AS representative
@@ -150,6 +155,7 @@ def catalog_listing(
                 """,
                 keys,
             ).fetchall()
+            book_metadata = metadata_by_file(conn, file_rows)
             for row in file_rows:
                 path = str(row["canonical_path"])
                 relation = relations_by_key[row["title_key"]]
@@ -160,7 +166,7 @@ def catalog_listing(
                     relation["variant_ids"].add(int(row["variant_id"]))
                 if row["representative"]:
                     relation["representative_file_ids"].append(row["file_id"])
-                files_by_key[row["title_key"]].append({
+                entry = {
                     "file_id": row["file_id"],
                     "name": Path(path).name,
                     "path": path,
@@ -169,7 +175,10 @@ def catalog_listing(
                     "effective_max": row["effective_max"],
                     "unit": row["unit"],
                     "complete": bool(row["complete"]),
-                })
+                }
+                if row["file_id"] in book_metadata:
+                    entry["general_book_metadata"] = book_metadata[row["file_id"]]
+                files_by_key[row["title_key"]].append(entry)
             tag_rows = conn.execute(
                 f"""
                 SELECT title_key, platform, tag
@@ -183,6 +192,20 @@ def catalog_listing(
                 tags_by_key_platform.setdefault(
                     (tag_row["title_key"], tag_row["platform"]), []
                 ).append(tag_row["tag"])
+            text_by_field = {}
+            for table, column, field in existing_platform_text_fields(conn):
+                text_rows = conn.execute(
+                    f"""
+                    SELECT title_key, platform, {column}
+                    FROM {table}
+                    WHERE title_key IN ({placeholders})
+                    """,
+                    keys,
+                )
+                text_by_field[field] = {
+                    (row["title_key"], row["platform"]): row[column]
+                    for row in text_rows
+                }
             stat_rows = conn.execute(
                 f"""
                 SELECT * FROM catalog_platform_stats
@@ -206,6 +229,10 @@ def catalog_listing(
                     if row["tags_collected_at"] is not None
                     else None
                 )
+                for _table, _column, field in PLATFORM_TEXT_FIELDS:
+                    platform_payload[field] = text_by_field.get(field, {}).get(
+                        (row["title_key"], row["platform"])
+                    )
                 stats_by_key[row["title_key"]][row["platform"]] = platform_payload
         items = []
         for row in rows:
@@ -270,6 +297,7 @@ def review_queue_listing(
     search: str = "",
     category: str = "all",
     physical: str = "all",
+    audience: str = "human",
     limit: int = 100,
 ) -> dict:
     """Combine DB review rows and managed queue files without mutating either."""
@@ -279,68 +307,60 @@ def review_queue_listing(
         raise ValueError("unknown review queue category")
     if physical not in {"all", "relation_only", "quarantined", "queue_missing"}:
         raise ValueError("unknown review queue physical filter")
+    if audience not in {"human", "ai_followup", "preserve", "all"}:
+        raise ValueError("unknown review audience")
+    from review_routing import get_review_route
     needle = search.casefold()
     all_items = []
     linked_queue_paths = set()
-    if category in {"all", "database"}:
-        conn = decision_store.connect_state_db_readonly(state_db)
-        try:
-            rows = conn.execute(
-                """
-                SELECT r.review_id, r.classification, r.state, r.queue_path,
-                       r.created_at, r.candidate_file_id, r.reference_file_id,
-                       candidate.canonical_path AS candidate_path,
-                       candidate.source AS candidate_source,
-                       reference.canonical_path AS reference_path,
-                       reference.source AS reference_source
-                FROM review_items AS r
-                LEFT JOIN files AS candidate ON candidate.file_id = r.candidate_file_id
-                LEFT JOIN files AS reference ON reference.file_id = r.reference_file_id
-                WHERE r.state IN ('pending', 'deferred')
-                ORDER BY r.created_at DESC, r.review_id DESC
-                """
-            ).fetchall()
-            for row in rows:
-                haystack = " ".join(str(row[key] or "") for key in row.keys()).casefold()
-                if needle and needle not in haystack:
-                    continue
-                physical_path = row["queue_path"]
-                if not physical_path and row["candidate_source"] == "queue":
-                    physical_path = row["candidate_path"]
-                if not physical_path and row["reference_source"] == "queue":
-                    physical_path = row["reference_path"]
-                physical_path = str(physical_path or "")
-                path = Path(physical_path).expanduser() if physical_path else None
-                if path is None:
-                    physical_state = "relation_only"
-                elif path.is_file():
-                    physical_state = "quarantined"
-                    physical_path = str(path.resolve())
-                    linked_queue_paths.add(physical_path)
-                else:
-                    physical_state = "queue_missing"
-                item = {
-                    "kind": "database",
-                    "category": row["classification"],
-                    "state": row["state"],
-                    "physical_state": physical_state,
-                    "review_id": row["review_id"],
-                    "candidate_path": row["candidate_path"],
-                    "reference_path": row["reference_path"],
-                    "queue_path": row["queue_path"],
-                    "created_at": row["created_at"],
-                }
-                if physical_state == "quarantined":
-                    stat = path.stat()
-                    item.update({
-                        "name": path.name,
-                        "path": physical_path,
-                        "size": stat.st_size,
-                        "modified_at": stat.st_mtime,
-                    })
-                all_items.append(item)
-        finally:
-            conn.close()
+    conn = decision_store.connect_state_db_readonly(state_db)
+    try:
+        rows = conn.execute("""
+            SELECT r.*, candidate.canonical_path AS candidate_path,
+                   candidate.source AS candidate_source, candidate.active AS candidate_active,
+                   reference.canonical_path AS reference_path,
+                   reference.source AS reference_source, reference.active AS reference_active
+            FROM review_items r
+            LEFT JOIN files candidate ON candidate.file_id = r.candidate_file_id
+            LEFT JOIN files reference ON reference.file_id = r.reference_file_id
+            ORDER BY r.created_at DESC, r.review_id DESC
+        """).fetchall()
+        for row in rows:
+            is_open = row["state"] in ("pending", "deferred")
+            # A closed relation does not complete an independently retained
+            # physical queue file. Let the filesystem pass expose it once.
+            if not is_open and any(row[f"{side}_source"] == "queue" and row[f"{side}_active"] for side in ("candidate", "reference")):
+                continue
+            physical_path = row["queue_path"]
+            if not physical_path and row["candidate_source"] == "queue":
+                physical_path = row["candidate_path"]
+            if not physical_path and row["reference_source"] == "queue":
+                physical_path = row["reference_path"]
+            path = Path(physical_path).expanduser() if physical_path else None
+            if path is not None:
+                linked_queue_paths.add(str(path.resolve()))
+            is_open = row["state"] in ("pending", "deferred")
+            if (not is_open and path is None) or category not in {"all", "database"}:
+                continue
+            haystack = " ".join(str(row[key] or "") for key in row.keys()).casefold()
+            if needle and needle not in haystack:
+                continue
+            route = get_review_route(conn, row) if is_open else "resolved"
+            physical_state = "relation_only" if path is None else "quarantined" if path.is_file() else "queue_missing"
+            item = {
+                "kind": "database", "category": row["classification"],
+                "state": row["state"], "route": route, "physical_state": physical_state,
+                "review_id": row["review_id"], "candidate_path": row["candidate_path"],
+                "reference_path": row["reference_path"], "queue_path": row["queue_path"],
+                "created_at": row["created_at"],
+            }
+            if physical_state == "quarantined":
+                stat = path.stat()
+                item.update({"name": path.name, "path": str(path.resolve()),
+                             "size": stat.st_size, "modified_at": stat.st_mtime})
+            all_items.append(item)
+    finally:
+        conn.close()
     trash_root = Path(temp_dir) / "trash_bin"
     categories = REVIEW_QUEUE_NAMES if category == "all" else (category,)
     for name in categories:
@@ -350,8 +370,6 @@ def review_queue_listing(
         if not root.is_dir():
             continue
         for path in sorted(root.rglob("*"), key=lambda item: str(item).casefold()):
-            if len(all_items) >= limit * 10:
-                break
             if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
                 continue
             if needle and needle not in str(path).casefold():
@@ -365,11 +383,17 @@ def review_queue_listing(
                 "category": name,
                 "state": "queued",
                 "physical_state": "quarantined",
+                "route": "resolved" if name in {"exact_quarantine", "exact_duplicates", "ordered_body_duplicates", "strong_equivalent_duplicates"} else "unclassified",
                 "name": path.name,
                 "path": resolved,
                 "size": stat.st_size,
                 "modified_at": stat.st_mtime,
             })
+    audience_counts = {route: sum(item["route"] == route for item in all_items)
+                       for route in ("human", "ai_followup", "preserve")}
+    audience_counts["ai_followup"] += sum(item["route"] == "unclassified" for item in all_items)
+    audience_counts["all"] = len(all_items)
+    all_items = [item for item in all_items if audience == "all" or item["route"] == audience or (audience == "ai_followup" and item["route"] == "unclassified")]
     summary = {
         state: sum(item["physical_state"] == state for item in all_items)
         for state in ("relation_only", "quarantined", "queue_missing")
@@ -386,5 +410,7 @@ def review_queue_listing(
         "search": search,
         "category": category,
         "physical": physical,
+        "audience": audience,
+        "audience_counts": audience_counts,
         "readonly": True,
     }

@@ -17,6 +17,8 @@ import time
 import unicodedata
 import zipfile
 import xml.etree.ElementTree as ElementTree
+from copy_selection import assess_copy_pair, needs_copy_review
+from content_recall import recall_signature_pairs
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
@@ -55,9 +57,9 @@ from text_preview import (
     TextAnalysis,
     TextAnalysisError,
     TextAnalysisCache,
+    analyze_text_file,
     batch_scan_normalized,
     extract_position_anchors,
-    ordered_body_coverage_with_refinement,
     ordered_body_coverage_sufficient,
     read_normalized_line_sequence,
 )
@@ -98,7 +100,7 @@ FINGERPRINT_NORMALIZER_COMPAT_VERSION = "1.3.0"
 # 1.4.16 suffix admits reversible legacy-byte fingerprints only to exact digest
 # equality; it never enables fuzzy/containment comparison for damaged text.
 # This invalidates pair decisions only; the base fingerprint policy stays 1.4.2.
-PAIR_POLICY_VERSION = "1.5.5-declared-coverage-v1"
+PAIR_POLICY_VERSION = "1.5.5-copy-selection-v2"
 LEGACY_ESCAPE_FINGERPRINT_SUFFIX = ":lossless-legacy-v1"
 PAIR_NORMALIZER_COMPAT_VERSION = "1.3.0"
 AUDITOR_VERSION = "1.5.5"
@@ -249,6 +251,8 @@ def build_parser():
     parser.add_argument("--include-pass", action="store_true")
     parser.add_argument("--metadata-only", action="store_true")
     parser.add_argument("--write-report", action="store_true")
+    parser.add_argument("--content-recall-sweep", action="store_true",
+                        help="explicit bounded TXT sketch backfill for title-independent candidate recall")
     parser.add_argument(
         "--full-fingerprint-sweep",
         action="store_true",
@@ -1052,6 +1056,23 @@ def generate_fingerprint_candidates(entries, analyses, config):
             for right in ordered[index + 1:]:
                 add(left, right, reason)
 
+    records = {entry.path: {"signatures": analyses[entry.path].content_signatures,
+                            "normalized_length": analyses[entry.path].normalized_length}
+               for entry in eligible if entry.ext == ".txt" and entry.path in analyses
+               and analyses[entry.path].status == "ok"
+               and analyses[entry.path].normalized_length >= ORDERED_BODY_MIN_SOURCE_CHARS
+               and _analysis_matches_current(entry, analyses[entry.path])}
+    coverage["content_recall_missing_sketch_files"] = sum(
+        analyses[path].content_signature_version != 1 for path in records)
+    recalled, recall_stats, recall_stops = recall_signature_pairs(
+        records, max_pairs=config.max_global_fingerprint_pairs,
+    )
+    coverage.update({"content_recall_"+k: v for k, v in recall_stats.items()})
+    stop_reasons.extend("content_recall_"+s for s in recall_stops)
+    by_path = {entry.path: entry for entry in eligible}
+    for left_path, right_path, _evidence in recalled:
+        add(by_path[left_path], by_path[right_path], "global_content_signatures")
+
     ordered = sorted(candidates.values(), key=lambda candidate: candidate.pair_id)
     coverage["global_fingerprint_pairs_generated"] = len(ordered)
     if len(ordered) > config.max_global_fingerprint_pairs:
@@ -1105,18 +1126,25 @@ def _status_for_pair(left_analysis, right_analysis):
     return None
 
 
+def _fingerprint_version_matches(row, base):
+    versions = {base, base + LEGACY_ESCAPE_FINGERPRINT_SUFFIX}
+    if row["ctime_ns"] is not None:
+        old_base = f"{base}:{row['ctime_ns']}"
+        versions.update((old_base, old_base + LEGACY_ESCAPE_FINGERPRINT_SUFFIX))
+    return row["fingerprint_version"] in versions
+
+
 def _stat_identity(current):
     return (
         current.st_dev,
         current.st_ino,
-        current.st_ctime_ns,
         current.st_size,
         current.st_mtime_ns,
     )
 
 
 def _entry_identity(entry):
-    return (entry.dev, entry.ino, entry.ctime_ns, entry.size, entry.mtime_ns)
+    return (entry.dev, entry.ino, entry.size, entry.mtime_ns)
 
 
 def _entry_is_current(entry):
@@ -1278,8 +1306,6 @@ class PersistentAuditCache:
                 and row["dev"] == entry.dev
                 and row["ino"] is not None
                 and row["ino"] == entry.ino
-                and row["ctime_ns"] is not None
-                and row["ctime_ns"] == entry.ctime_ns
                 and not (
                     legacy_marker and row["assignment_state"] == "unassigned"
                 )
@@ -1292,10 +1318,6 @@ class PersistentAuditCache:
                 and row["analysis_analyzed_name"] == Path(canonical_path).name
                 and row["analysis_analyzed_size"] == entry.size
                 and row["analysis_analyzed_mtime_ns"] == entry.mtime_ns
-                and (
-                    row["analysis_analyzed_ctime_ns"] is None
-                    or row["analysis_analyzed_ctime_ns"] == entry.ctime_ns
-                )
             )
             if identity_current and analysis_current:
                 self.file_ids[entry.path] = row["file_id"]
@@ -1338,13 +1360,13 @@ class PersistentAuditCache:
     def _identity_fingerprint_version(self, current):
         return (
             f"{self.fingerprint_version}:{current.st_dev}:"
-            f"{current.st_ino}:{current.st_ctime_ns}"
+            f"{current.st_ino}"
         )
 
     def _entry_fingerprint_version(self, entry):
         return (
             f"{self.fingerprint_version}:{entry.dev}:"
-            f"{entry.ino}:{entry.ctime_ns}"
+            f"{entry.ino}"
         )
 
     @staticmethod
@@ -1364,7 +1386,6 @@ class PersistentAuditCache:
         return (
             current.st_dev,
             current.st_ino,
-            current.st_ctime_ns,
             current.st_size,
             current.st_mtime_ns,
         )
@@ -1388,11 +1409,11 @@ class PersistentAuditCache:
 
             evidence = inspect_regular_file(path)
             expected = (
-                row["dev"], row["ino"], row["ctime_ns"],
+                row["dev"], row["ino"],
                 row["size"], row["mtime_ns"],
             )
             actual = (
-                evidence.dev, evidence.ino, evidence.ctime_ns,
+                evidence.dev, evidence.ino,
                 evidence.size, evidence.mtime_ns,
             )
             if expected != actual:
@@ -1418,6 +1439,8 @@ class PersistentAuditCache:
             tail_anchor=(row["tail_anchor"] or "") if include_details else "",
             status=row["status"],
             read_bytes=0,
+            content_signatures=tuple(tuple(s) for s in metadata.get("content_signatures", ())),
+            content_signature_version=metadata.get("content_signature_version"),
         )
 
     def analysis(self, entry, *, track_miss=True, retry_deferred=False):
@@ -1427,9 +1450,11 @@ class PersistentAuditCache:
             f"""
             SELECT {_CURRENT_FINGERPRINT_COLUMNS} FROM fingerprints AS fp
             WHERE file_id = ? AND canonical_path = ? AND size = ? AND mtime_ns = ?
-              AND normalizer_version = ? AND fingerprint_version IN (?, ?)
+              AND normalizer_version = ?
+              AND (fingerprint_version IN (?, ?) OR fingerprint_version IN
+                   (? || ':' || ctime_ns, ? || ':' || ctime_ns || ?))
               AND analysis_policy_hash = ?
-              AND dev = ? AND ino = ? AND ctime_ns = ?
+              AND dev = ? AND ino = ?
             ORDER BY CASE WHEN fingerprint_version = ? THEN 0 ELSE 1 END
             LIMIT 1
             """,
@@ -1440,10 +1465,12 @@ class PersistentAuditCache:
                 entry.mtime_ns,
                 FINGERPRINT_NORMALIZER_COMPAT_VERSION,
                 *self._accepted_identity_fingerprint_versions(current),
+                self._identity_fingerprint_version(current),
+                self._identity_fingerprint_version(current),
+                LEGACY_ESCAPE_FINGERPRINT_SUFFIX,
                 self.analysis_policy_hash,
                 current.st_dev,
                 current.st_ino,
-                current.st_ctime_ns,
                 self._legacy_fingerprint_version(
                     self._identity_fingerprint_version(current)
                 ),
@@ -1508,14 +1535,12 @@ class PersistentAuditCache:
                 row is not None
                 and entry.dev is not None
                 and entry.ino is not None
-                and entry.ctime_ns is not None
                 and row["canonical_path"] == self.canonical_paths[entry.path]
                 and row["size"] == entry.size
                 and row["mtime_ns"] == entry.mtime_ns
-                and row["fingerprint_version"]
-                in self._accepted_entry_fingerprint_versions(entry)
-                and (row["dev"], row["ino"], row["ctime_ns"])
-                == (entry.dev, entry.ino, entry.ctime_ns)
+                and _fingerprint_version_matches(row, self._entry_fingerprint_version(entry))
+                and (row["dev"], row["ino"])
+                == (entry.dev, entry.ino)
                 and (
                     current is None
                     or (
@@ -1523,14 +1548,12 @@ class PersistentAuditCache:
                         entry.mtime_ns,
                         entry.dev,
                         entry.ino,
-                        entry.ctime_ns,
                     )
                     == (
                         current.st_size,
                         current.st_mtime_ns,
                         current.st_dev,
                         current.st_ino,
-                        current.st_ctime_ns,
                     )
                 )
                 and not (
@@ -1613,7 +1636,9 @@ class PersistentAuditCache:
                     analysis.encoding,
                     analysis.status,
                     json.dumps(
-                        {"lossy": analysis.lossy, "error": analysis.error},
+                        {"lossy": analysis.lossy, "error": analysis.error,
+                         "content_signature_version": analysis.content_signature_version,
+                         "content_signatures": analysis.content_signatures},
                         ensure_ascii=False,
                     ),
                     anchor_payload_state,
@@ -1638,7 +1663,7 @@ class PersistentAuditCache:
                       AND size = ? AND mtime_ns = ?
                       AND normalizer_version = ? AND fingerprint_version = ?
                       AND analysis_policy_hash = ?
-                      AND dev = ? AND ino = ? AND ctime_ns = ?
+                      AND dev = ? AND ino = ?
                     """,
                     (
                         file_id,
@@ -1650,7 +1675,6 @@ class PersistentAuditCache:
                         self.analysis_policy_hash,
                         current.st_dev,
                         current.st_ino,
-                        current.st_ctime_ns,
                     ),
                 ).fetchone()
                 if stored is None:
@@ -1796,7 +1820,7 @@ class PersistentAuditCache:
                 and row["current_fingerprint_id"]
                 == self.fingerprint_ids.get(entry.path)
                 and (
-                    row["dev"], row["ino"], row["ctime_ns"],
+                    row["dev"], row["ino"],
                     row["size"], row["mtime_ns"],
                 ) == _entry_identity(entry)
             )
@@ -2337,22 +2361,17 @@ def load_persisted_analyses_readonly(
             stats["fingerprint_identity_stat_skips"] += 1
         expected_version = (
             f"{FINGERPRINT_VERSION}:{analysis_policy_hash}:"
-            f"{entry.dev}:{entry.ino}:{entry.ctime_ns}"
+            f"{entry.dev}:{entry.ino}"
         )
-        accepted_versions = {
-            expected_version,
-            f"{expected_version}{LEGACY_ESCAPE_FINGERPRINT_SUFFIX}",
-        }
         valid = bool(
             row is not None
             and entry.dev is not None
             and entry.ino is not None
-            and entry.ctime_ns is not None
             and row["size"] == entry.size
             and row["mtime_ns"] == entry.mtime_ns
-            and row["fingerprint_version"] in accepted_versions
-            and (row["dev"], row["ino"], row["ctime_ns"])
-            == (entry.dev, entry.ino, entry.ctime_ns)
+            and _fingerprint_version_matches(row, expected_version)
+            and (row["dev"], row["ino"])
+            == (entry.dev, entry.ino)
             and (
                 current is None
                 or (
@@ -2360,14 +2379,12 @@ def load_persisted_analyses_readonly(
                     entry.mtime_ns,
                     entry.dev,
                     entry.ino,
-                    entry.ctime_ns,
                 )
                 == (
                     current.st_size,
                     current.st_mtime_ns,
                     current.st_dev,
                     current.st_ino,
-                    current.st_ctime_ns,
                 )
             )
             and not (
@@ -2481,7 +2498,6 @@ def _ensure_analysis_raw_sha(analysis, entry, budget):
     if (
         evidence.dev,
         evidence.ino,
-        evidence.ctime_ns,
         evidence.size,
         evidence.mtime_ns,
     ) != _entry_identity(entry):
@@ -2605,7 +2621,6 @@ def _analyze_entry_set(
                 if (
                     evidence.file_evidence.dev,
                     evidence.file_evidence.ino,
-                    evidence.file_evidence.ctime_ns,
                     evidence.file_evidence.size,
                     evidence.file_evidence.mtime_ns,
                 ) != _entry_identity(entry):
@@ -3052,15 +3067,16 @@ def _apply_ordered_body_classification(
             candidate, relation, left_analysis, right_analysis
         )
         if keep_side == "left":
-            source_entry, source_analysis = candidate.right, right_analysis
-            target_entry, target_analysis = candidate.left, left_analysis
+            source_analysis = right_analysis
+            target_analysis = left_analysis
             direction = "right_to_left"
         else:
-            source_entry, source_analysis = candidate.left, left_analysis
-            target_entry, target_analysis = candidate.right, right_analysis
+            source_analysis = left_analysis
+            target_analysis = right_analysis
             direction = "left_to_right"
 
         try:
+            copy_selection = None
             if (
                 source_analysis.normalized_sha256
                 and source_analysis.normalized_sha256
@@ -3069,13 +3085,31 @@ def _apply_ordered_body_classification(
                 proof = _exact_ordered_coverage(source_analysis, target_analysis)
             else:
                 try:
-                    proof = ordered_body_coverage_with_refinement(
-                        sequence(source_entry, source_analysis),
-                        sequence(target_entry, target_analysis),
-                    )
+                    copy_selection = assess_copy_pair(
+                        sequence(candidate.left, left_analysis),
+                        sequence(candidate.right, right_analysis))
+                    copy_selection["identity_established"] = any(
+                        value and ordered_body_coverage_sufficient(OrderedBodyCoverage(**value))
+                        for value in (copy_selection.get("left_to_right"), copy_selection.get("right_to_left")))
+                    preferred = copy_selection.get("preferred_side") if copy_selection["identity_established"] else None
+                    if preferred and relation.preferred_side not in {None, preferred}:
+                        copy_selection.update(action="ai_review", reason="body preference conflicts with declared coverage")
+                    elif preferred:
+                        keep_side = preferred
+                        selection_policy = copy_selection["reason"]
+                    if keep_side == "left":
+                        source_analysis, target_analysis = right_analysis, left_analysis
+                        direction = "right_to_left"
+                    else:
+                        source_analysis, target_analysis = left_analysis, right_analysis
+                        direction = "left_to_right"
+                    directional = copy_selection[direction]
+                    if directional is None:
+                        raise NormalizationDeferred("copy selection directional proof unavailable")
+                    proof = OrderedBodyCoverage(**directional)
                 finally:
-                    release(source_entry)
-                    release(target_entry)
+                    release(candidate.left)
+                    release(candidate.right)
         except BodyBudgetExceeded:
             result.classification = "body_budget_exhausted"
             result.evidence["ordered_body_checked"] = False
@@ -3098,6 +3132,20 @@ def _apply_ordered_body_classification(
             "ordered_body_coverage": asdict(proof),
             "ordered_body_coordinate": relation.as_evidence(),
         })
+        if copy_selection is not None:
+            identity = copy_selection.get("identity_established", False)
+            result.evidence["copy_selection" if identity else "copy_selection_diagnostic"] = {
+                **copy_selection,
+                "left_raw_sha256": left_analysis.raw_sha256,
+                "right_raw_sha256": right_analysis.raw_sha256,
+            }
+            if identity and needs_copy_review(copy_selection):
+                runtime_stats["copy_selection_review_pairs"] += 1
+                if copy_selection.get("status") == "coverage_limited":
+                    runtime_stats["copy_selection_limited_pairs"] += 1
+                result.classification = "ordered_body_review"
+                result.evidence["ordered_body_auto_disposition"] = "awaiting_AI_copy_or_merge_review"
+                continue
         if ordered_body_coverage_sufficient(proof):
             # A same-coordinate pair has an explicit, equal episode range;
             # under the library policy the shorter body is the discard side.
@@ -3237,7 +3285,6 @@ def analyze_candidates(
                                 if (
                                     payload.file_evidence.dev,
                                     payload.file_evidence.ino,
-                                    payload.file_evidence.ctime_ns,
                                     payload.file_evidence.size,
                                     payload.file_evidence.mtime_ns,
                                 ) != _entry_identity(entry):
@@ -3301,7 +3348,6 @@ def analyze_candidates(
                                 if (
                                     spine.file_evidence.dev,
                                     spine.file_evidence.ino,
-                                    spine.file_evidence.ctime_ns,
                                     spine.file_evidence.size,
                                     spine.file_evidence.mtime_ns,
                                 ) != _entry_identity(entry):
@@ -3506,7 +3552,6 @@ def analyze_candidates(
         long_analysis = left if left.normalized_length >= right.normalized_length else right
         if len(accepted) >= config.max_deep_pairs or per_long[long_analysis.path] >= config.max_deep_pairs_per_file:
             results[candidate.pair_id] = _basic_result(candidate, "deep_check_deferred", evidence)
-            stop_reasons.append("deep_check_deferred")
             continue
         per_long[long_analysis.path] += 1
         accepted.append(item)
@@ -3604,6 +3649,17 @@ def analyze_candidates(
         stop_reasons,
         runtime_stats=runtime_stats,
     )
+    by_pair = {candidate.pair_id: candidate for candidate in candidates}
+    for result in ordered_results:
+        candidate = by_pair[result.pair_id]
+        if ("global_content_signatures" in candidate.reasons
+                and _ordered_body_relation(candidate) is None
+                and result.classification not in {"raw_exact", "text_equivalent", "epub_equivalent", "marker_recheck"}):
+            result.evidence["title_independent_candidate_only"] = True
+            if result.classification not in {"body_budget_exhausted", "stale", "decode_lossy", "deep_check_deferred"}:
+                result.classification = "longer_unresolved"
+    if any(result.classification == "deep_check_deferred" for result in ordered_results):
+        stop_reasons.append("deep_check_deferred")
     return ordered_results, budget, cache, stop_reasons
 
 
@@ -3860,6 +3916,35 @@ def run_audit(args):
                 for entry in temp_fingerprint_entries
             )
 
+        if getattr(args, "content_recall_sweep", False) and not args.metadata_only:
+            for entry in sorted(entries, key=_endpoint):
+                if entry.ext != ".txt":
+                    continue
+                previous = preloaded_analyses.get(entry.path)
+                if previous and previous.content_signature_version == 1:
+                    continue
+                if persistent is not None and entry.path not in persistent.fingerprint_ids:
+                    persistent.analysis(entry)
+                try:
+                    current = analyze_text_file(entry.path, budget=main_budget,
+                                                max_file_bytes=args.max_file_bytes)
+                except BodyBudgetExceeded:
+                    stop_reasons.append("body_budget_exhausted")
+                    break
+                if not _analysis_matches_current(entry, current) or (previous and previous.raw_sha256 and previous.raw_sha256 != current.raw_sha256):
+                    stop_reasons.append("stale_input")
+                    preloaded_analyses[entry.path] = _stale_analysis(entry)
+                elif current.status == "ok":
+                    # Optional recall metadata is run-local on immutable old
+                    # fingerprints; never rewrite historical evidence to add it.
+                    if persistent is not None and entry.path in persistent.pending_identities:
+                        current = persistent.store_analysis(entry, current) or current
+                    preloaded_analyses[entry.path] = current
+                else:
+                    coverage["content_recall_sweep_unavailable_files"] += 1
+                    stop_reasons.append("content_recall_sweep_incomplete")
+            coverage["content_recall_sweep_read_bytes"] = main_budget.read_bytes
+
         if not getattr(args, "same_coordinate_only", False):
             mandatory_candidates, _ = generate_managed_representative_candidates(
                 entries,
@@ -4008,8 +4093,16 @@ def run_audit(args):
     if any(item.get("reason") in {"invalid_path", "missing_path", "not_file"} for item in invalid_records):
         stop_reasons.append("invalid_path")
     stop_reasons = sorted(set(stop_reasons))
+    # Cached pair results carry the same bounded-selection limitations as a
+    # fresh comparison; run-local work counters are not coverage evidence.
+    limited_copy_pairs = sum(
+        (result.evidence.get("copy_selection") or result.evidence.get("copy_selection_diagnostic") or {}).get("status") == "coverage_limited"
+        for result in results)
+    coverage["copy_selection_limited_pairs"] = limited_copy_pairs
     coverage_reasons = sorted(
-        key for key in ("high_frequency_grams", "short_core_no_fuzzy", "neighbor_truncated", "topk_truncated")
+        key for key in ("high_frequency_grams", "short_core_no_fuzzy", "neighbor_truncated", "topk_truncated",
+                        "content_recall_missing_sketch_files", "content_recall_sweep_unavailable_files",
+                        "copy_selection_limited_pairs")
         if coverage.get(key)
     )
     counts = Counter(result.classification for result in results)

@@ -235,7 +235,7 @@ def file_listing(
             "SELECT 1 FROM review_items AS open_review "
             "JOIN files AS candidate ON candidate.file_id = open_review.candidate_file_id "
             "JOIN files AS reference ON reference.file_id = open_review.reference_file_id "
-            "WHERE open_review.state IN ('pending', 'deferred') "
+            "WHERE is_human_review(open_review.review_id) AND open_review.state IN ('pending', 'deferred') "
             "AND open_review.queue_path IS NULL "
             "AND candidate.active = 1 AND reference.active = 1 "
             "AND candidate.source != 'queue' AND reference.source != 'queue' "
@@ -273,6 +273,11 @@ def file_listing(
     direction_sql = "DESC" if direction == "desc" else "ASC"
     conn = decision_store.connect_state_db_readonly(state_db)
     try:
+        from review_routing import get_review_route
+        human_ids = {row["review_id"] for row in conn.execute(
+            "SELECT * FROM review_items WHERE state IN ('pending', 'deferred')"
+        ).fetchall() if get_review_route(conn, row) == "human"}
+        conn.create_function("is_human_review", 1, lambda review_id: int(review_id in human_ids))
         base = f"""
             FROM files AS f
             LEFT JOIN file_analysis AS a ON a.file_id = f.file_id
@@ -301,7 +306,7 @@ def file_listing(
                       ON candidate.file_id = open_review.candidate_file_id
                     JOIN files AS reference
                       ON reference.file_id = open_review.reference_file_id
-                    WHERE open_review.state IN ('pending', 'deferred')
+                    WHERE is_human_review(open_review.review_id) AND open_review.state IN ('pending', 'deferred')
                       AND open_review.queue_path IS NULL
                       AND candidate.active = 1 AND reference.active = 1
                       AND candidate.source != 'queue' AND reference.source != 'queue'
@@ -317,7 +322,7 @@ def file_listing(
                       ON candidate.file_id = open_review.candidate_file_id
                     JOIN files AS reference
                       ON reference.file_id = open_review.reference_file_id
-                    WHERE open_review.state IN ('pending', 'deferred')
+                    WHERE is_human_review(open_review.review_id) AND open_review.state IN ('pending', 'deferred')
                       AND open_review.queue_path IS NULL
                       AND candidate.active = 1 AND reference.active = 1
                       AND (open_review.candidate_file_id = f.file_id
@@ -330,7 +335,7 @@ def file_listing(
                       ON candidate.file_id = open_review.candidate_file_id
                     JOIN files AS reference
                       ON reference.file_id = open_review.reference_file_id
-                    WHERE open_review.state IN ('pending', 'deferred')
+                    WHERE is_human_review(open_review.review_id) AND open_review.state IN ('pending', 'deferred')
                       AND open_review.queue_path IS NULL
                       AND candidate.active = 1 AND reference.active = 1
                       AND (open_review.candidate_file_id = f.file_id

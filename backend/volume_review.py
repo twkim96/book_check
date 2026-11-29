@@ -189,7 +189,6 @@ def _source_revision(rows: Sequence[Mapping[str, object]]) -> str:
             "mtime_ns": row["mtime_ns"],
             "dev": row["dev"],
             "ino": row["ino"],
-            "ctime_ns": row["ctime_ns"],
             "fingerprint_id": row["current_fingerprint_id"],
             "assignment_state": row["assignment_state"],
             "assignment_origin": row["assignment_origin"],
@@ -901,9 +900,9 @@ def preview_volume_group(
         row = rows_by_id.get(item["file_id"])
         stat = source.stat()
         if row is None or (
-            row["size"], row["mtime_ns"], row["dev"], row["ino"], row["ctime_ns"]
+            row["size"], row["mtime_ns"], row["dev"], row["ino"]
         ) != (
-            stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino, stat.st_ctime_ns
+            stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino
         ):
             blockers.append("source_identity_stale")
         if source.resolve() == destination.resolve():

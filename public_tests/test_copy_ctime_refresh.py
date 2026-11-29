@@ -58,3 +58,85 @@ def test_destination_changes_keep_source_intact(tmp_path, change):
     with pytest.raises((RuntimeError, OSError)):
         mutation_io.consume_copied_source(copied)
     assert source.read_bytes() == b"verified copy"
+
+
+@pytest.mark.parametrize("repeated", [False, True])
+def test_destination_ctime_change_during_hash_completes_copy(tmp_path, monkeypatch, repeated):
+    source, destination = tmp_path / "source.txt", tmp_path / "destination.txt"
+    source.write_bytes(b"verified copy")
+    copied = mutation_io.copy_no_clobber(source, destination)
+    original_hash = mutation_io._hash_fd
+    changes = []
+
+    def hash_then_metadata(fd):
+        digest = original_hash(fd)
+        if os.fstat(fd).st_ino == copied.destination_evidence.ino and (repeated or not changes):
+            destination.chmod(0o700)
+            destination.chmod(0o600)
+            changes.append(fd)
+        return digest
+
+    monkeypatch.setattr(mutation_io, "_hash_fd", hash_then_metadata)
+    evidence = mutation_io.consume_copied_source(copied)
+    assert changes
+    assert not source.exists()
+    assert destination.read_bytes() == b"verified copy"
+    assert evidence.sha256 == copied.destination_evidence.sha256
+    assert evidence.ctime_ns == destination.stat().st_ctime_ns
+
+
+@pytest.mark.parametrize("change", ["content", "replacement", "hardlink", "symlink"])
+def test_destination_change_during_hash_keeps_source(tmp_path, monkeypatch, change):
+    source, destination = tmp_path / "source.txt", tmp_path / "destination.txt"
+    source.write_bytes(b"verified copy")
+    copied = mutation_io.copy_no_clobber(source, destination)
+    original_hash = mutation_io._hash_fd
+    changed = []
+
+    def hash_then_change(fd):
+        digest = original_hash(fd)
+        if os.fstat(fd).st_ino == copied.destination_evidence.ino and not changed:
+            changed.append(fd)
+            if change == "content":
+                info = destination.stat()
+                destination.write_bytes(b"tampered copy with a changed size")
+                os.utime(destination, ns=(info.st_atime_ns, info.st_mtime_ns))
+            elif change == "replacement":
+                other = destination.with_suffix(".replacement")
+                other.write_bytes(b"verified copy")
+                other.replace(destination)
+            elif change == "hardlink":
+                os.link(destination, tmp_path / "linked.txt")
+            else:
+                destination.unlink()
+                destination.symlink_to(source)
+        return digest
+
+    monkeypatch.setattr(mutation_io, "_hash_fd", hash_then_change)
+    with pytest.raises((RuntimeError, OSError)):
+        mutation_io.consume_copied_source(copied)
+    assert changed
+    assert source.read_bytes() == b"verified copy"
+
+
+@pytest.mark.parametrize("metadata_during_read", [False, True])
+def test_pinned_hash_does_not_rehash_for_ctime_drift(tmp_path, monkeypatch, metadata_during_read):
+    path = tmp_path / "sample.txt"
+    path.write_bytes(b"verified bytes")
+    original_hash = mutation_io._hash_fd
+    hashes = []
+
+    def hash_then_metadata(fd):
+        digest = original_hash(fd)
+        hashes.append(digest)
+        if metadata_during_read:
+            path.chmod(0o700)
+            path.chmod(0o600)
+        return digest
+
+    monkeypatch.setattr(mutation_io, "_hash_fd", hash_then_metadata)
+    with mutation_io.opened_regular_file_nofollow(path) as fd:
+        evidence = mutation_io.inspect_open_regular_file_fd(fd)
+    assert len(hashes) == 1
+    assert evidence.sha256 == hashes[-1]
+    assert evidence.ctime_ns == path.stat().st_ctime_ns

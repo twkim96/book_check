@@ -217,12 +217,12 @@ def claim_external_action_moves(conn, temp_dir):
         ).fetchone()
         if existing is not None:
             expected = (
-                existing["dev"], existing["ino"], existing["ctime_ns"],
+                existing["dev"], existing["ino"],
                 existing["size"], existing["mtime_ns"],
                 existing["fingerprint_raw_sha256"],
             )
             actual = (
-                evidence.dev, evidence.ino, evidence.ctime_ns,
+                evidence.dev, evidence.ino,
                 evidence.size, evidence.mtime_ns, evidence.sha256,
             )
             if existing["source"] not in {"queue", "temp"} or expected != actual:

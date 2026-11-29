@@ -98,6 +98,8 @@ class TextAnalysis:
     tail_anchor: str
     status: str
     read_bytes: int
+    content_signatures: tuple = ()
+    content_signature_version: int | None = None
 
 
 @dataclass
@@ -358,10 +360,11 @@ def read_text_edges(path, preview_chars=DEFAULT_ANCHOR_CHARS, raw_bytes=64 * 102
     if not _is_txt(path):
         return EdgePreview(str(path), 0, 0, None, "", "", True, "not_txt", 0)
     try:
-        resolved, size, mtime_ns = _stat_key(path)
+        identity = os.stat(path, follow_symlinks=False)
+        resolved, size, mtime_ns = str(Path(path).resolve()), identity.st_size, identity.st_mtime_ns
     except OSError as exc:
         return EdgePreview(str(path), 0, 0, None, "", "", True, str(exc), 0)
-    key = (resolved, size, mtime_ns, preview_chars, raw_bytes)
+    key = (resolved, size, mtime_ns, identity.st_dev, identity.st_ino, preview_chars, raw_bytes)
     if key in _EDGE_CACHE:
         return _EDGE_CACHE[key]
 
@@ -387,7 +390,9 @@ def read_text_edges(path, preview_chars=DEFAULT_ANCHOR_CHARS, raw_bytes=64 * 102
         front = _normalize_edge(front_text)[:preview_chars]
         tail = _normalize_edge(tail_text)[-preview_chars:]
         current = os.stat(path, follow_symlinks=False)
-        if current.st_size != size or current.st_mtime_ns != mtime_ns:
+        if (current.st_size, current.st_mtime_ns, current.st_dev, current.st_ino) != (
+            size, mtime_ns, identity.st_dev, identity.st_ino
+        ):
             uncertain = True
             tail_error = "stale during edge read"
         result = EdgePreview(
@@ -405,25 +410,34 @@ def _stat_key(path):
     return (str(Path(path).resolve()), stat.st_size, stat.st_mtime_ns)
 
 
+def _cache_key(path):
+    stat = os.stat(path, follow_symlinks=False)
+    return (str(Path(path).resolve()), stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino)
+
+
 class TextAnalysisCache:
     def __init__(self):
         self._items = {}
 
     def get(self, path):
         try:
-            return self._items.get(_stat_key(path))
+            return self._items.get(_cache_key(path))
         except OSError:
             return None
 
     def put(self, analysis):
-        self._items[(analysis.path, analysis.size, analysis.mtime_ns)] = analysis
+        key = _cache_key(analysis.path)
+        if key[1:3] == (analysis.size, analysis.mtime_ns):
+            self._items[key] = analysis
 
     def analyze(self, path, **kwargs):
         cached = self.get(path)
         if cached is not None:
             return cached
+        before = _cache_key(path)
         analysis = analyze_text_file(path, **kwargs)
-        self.put(analysis)
+        if _cache_key(path) == before:
+            self.put(analysis)
         return analysis
 
 
@@ -530,6 +544,8 @@ def normalized_text_fingerprint(
     front_length = 0
     tail = ""
     normalized_length = 0
+    from content_recall import ContentSketch
+    sketch = ContentSketch()
 
     # 원본 hash는 정규화 pass와 별도 raw pass를 만들지 않도록 같은 물리 read에서 계산해야
     # 하지만 iter_normalized_text가 바이트를 감춘다. 인코딩 확정 뒤 이 pass에서 raw hash와
@@ -552,6 +568,7 @@ def normalized_text_fingerprint(
             return
         encoded = text.encode("utf-8")
         hasher.update(encoded)
+        sketch.feed(text)
         normalized_length += len(text)
         if front_length < anchor_chars:
             piece = text[:anchor_chars - front_length]
@@ -580,6 +597,7 @@ def normalized_text_fingerprint(
         "front_anchor": "".join(front_parts),
         "tail_anchor": tail,
         "read_bytes": budget.read_bytes - before,
+        "content_signatures": sketch.signatures(),
     }
 
 
@@ -716,7 +734,8 @@ def analyze_text_file(
 ):
     budget = budget or ReadBudget()
     before = budget.read_bytes
-    resolved, size, mtime_ns = _stat_key(path)
+    identity = os.stat(path, follow_symlinks=False)
+    resolved, size, mtime_ns = str(Path(path).resolve()), identity.st_size, identity.st_mtime_ns
     if not _is_txt(path):
         return TextAnalysis(resolved, size, mtime_ns, None, False, "not_txt", None, None, 0, "", "", "metadata_only", 0)
     if size > max_file_bytes:
@@ -752,7 +771,9 @@ def analyze_text_file(
             if legacy is not None and legacy["normalized_length"] >= min_strong_chars:
                 current = os.stat(path, follow_symlinks=False)
                 status = LOSSLESS_LEGACY_STATUS
-                if current.st_size != size or current.st_mtime_ns != mtime_ns:
+                if (current.st_size, current.st_mtime_ns, current.st_dev, current.st_ino) != (
+                    size, mtime_ns, identity.st_dev, identity.st_ino
+                ):
                     status = "stale"
                 detail = (
                     "strict decode failed; reversible byte escape used: "
@@ -775,13 +796,17 @@ def analyze_text_file(
         length = values["normalized_length"]
         status = "empty_text" if length == 0 else ("insufficient_text" if length < min_strong_chars else "ok")
         current = os.stat(path, follow_symlinks=False)
-        if current.st_size != size or current.st_mtime_ns != mtime_ns:
+        if (current.st_size, current.st_mtime_ns, current.st_dev, current.st_ino) != (
+            size, mtime_ns, identity.st_dev, identity.st_ino
+        ):
             status = "stale"
         return TextAnalysis(
             resolved, size, mtime_ns, encoding, False, None,
             values["raw_sha256"], values["normalized_sha256"], length,
             values["front_anchor"], values["tail_anchor"], status,
             budget.read_bytes - before,
+            content_signatures=values.get("content_signatures", ()),
+            content_signature_version=1,
         )
     except BodyBudgetExceeded:
         raise
@@ -844,11 +869,11 @@ def read_normalized_line_sequence(
         budget.consume(before.st_size)
     after = os.stat(path, follow_symlinks=False)
     identity_before = (
-        before.st_dev, before.st_ino, before.st_ctime_ns,
+        before.st_dev, before.st_ino,
         before.st_size, before.st_mtime_ns,
     )
     identity_after = (
-        after.st_dev, after.st_ino, after.st_ctime_ns,
+        after.st_dev, after.st_ino,
         after.st_size, after.st_mtime_ns,
     )
     if identity_before != identity_after:
@@ -867,7 +892,7 @@ def read_normalized_line_sequence(
     )
 
 
-def ordered_body_coverage(source: NormalizedLineSequence, target: NormalizedLineSequence):
+def ordered_body_alignment(source: NormalizedLineSequence, target: NormalizedLineSequence):
     """Return a weighted ordered-line LCS from ``source`` into ``target``.
 
     Hunt-Szymanski style matching keeps normal cases near O(matches log N).
@@ -880,7 +905,7 @@ def ordered_body_coverage(source: NormalizedLineSequence, target: NormalizedLine
             source.total_chars, target.total_chars,
             len(source.lines), len(target.lines),
             0, 0, 0, source.total_chars, 0,
-        )
+        ), ()
 
     target_positions = {}
     for index, token in enumerate(target.lines, start=1):
@@ -905,7 +930,7 @@ def ordered_body_coverage(source: NormalizedLineSequence, target: NormalizedLine
             f"{estimated_nodes}>{ORDERED_BODY_MAX_MATCH_NODES}"
         )
 
-    # Each node is (matched chars, matched lines, source index, previous node).
+    # The target index also lets copy selection reuse this exact alignment.
     nodes = []
     tree = [-1] * (len(target.lines) + 1)
 
@@ -952,10 +977,12 @@ def ordered_body_coverage(source: NormalizedLineSequence, target: NormalizedLine
                 previous_lines + 1,
                 source_index,
                 previous_id,
+                target_position - 1,
             ))
             update(target_position, node_id)
 
     best_id = query(len(target.lines))
+    alignment = []
     if best_id < 0:
         matched_chars = matched_lines = 0
         matched_source_indices = set()
@@ -965,6 +992,7 @@ def ordered_body_coverage(source: NormalizedLineSequence, target: NormalizedLine
         current = best_id
         while current >= 0:
             matched_source_indices.add(nodes[current][2])
+            alignment.append((nodes[current][2], nodes[current][4]))
             current = nodes[current][3]
 
     max_unmatched = current_unmatched = 0
@@ -986,7 +1014,11 @@ def ordered_body_coverage(source: NormalizedLineSequence, target: NormalizedLine
         coverage_ppm=coverage_ppm,
         max_unmatched_chars=max_unmatched,
         repetitive_source_chars=repetitive_source_chars,
-    )
+    ), tuple(reversed(alignment))
+
+
+def ordered_body_coverage(source: NormalizedLineSequence, target: NormalizedLineSequence):
+    return ordered_body_alignment(source, target)[0]
 
 
 def extract_position_anchors(

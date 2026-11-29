@@ -46,8 +46,15 @@ COORDINATE_FIELDS = (
 
 
 def _hash(payload: Mapping[str, object]) -> str:
+    def stable(value):
+        if isinstance(value, dict):
+            return {k: stable(v) for k, v in value.items() if k != "ctime_ns"}
+        if isinstance(value, (list, tuple)):
+            return [stable(v) for v in value]
+        return value
+
     raw = json.dumps(
-        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        stable(payload), ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -148,6 +155,114 @@ def _projection_diff(
     return {"analysis": analysis, "coordinate": coordinate}
 
 
+def _title_correction_blockers(
+    conn, source, destination, after_analysis, projection_diff, confirmed_title, confirmed_author
+):
+    from platform_catalog import titles_match
+    from title_review_mutations import EDITABLE_ASSIGNMENT_STATES
+
+    blockers = []
+    if destination.parent != Path(source["canonical_path"]).parent:
+        blockers.append("title_correction_requires_same_directory")
+    if (
+        source["assignment_state"] not in EDITABLE_ASSIGNMENT_STATES
+        or source["variant_id"] is not None
+        or source["protected"]
+        or source["representative"]
+    ):
+        blockers.append("title_correction_requires_unmanaged_file")
+    allowed_analysis = {"readable_title", "catalog_query_title"}
+    if "core_title" in projection_diff["analysis"]:
+        allowed_analysis |= {"core_title", "author"}
+        blockers.extend(_title_key_change_blockers(
+            conn, source, after_analysis, projection_diff["analysis"], confirmed_title,
+            confirmed_author,
+        ))
+    if (
+        not source["core_title"]
+        or set(projection_diff["analysis"]) - allowed_analysis
+        or set(projection_diff["coordinate"]) - {"coordinate_raw"}
+    ):
+        blockers.append("title_correction_changes_work_or_file_metadata")
+    if not titles_match(after_analysis["catalog_query_title"], confirmed_title):
+        blockers.append("title_correction_does_not_match_confirmed_title")
+    if conn.execute(
+        "SELECT 1 FROM catalog_platform_stats WHERE title_key = ? AND status = 'ok'",
+        (source["core_title"],),
+    ).fetchone():
+        blockers.append("title_correction_has_existing_platform_match")
+    if conn.execute(
+        "SELECT 1 FROM files WHERE canonical_path = ? AND file_id <> ?",
+        (str(destination), source["file_id"]),
+    ).fetchone():
+        blockers.append("destination_reserved_in_db")
+    return blockers
+
+
+def _title_key_change_blockers(
+    conn, source, after_analysis, analysis_diff, confirmed_title, confirmed_author
+):
+    from library_work_management import resolve_work_route
+    from platform_catalog import _load_identity_tombstones, _normalized_author
+    from title_cleanup_candidates import _embedded_search_titles, same_title_text
+
+    old_key = source["core_title"]
+    new_key = after_analysis["core_title"]
+    old_query = analysis_diff.get("catalog_query_title", {}).get("before") or ""
+    file_id = source["file_id"]
+    author = _normalized_author(confirmed_author)
+    author_marker_matches = bool(author) and any(
+        _normalized_author(candidate["omitted_text"]) == author
+        and same_title_text(candidate["search_title"], confirmed_title)
+        for candidate in _embedded_search_titles(old_query)
+    )
+    blockers = []
+    if not same_title_text(old_query, confirmed_title) and not author_marker_matches:
+        blockers.append("title_key_change_lacks_title_or_author_evidence")
+    old_author = _normalized_author(source["author"])
+    if (author_marker_matches and old_author not in {"", author}) or (
+        "author" in analysis_diff
+        and (not author_marker_matches or _normalized_author(after_analysis["author"]) != author)
+    ):
+        blockers.append("title_key_change_alters_existing_author")
+    if source["assignment_state"] != "unassigned":
+        blockers.append("title_key_change_requires_unassigned_file")
+    if not new_key or conn.execute(
+        """
+        SELECT 1 FROM file_analysis a JOIN files f USING (file_id)
+        WHERE a.core_title IN (?, ?) AND f.active = 1 AND f.source = 'house'
+          AND f.file_id <> ?
+        UNION ALL
+        SELECT 1 FROM catalog_titles WHERE title_key = ?
+        LIMIT 1
+        """,
+        (old_key, new_key, file_id, new_key),
+    ).fetchone() or any(
+        resolve_work_route(
+            conn, core_title=key, readable_title=title,
+            folder_name=Path(source["canonical_path"]).parent.name,
+        )["status"] != "no_alias"
+        for key, title in (
+            (old_key, source["readable_title"]), (new_key, after_analysis["readable_title"]),
+        )
+    ):
+        blockers.append("title_key_change_conflicts_with_local_work")
+    if conn.execute(
+        """
+        SELECT 1 FROM decisions WHERE active = 1 AND ? IN (left_file_id, right_file_id)
+        UNION ALL
+        SELECT 1 FROM review_items WHERE state IN ('pending', 'deferred')
+          AND ? IN (candidate_file_id, reference_file_id)
+        LIMIT 1
+        """,
+        (file_id, file_id),
+    ).fetchone():
+        blockers.append("title_key_change_has_active_review")
+    if any(key in {old_key, new_key} for _, key in _load_identity_tombstones(conn)):
+        blockers.append("title_key_change_has_platform_identity_tombstone")
+    return blockers
+
+
 def file_relocate_preview(
     state_db: Path,
     *,
@@ -155,6 +270,8 @@ def file_relocate_preview(
     file_id: str,
     target_directory: str,
     new_name: str | None = None,
+    confirmed_title: str | None = None,
+    confirmed_author: str | None = None,
 ) -> dict:
     conn = decision_store.connect_state_db_readonly(state_db)
     try:
@@ -189,7 +306,12 @@ def file_relocate_preview(
             source, before_analysis, after_analysis, after_coordinate
         )
         projection_same = not projection_diff["analysis"] and not projection_diff["coordinate"]
-        if not projection_same:
+        if confirmed_title is not None:
+            blockers.extend(_title_correction_blockers(
+                conn, source, destination, after_analysis, projection_diff, confirmed_title,
+                confirmed_author,
+            ))
+        elif not projection_same:
             blockers.append("analysis_change_requires_title_correction")
 
         payload = {
@@ -199,6 +321,13 @@ def file_relocate_preview(
             "destination_path": str(destination),
             "projection_same": projection_same,
         }
+        route = "journaled_relocate" if projection_same else "title_correction"
+        if confirmed_title is not None:
+            payload.update(
+                confirmed_title=confirmed_title, confirmed_author=confirmed_author,
+                projection_diff=projection_diff,
+            )
+            route = "journaled_title_correction"
         return {
             "version": "1.3.3",
             "kind": "file_relocate",
@@ -211,7 +340,9 @@ def file_relocate_preview(
             "move": source_path.parent != destination_dir,
             "projection_same": projection_same,
             "projection_diff": projection_diff,
-            "route": "journaled_relocate" if projection_same else "title_correction",
+            "route": route,
+            "confirmed_title": confirmed_title,
+            "confirmed_author": confirmed_author,
             "title_correction_search": source_path.name,
             "blocked_reasons": blockers,
             "apply_available": not blockers,
@@ -264,26 +395,51 @@ def _relocate_file(conn, *, plan: Mapping[str, object], run_id: str) -> dict:
             or not evidence_matches(inspect_regular_file(source_path), source_evidence)
         ):
             raise RuntimeError("file relocation source or destination changed before consume")
+        if plan.get("confirmed_title") is not None:
+            before = conn.execute(
+                "SELECT * FROM file_analysis WHERE file_id = ?", (source["file_id"],)
+            ).fetchone()
+            after = decision_store.build_effective_file_analysis(
+                conn, source["file_id"], destination.name
+            )
+            coordinate = decision_store.coordinate_fields_from_name(destination.name)
+            diff = _projection_diff(current, dict(before or {}), after, coordinate)
+            if diff != plan["projection_diff"] or _title_correction_blockers(
+                conn, current, destination, after, diff, plan["confirmed_title"],
+                plan.get("confirmed_author"),
+            ):
+                raise RuntimeError("file title correction constraints changed before consume")
 
     destination_evidence = decision_store.copy_record_consume_operation(
         conn, operation_id, source_path, destination, source_evidence, guard=guard
     )
-    after_analysis = decision_store.build_effective_file_analysis(
-        conn, source["file_id"], destination.name
-    )
-    before_analysis = conn.execute(
-        "SELECT * FROM file_analysis WHERE file_id = ?", (source["file_id"],)
-    ).fetchone()
-    if before_analysis is None:
-        raise RuntimeError("file relocation analysis is missing after approval")
-    after_coordinate = decision_store.coordinate_fields_from_name(destination.name)
-    projection_diff = _projection_diff(
-        source, dict(before_analysis), after_analysis, after_coordinate
-    )
-    if projection_diff["analysis"] or projection_diff["coordinate"]:
-        raise RuntimeError("file relocation analysis changed after approval")
-
     with decision_store.transaction(conn):
+        current = _file_row(conn, source["file_id"], active=True)
+        if (
+            current["canonical_path"] != str(source_path)
+            or current["current_fingerprint_id"] != source["current_fingerprint_id"]
+            or current["source"] != "house"
+        ):
+            raise RuntimeError("file relocation identity changed after approval")
+        after_analysis = decision_store.build_effective_file_analysis(
+            conn, source["file_id"], destination.name
+        )
+        before_analysis = conn.execute(
+            "SELECT * FROM file_analysis WHERE file_id = ?", (source["file_id"],)
+        ).fetchone()
+        if before_analysis is None:
+            raise RuntimeError("file relocation analysis is missing after approval")
+        after_coordinate = decision_store.coordinate_fields_from_name(destination.name)
+        projection_diff = _projection_diff(
+            current, dict(before_analysis), after_analysis, after_coordinate
+        )
+        if projection_diff != plan["projection_diff"]:
+            raise RuntimeError("file relocation analysis changed after approval")
+        if plan.get("confirmed_title") is not None and _title_correction_blockers(
+            conn, current, destination, after_analysis, projection_diff, plan["confirmed_title"],
+            plan.get("confirmed_author"),
+        ):
+            raise RuntimeError("file title correction constraints changed after approval")
         conn.execute(
             """
             UPDATE files SET canonical_path = ?, dev = ?, ino = ?, ctime_ns = ?,
@@ -312,14 +468,11 @@ def _relocate_file(conn, *, plan: Mapping[str, object], run_id: str) -> dict:
 
     with decision_store.transaction(conn):
         decision_store.transition_operation(conn, operation_id, "committed")
-    issues = decision_store.doctor_issues(conn, allowed_active_run_id=run_id)
     return {
         "operation_id": operation_id,
         "file_id": source["file_id"],
         "source_path": str(source_path),
         "destination_path": str(destination),
-        "doctor_issue_count": len(issues),
-        "doctor_first_issue": issues[0] if issues else None,
     }
 
 
@@ -332,12 +485,12 @@ def apply_file_relocate(
     file_id: str,
     target_directory: str,
     new_name: str | None,
+    confirmed_title: str | None = None,
+    confirmed_author: str | None = None,
     confirm_count: int,
     confirm_plan_sha256: str,
     progress=None,
 ) -> dict:
-    from library_review import _refresh_review_index
-
     with mutation_lock_for_roots(house_dir, temp_dir, "library-file-relocate-1.3.3"):
         plan = file_relocate_preview(
             state_db,
@@ -345,6 +498,8 @@ def apply_file_relocate(
             file_id=file_id,
             target_directory=target_directory,
             new_name=new_name,
+            confirmed_title=confirmed_title,
+            confirmed_author=confirmed_author,
         )
         if not plan["apply_available"]:
             raise RuntimeError(
@@ -352,68 +507,107 @@ def apply_file_relocate(
             )
         if confirm_count != 1 or confirm_plan_sha256 != plan["plan_sha256"]:
             raise RuntimeError("file relocation confirmation is stale")
-
-        conn = decision_store.connect_state_db(state_db)
-        try:
-            issues = decision_store.doctor_issues(conn)
-            if issues:
-                raise RuntimeError(
-                    f"doctor failed before file relocation: {issues[0]['kind']}"
-                )
-            backup = decision_store.backup_state_db(conn, _backup_path(state_db))
-            decision_store.issue_actual_run_token(
-                conn, str(backup), house_dir=house_dir, temp_dir=temp_dir
-            )
-        finally:
-            conn.close()
-
-        run_id, manifest_path = decision_store.prepare_actual_run(
-            state_db,
-            house_dir,
-            temp_dir,
-            manifest_paths=[plan["source"]["canonical_path"]],
+        result = _apply_relocations(
+            state_db, house_dir, temp_dir, index_path, [plan], progress
         )
-        try:
-            conn = decision_store.connect_state_db(state_db)
-            try:
-                result = _relocate_file(conn, plan=plan, run_id=run_id)
-                decision_store.finish_actual_run(conn, run_id, success=True)
-            finally:
-                conn.close()
-        except BaseException as exc:
-            conn = decision_store.connect_state_db(state_db)
-            try:
-                decision_store.finish_actual_run(
-                    conn, run_id, success=False, error=str(exc)
-                )
-            finally:
-                conn.close()
-            raise
+        operation, = result.pop("operations")
+        return {**operation, **result}
 
-        if progress:
-            progress(1, 1, plan["target_name"])
-        try:
-            index = _refresh_review_index(
-                state_db=state_db, house_dir=house_dir, index_path=index_path,
-                temp_dir=temp_dir,
-            )
-        except Exception as exc:
-            index = {
-                "index_updated": False,
-                "house_index_synced": False,
-                "warning": f"파일 이동은 완료됐지만 index 갱신에 실패했습니다: {exc}",
-            }
-        output = {
-            **result,
-            "run_id": run_id,
-            "manifest_path": manifest_path,
-            "backup_path": str(backup),
-            **index,
+
+def confirmed_title_corrections_preview(state_db: Path, *, house_dir: Path, changes: list) -> dict:
+    plans = []
+    for item in changes:
+        if not isinstance(item, dict) or not str(item.get("confirmed_title") or "").strip():
+            raise ValueError("각 파일의 확인된 제목이 필요합니다")
+        plans.append(file_relocate_preview(
+            state_db, house_dir=house_dir, file_id=str(item["file_id"]),
+            target_directory=str(item["target_directory"]), new_name=str(item["new_name"]),
+            confirmed_title=str(item["confirmed_title"]),
+            confirmed_author=item.get("confirmed_author"),
+        ))
+    keys = [
+        plan["projection_diff"]["analysis"].get("core_title", {}).get("after")
+        or plan["source"]["core_title"] for plan in plans
+    ]
+    blockers = []
+    if not plans:
+        blockers.append("title_correction_selection_empty")
+    if len({plan["source"]["file_id"] for plan in plans}) != len(plans):
+        blockers.append("title_correction_duplicate_file")
+    if len(set(keys)) != len(keys):
+        blockers.append("title_correction_duplicate_work")
+    if len({plan["destination_path"] for plan in plans}) != len(plans):
+        blockers.append("title_correction_duplicate_destination")
+    return {
+        "items": plans, "item_count": len(plans), "blocked_reasons": blockers,
+        "apply_available": not blockers and all(plan["apply_available"] for plan in plans),
+        "plan_sha256": _hash({"confirmed_title_corrections": [p["plan_sha256"] for p in plans]}),
+    }
+
+
+def apply_confirmed_title_corrections(
+    state_db: Path, *, house_dir: Path, temp_dir: Path, index_path: Path,
+    changes: list, confirm_count: int, confirm_plan_sha256: str, progress=None,
+) -> dict:
+    with mutation_lock_for_roots(house_dir, temp_dir, "library-confirmed-title-corrections"):
+        plan = confirmed_title_corrections_preview(state_db, house_dir=house_dir, changes=changes)
+        if not plan["apply_available"]:
+            raise RuntimeError("confirmed title correction plan is blocked")
+        if confirm_count != plan["item_count"] or confirm_plan_sha256 != plan["plan_sha256"]:
+            raise RuntimeError("confirmed title correction confirmation is stale")
+        return _apply_relocations(
+            state_db, house_dir, temp_dir, index_path, plan["items"], progress
+        )
+
+
+def _apply_relocations(state_db, house_dir, temp_dir, index_path, plans, progress):
+    from library_review import _refresh_review_index
+
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        issues = decision_store.doctor_issues(conn)
+        if issues:
+            raise RuntimeError(f"doctor failed before file relocation: {issues[0]['kind']}")
+        backup = decision_store.backup_state_db(conn, _backup_path(state_db))
+        decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
+    finally:
+        conn.close()
+    run_id, manifest_path = decision_store.prepare_actual_run(
+        state_db, house_dir, temp_dir,
+        manifest_paths=[plan["source"]["canonical_path"] for plan in plans],
+    )
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        results = []
+        for position, plan in enumerate(plans, 1):
+            results.append(_relocate_file(conn, plan=plan, run_id=run_id))
+            if progress:
+                progress(position, len(plans), plan["target_name"])
+        issues = decision_store.doctor_issues(conn, allowed_active_run_id=run_id)
+        decision_store.finish_actual_run(conn, run_id, success=True)
+    except BaseException as exc:
+        decision_store.finish_actual_run(conn, run_id, success=False, error=str(exc))
+        raise
+    finally:
+        conn.close()
+    try:
+        index = _refresh_review_index(
+            state_db=state_db, house_dir=house_dir, index_path=index_path, temp_dir=temp_dir,
+        )
+    except Exception as exc:
+        index = {
+            "index_updated": False, "house_index_synced": False,
+            "warning": f"파일 이동은 완료됐지만 index 갱신에 실패했습니다: {exc}",
         }
-        if result["doctor_issue_count"]:
-            output["_job_state"] = "needs_review"
-            output["_job_message"] = "파일 정리는 완료됐지만 Doctor 검토가 필요합니다"
-        return output
+    output = {
+        "operations": results, "run_id": run_id, "manifest_path": manifest_path,
+        "backup_path": str(backup), "doctor_issue_count": len(issues),
+        "doctor_first_issue": issues[0] if issues else None, **index,
+    }
+    if issues:
+        output["_job_state"] = "needs_review"
+        output["_job_message"] = "파일 정리는 완료됐지만 Doctor 검토가 필요합니다"
+    return output
 
 
 def managed_folder_preview(
@@ -485,7 +679,7 @@ def _owned_empty_directory(path: Path, evidence: tuple[int, int, int]) -> bool:
         return (
             path.is_dir()
             and not path.is_symlink()
-            and (info.st_dev, info.st_ino, info.st_ctime_ns) == evidence
+            and (info.st_dev, info.st_ino) == evidence[:2]
             and not any(path.iterdir())
         )
     except (FileNotFoundError, OSError):
@@ -763,11 +957,11 @@ def _folder_inventory(
             row = by_path.get(canonical)
             if row is not None:
                 expected = (
-                    row["dev"], row["ino"], row["ctime_ns"],
+                    row["dev"], row["ino"],
                     row["size"], row["mtime_ns"],
                 )
                 actual = (
-                    info.st_dev, info.st_ino, info.st_ctime_ns,
+                    info.st_dev, info.st_ino,
                     info.st_size, info.st_mtime_ns,
                 )
                 if expected != actual:
@@ -795,7 +989,7 @@ def _folder_inventory(
 
 _FOLDER_ITEM_SNAPSHOT_FIELDS = (
     "relative_path", "source_path", "size", "mtime_ns", "dev", "ino",
-    "ctime_ns", "registered", "file_id", "fingerprint_id",
+    "registered", "file_id", "fingerprint_id",
 )
 
 
@@ -961,7 +1155,7 @@ def managed_folder_relocate_preview(
             "folder_id": int(folder_id),
             "work_bucket_id": int(folder["work_bucket_id"]),
             "source_path": str(source),
-            "source_identity": current_identity,
+            "source_identity": current_identity[:2],
             "destination_path": str(destination),
             "items": items,
             "directories": directories,
@@ -1048,7 +1242,7 @@ def managed_folder_adopt_preview(
         identity = _directory_identity(folder)
         payload = {
             "folder_path": str(folder),
-            "folder_identity": identity,
+            "folder_identity": identity[:2],
             "work_bucket_id": int(work_bucket_id),
             "role": role,
             "items": items,
@@ -1306,7 +1500,7 @@ def _recover_managed_folder_create_group(conn, group_id: int) -> str:
         group["destination_dev"], group["destination_ino"],
         group["destination_ctime_ns"],
     )
-    has_evidence = all(value is not None for value in evidence)
+    has_evidence = all(value is not None for value in evidence[:2])
     if group["state"] == "db_done":
         if (
             folder is not None and folder["state"] == "active"
@@ -1460,13 +1654,13 @@ def folder_quarantine_preview(
         confirmation_items = [
             {key: item[key] for key in (
                 "relative_path", "source_path", "size", "mtime_ns", "dev", "ino",
-                "ctime_ns", "registered", "file_id",
+                "registered", "file_id",
             )}
             for item in items
         ]
         payload = {
             "source_path": str(source),
-            "source_identity": current_identity,
+            "source_identity": current_identity[:2],
             "destination_path": str(destination),
             "items": confirmation_items,
             "directories": directories,
@@ -1478,7 +1672,7 @@ def folder_quarantine_preview(
             "kind": "user_folder_quarantine",
             "item_count": len(items),
             "source_path": str(source),
-            "source_identity": current_identity,
+            "source_identity": current_identity[:2],
             "destination_path": str(destination),
             "registered_count": len(registered),
             "auxiliary_count": len(items) - len(registered),
@@ -1571,7 +1765,7 @@ def _quarantine_folder(conn, *, plan: Mapping[str, object], run_id: str, manifes
     decision_store.assert_actual_run_path(actual_run, destination, "temp_root")
     current_identity = _directory_identity(source)
     expected_identity = tuple(plan["source_identity"])
-    if current_identity != expected_identity:
+    if current_identity[:2] != expected_identity[:2]:
         raise RuntimeError("folder identity changed before quarantine")
     selected_ids = [
         item["file_id"] for item in plan["items"] if item["registered"]

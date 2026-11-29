@@ -245,7 +245,7 @@ def test_v15_migration_retires_legacy_title_real_path(tmp_path):
         migrated.close()
 
 
-def test_matching_broken_recent_link_is_reused_without_replacement(tmp_path):
+def test_retired_recent_helpers_do_not_block_or_replace_legacy_links(tmp_path):
     house = tmp_path / "house"
     recent = house / "_최근"
     destination = house / "ㄱ" / "재입고 작품 1-100.txt"
@@ -266,7 +266,6 @@ def test_matching_broken_recent_link_is_reused_without_replacement(tmp_path):
     other_name = "다른 대상.txt"
     other_link = recent / other_name
     other_link.symlink_to(house / "ㄴ" / other_name)
-    with pytest.raises(FileExistsError, match="입고를 중단"):
-        ensure_recent_link_slot(other_name, recent, house / "ㄷ" / other_name)
-    with pytest.raises(FileExistsError, match="보존합니다"):
-        create_recent_link(house / "ㄷ" / other_name, other_name, recent)
+    ensure_recent_link_slot(other_name, recent, house / "ㄷ" / other_name)
+    assert create_recent_link(house / "ㄷ" / other_name, other_name, recent) is False
+    assert os.readlink(other_link) == str(house / "ㄴ" / other_name)
