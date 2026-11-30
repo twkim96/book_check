@@ -26,6 +26,7 @@
 ## 설계와 예정 절차
 
 - [격리 정리 파이프라인 재설계](design/quarantine-review-pipeline.md): 입고 점검·격리 정리·정기 sweep의 3단계 운영을 받칠 격리 근거·처리 상태·AI 판정 기록 테이블(schema 20 추가)과 큐·packet·판정·계획·실행 도구. 1·2단계 도구와 schema 20 migrator는 구현됐고 운영 DB 변환은 승인 대기다. 증분 회수·정기 sweep은 미구현이다. 운영 절차는 [AI 직접 검토 운영](operations/ai-review.md#운영-주기), 변환은 [상태 유지보수](operations/state-maintenance.md#schema-19--20-격리-정리-파이프라인)를 따른다.
+- [3단계 정기 sweep과 합본 절차](design/stage3-sweep.md): 1.6.0 버전 정립(정책 묶음), 본문 스케치 보강(schema 21), 강화 sweep, `file_pair` 판정·실행, 상보적 누락 합본, watermark·`recall`
 - [입고 후 AI 오탐 감사](design/post-intake-ai-audit.md): 방법 확정 → 실제 검토 → 검증된 공통 규칙 반영. 기존 95% 기준을 유지하며, 승인한 사본 교체와 원본을 보존하는 합본 후보 검증은 비공개 실행 기록으로 관리한다. 결정적 사본 선택·복구 후보·본문 signature는 기존 흐름에 통합하며, 의미 검토와 원문 병합 선택은 AI가 수행한다.
 
 ## 과거 적용 기록

@@ -9,6 +9,7 @@
 | state root의 `dedup_decisions.sqlite3` | 상태·사람 판정·복구 journal 원본 |
 | `backups/`, `manifests/` | actual 승인·rollback·입력 증거 |
 | `reports/`, `audits/` | 관리 계획·결과·실자료 감사 근거 |
+| state root의 `content_maps.sqlite3` | 본문 내용 지도 cache(raw SHA 키). 증거가 아니며 지우면 다시 읽어 만든다([3단계 설계](../design/stage3-sweep.md#내용-지도-content-map-2026-12-01-결정)) |
 | `cold_archive/backups/` | 검증 gzip 객체와 raw/압축 hash metadata |
 | `.dedup_state/library-server/` | persistent job/event/log·appearance/preset |
 | project의 `file_list.json`, `file_index.json`, `index_generation.json` | Scanner·DB projection의 호환 surface |

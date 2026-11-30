@@ -33,7 +33,7 @@ SOURCE_SITE_TAG_RE = re.compile(
 
 # normalizer 규칙 버전. 핵심 추출 로직(core_title/author/max_number/...)이 바뀌면
 # bump 한다. file_index.json에 함께 기록되어 stale index 감지에 사용된다.
-NORMALIZER_VERSION = "1.3.3"
+NORMALIZER_VERSION = "1.3.4"
 
 # 사용자가 제목 교정 화면에서 ``[[19금]]``처럼 표시한 문자열은 제목의
 # 실제 일부로 취급한다. 이 표시는 temp 운반 중에만 남고 house 입고 파일명에서는

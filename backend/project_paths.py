@@ -26,6 +26,8 @@ HOUSE_DIR = _env_path("FILE_CHECK_HOUSE_DIR", Path.home() / "Documents" / "txt_h
 TEMP_DIR = _env_path("FILE_CHECK_TEMP_DIR", Path.home() / "Documents" / "txt_temp")
 STATE_DIR = _env_path("FILE_CHECK_STATE_DIR", PROJECT_ROOT / ".dedup_state")
 STATE_DB = STATE_DIR / "dedup_decisions.sqlite3"
+# Rebuildable content-addressed cache of whole-body chunk maps (not evidence).
+CONTENT_MAP_DB = STATE_DIR / "content_maps.sqlite3"
 FILE_LIST = PROJECT_ROOT / "file_list.json"
 FILE_INDEX = PROJECT_ROOT / "file_index.json"
 EXTENSION_DIR = PROJECT_ROOT / "extension"

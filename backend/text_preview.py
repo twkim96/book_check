@@ -550,8 +550,12 @@ def normalized_text_fingerprint(
     chunk_bytes=_CHUNK_BYTES,
     carry_limit=DEFAULT_NFC_CARRY_CHARS,
     anchor_chars=DEFAULT_ANCHOR_CHARS,
+    text_sink=None,
 ):
-    """정규화 SHA/길이/앞뒤 앵커와 원본 byte SHA를 streaming으로 계산한다."""
+    """정규화 SHA/길이/앞뒤 앵커와 원본 byte SHA를 streaming으로 계산한다.
+
+    ``text_sink``가 있으면 정규화된 본문 조각을 같은 순서로 넘긴다(내용 지도).
+    """
     budget = budget or ReadBudget()
     before = budget.read_bytes
     hasher = hashlib.sha256()
@@ -585,6 +589,8 @@ def normalized_text_fingerprint(
         encoded = text.encode("utf-8")
         hasher.update(encoded)
         sketch.feed(text)
+        if text_sink is not None:
+            text_sink(text)
         normalized_length += len(text)
         if front_length < anchor_chars:
             piece = text[:anchor_chars - front_length]

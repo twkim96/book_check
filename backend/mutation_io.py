@@ -1422,8 +1422,12 @@ def inspect_epub_spine_text(
     max_uncompressed_bytes=1024 * 1024 * 1024,
     max_spine_member_bytes=64 * 1024 * 1024,
     budget=None,
+    text_sink=None,
 ):
     """Hash exact visible text in OPF spine order and return package identity.
+
+    ``text_sink``, when given, receives each spine item's normalized visible
+    text in reading order (the content map uses the same normalization).
 
     This deliberately ignores images, CSS and archive layout, so callers must
     also require matching stable package identifiers before treating the hash
@@ -1553,6 +1557,8 @@ def inspect_epub_spine_text(
                     visible = _normalized_epub_visible_text(read_member(
                         member_name, structural_limit=int(max_spine_member_bytes)
                     ))
+                    if text_sink is not None and visible:
+                        text_sink(visible)
                     encoded = visible.encode("utf-8")
                     digest.update(struct.pack(">Q", len(encoded)))
                     digest.update(encoded)

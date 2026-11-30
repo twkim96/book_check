@@ -1,6 +1,6 @@
 # 격리 정리 파이프라인 재설계
 
-> 상태: **부분 구현.** `queue`·`packet`, schema 20 테이블·migrator(backfill 포함), writer 연결, `assess`·`plan`·`apply`가 구현됐다. 운영 DB 변환은 아직 하지 않았다. `recall`·`sweep`과 review_routing 호환은 미구현이다. 변환 절차는 [상태 유지보수](../operations/state-maintenance.md#schema-19--20-격리-정리-파이프라인)에 있다. 운영 주기와 오늘 사용할 절차는 [AI 직접 검토 운영](../operations/ai-review.md#운영-주기)에 있고, 이 문서는 그 절차를 받칠 DB 관계와 도구를 정의한다. 구현·인수 여부는 [TODO](../TODO.md#보류된-설계와-계측)에서 관리한다.
+> 상태: **부분 구현.** `queue`·`packet`, schema 20 테이블·migrator(backfill 포함), writer 연결, `assess`·`plan`·`apply`가 구현됐다. 운영 DB는 2026-12-01 schema 20으로 변환했다. `recall`·`sweep`과 review_routing 호환은 미구현이며 설계는 [3단계 sweep과 합본](stage3-sweep.md)에 있다. 변환 절차는 [상태 유지보수](../operations/state-maintenance.md#schema-19--20-격리-정리-파이프라인)에 있다. 운영 주기와 오늘 사용할 절차는 [AI 직접 검토 운영](../operations/ai-review.md#운영-주기)에 있고, 이 문서는 그 절차를 받칠 DB 관계와 도구를 정의한다. 구현·인수 여부는 [TODO](../TODO.md#보류된-설계와-계측)에서 관리한다.
 
 ## 왜 바꾸나
 

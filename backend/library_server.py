@@ -94,10 +94,11 @@ from library_work_management import (
 )
 from mutation_io import mutation_lock_for_roots
 from normalizer import should_exclude_dir, should_exclude_file
+from policy_manifest import RELEASE_VERSION
 from project_paths import FILE_INDEX, HOUSE_DIR, PROJECT_ROOT, STATE_DB, TEMP_DIR
 
 
-SERVER_VERSION = "1.5.4"
+SERVER_VERSION = RELEASE_VERSION
 
 
 def _is_loopback_host(value: str | None) -> bool:

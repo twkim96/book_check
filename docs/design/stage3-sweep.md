@@ -1,0 +1,117 @@
+# 3단계 정기 sweep과 합본 절차 (1.6.0 설계)
+
+> 상태: **부분 구현.** 버전 정립(1.6.0·`backend/policy_manifest.py`·normalizer 1.3.4)과 내용 지도 cache·보강(`backend/content_map.py`, 회귀 `public_tests/test_content_map.py`)이 구현됐다. sweep 이후는 미구현이다. 운영 주기는 [AI 직접 검토 운영](../operations/ai-review.md#운영-주기), 격리·판정 DB 관계는 [격리 정리 파이프라인](quarantine-review-pipeline.md), 합본의 원문 구간 규칙은 [중복 판정](../SPEC/duplicate-policy.md)과 [상보적 누락과 합본 후보](../operations/ai-review.md#상보적-누락과-합본-후보)가 기준이다. 진행은 [TODO](../TODO.md#보류된-설계와-계측)에서 관리한다.
+
+## 목표
+
+- `sweep`(3단계)과 `recall`(2단계 증분 회수)을 구현해 서재 전체 쌍의 관계를 한 번 정리하고, 그 결과를 다음 실행이 다시 읽지 않도록 정책 버전에 묶는다.
+- 첫 실행은 **강화 sweep**이다(2026-12-01 확정). 부족한 데이터를 먼저 채워 전체 후보를 회수하고, 패치 이전 판정·관계를 재사용하지 않고 다시 판정한다.
+- 상보적 누락(양쪽이 서로 없는 구간을 가진 같은 작품)의 합본을 일회성 감사 스크립트가 아니라 제품 명령으로 만든다.
+
+## 1. 버전 정립
+
+현재 버전이 흩어져 있어(서버 1.5.4, auditor 1.5.5, 쌍 정책 `1.5.5-copy-selection-v2`, normalizer 1.3.3, 정리 정책 `quarantine-cleanup-1.0`) batch가 어떤 기준으로 판정했는지 한 값으로 대조할 수 없다.
+
+- 릴리스를 **1.6.0**으로 올린다(`library_server.SERVER_VERSION`).
+- `backend/policy_manifest.py`가 판정에 영향을 주는 버전을 한 곳에 모은다: normalizer, fingerprint·fingerprint 정책, 쌍 정책·auditor, copy_selection, 본문 스케치, sweep 탐지 정책, AI 판정 정책. canonical JSON의 SHA가 **정책 묶음 ID**다.
+- `review_batches.scope_json`과 `recall_watermarks.detection_policy_version`에 정책 묶음 ID를 남긴다. 탐지 정책이 바뀌면 watermark가 맞지 않아 full sweep이 필요하다는 신호가 된다.
+- AI 판정 재사용 키는 기존대로 양쪽 raw SHA와 판정 정책 주 버전이다. 1.6.0 sweep의 판정 정책은 `sweep-1.0`, 2단계 정리 정책은 `quarantine-cleanup-1.0`을 유지한다.
+- 감사 수정으로 좌표 규칙이 바뀌었으므로 normalizer를 **1.3.4**로 올린다. 운영 사본 대조에서 영향은 활성 파일 15건의 부·권 좌표뿐이고 다음 스캔이 다시 쓴다.
+
+## 2. 데이터 보강 (강화 sweep의 선행 단계)
+
+2026-12-01 운영 사본 기준으로 부족한 것:
+
+| 부족분 | 규모 | 보강 |
+| --- | --- | --- |
+| 제목 독립 본문 스케치 | TXT 16,135개 중 82개만 보유, EPUB 0개 | 전체 TXT와 EPUB의 내용 지도를 계산해 저장(아래) |
+| 현재 fingerprint 없는 활성 house 파일 | 139개 | 기존 감사 경로로 fingerprint 생성 |
+| 미처분 격리의 기계 근거 없음 | 18건(`missing`) | `queue --compute`의 copy_selection 재계산을 sweep 근거로 사용(불변 근거 행은 그대로) |
+
+### 내용 지도 (content map, 2026-12-01 결정)
+
+무거운 전체 읽기를 다시 하지 않도록, 한 번 읽을 때 64개 스케치만이 아니라 본문 전체의 **내용 지도**를 남긴다. 이후 정책(일치율 기준·누락 판단·합본 후보)이 바뀌어도 지도에서 다시 계산하고, 파일은 경계 사례와 실제 합본 때만 다시 읽는다.
+
+- **청크.** TXT는 기존 정규화(엄격 디코딩 → NFC → 공백 제거, `normalized_sha256`과 같은 흐름), EPUB은 기존 spine 순서 visible text(`inspect_epub_spine_text`의 정규화)를 쓴다. 문장 끝 문자 위치 중 앞 32자의 해시가 조건을 만족하는 곳에서 자르는 **내용 기준 청크**(경계 조건 1/24, 최소 128자, 최대 4,096자)로 나눈다. 2026-12-01 실제 표본 75개(TXT 60·EPUB 15, 약 290MB, 정규화 6,240만 자) 실측: 평균 청크 약 510자, 4개 프로세스로 3초, 실패 0건, cache 2.0MB(표본 역색인 15,095행). 전체(TXT 정규화 약 187억 자)는 cache 약 0.6~0.8GB로 추정한다. 경계 조건 1/12에서는 평균 약 320자, cache가 약 1.5배였다. 삽입·삭제가 있어도 그 주변 청크만 바뀐다. TXT와 EPUB이 같은 규칙이라 형식이 달라도 같은 본문이면 같은 청크가 나온다.
+- **저장 위치.** 상태 DB가 아니라 `.dedup_state/content_maps.sqlite3`의 **내용 주소 cache**에 둔다. 키는 raw SHA와 지도 버전이라 파일 이동·이름 변경과 무관하게 유효하고, 상태 DB schema 변환이 필요 없다. 불변 증거가 아니므로 지워도 다시 만들 수 있다(다시 읽는 비용만 든다).
+  - `maps`: raw SHA, 지도 버전, 형식, 상태, 인코딩, 정규화 SHA·길이, 청크 수, 청크 목록(64비트 해시와 길이의 압축 blob)
+  - `postings`: 해시가 8로 나눠떨어지는 표본 청크의 역색인(제목 독립 후보 회수용). 많은 파일에 나오는 청크(공통 문구)는 조회 때 제외한다.
+  - `failures`, `runs`: 실패 사유와 보강 실행 기록(재개·보고용)
+  - `file_identities`: fingerprint가 없는 파일의 (dev, inode, 크기, mtime) → raw SHA. 재개 때 다시 읽지 않기 위한 것이며 경로는 저장하지 않는다.
+- **쓰임.** 후보 회수(표본 청크 공유), 양방향 coverage와 순서(청크 위치), 상보적 누락(양쪽에 상대에 없는 연속 청크 구간), 합본 후보의 구간 위치, 단독 파일 오표제를 지도만으로 계산한다. 이 값은 후보와 분류 근거이며, 자동 처분의 동일성 증명은 기존 95% ordered-body 규칙(파일 재읽기)을 그대로 쓴다.
+- **보강 실행.** 활성 house 파일마다 현재 지도 버전의 지도가 없으면 읽는다. 읽기 전후 identity가 같고 계산한 raw SHA가 fingerprint 기록과 같을 때만 저장한다(fingerprint가 없는 파일은 계산한 SHA로 저장). 정규화 SHA가 fingerprint와 다르면 실패로 남긴다. 상태 DB에는 쓰지 않는다. 재개 가능하고 파일 단위 병렬로 실행하며, 실패·예산 종료는 미검사로 보고한다. TXT 약 60GB(정규화 약 187억 자), EPUB 약 28GB를 한 번 읽는다.
+- **명령.** `content_map.py backfill [--workers N] [--limit N] [--paths-file F] [--max-read-bytes N] [--retry-failed]`, `content_map.py coverage`(파일을 읽지 않는 적용 범위 보고). 상태 DB는 `mode=ro`로 한 번 읽는다. 동시 실행은 cache 옆 lock 파일로 막는다.
+- 이 cache는 기존 `content_recall` 스케치를 대체한다. auditor의 run-local 스케치는 지도가 있으면 지도에서 후보를 얻도록 바꾼다.
+
+## 3. `sweep` (읽기 전용 후보·분류)
+
+`quarantine_review.py sweep`. 출력은 `periodic_sweep` batch의 inventory이며 DB를 바꾸지 않는다.
+
+- **후보 회수**(합집합, 쌍마다 출처를 남김):
+  1. 기존 auditor의 제목·core·좌표·alias 후보(서재 전체)
+  2. 내용 지도 표본 청크의 제목 독립 후보(TXT·EPUB 전체)
+  3. 단독 파일의 오표제 후보(지도는 다른 core와 맞고 제목 후보가 없는 파일)
+  4. AI 판정이 없는 `user_approved_discard` 폴더 근거 `cleared` 격리 23건(`quarantine_op`, 결정 사항 5)
+  5. 강화: 패치 이전 decision 46건과 legacy 판정 383행이 걸린 쌍(재사용하지 않고 다시 판정)
+- **제외**: 1.6.0 이후의 유효한 `file_pair` 판정(양쪽 SHA·판정 정책 주 버전 일치), 패치 이후 사람 decision이 걸린 쌍(결정 사항 6). 보호·대표·판본은 제외 조건이 아니라 실행 조건이다.
+- **기계 분류**: 먼저 내용 지도로 양방향 coverage·순서·상보적 누락을 계산하고, 자동 처분 후보만 양방향 copy_selection과 EPUB reading-payload 비교(파일 재읽기)로 확정한다.
+  - `auto_one_copy`: raw 동일, 정규화 동일, 양방향 95% 이상이고 copy_selection이 `policy_default`·`prefer_copy`이며 좌표·형식·보호 충돌이 없음
+  - `needs_ai`: 그 밖의 쌍과 사유(단방향, 상보적 누락 의심, 형식 차이, 관계 충돌, 오표제)
+  - `blocked`: 읽기 실패·identity 변경
+- 쌍이 같은 파일을 공유하면 연결 성분으로 묶어 AI가 성분 단위로 본다. 성분 안의 모든 쌍에 사람 보존 판정 veto를 적용한다(house 정리의 `groups_compatible`과 같은 규칙).
+- `packet --pair A,B`는 2단계 packet과 같은 형식의 차이 구간 발췌를 낸다.
+
+## 4. 판정 기록과 실행 (`assess`·`plan`·`apply`의 `file_pair` 확장)
+
+- `assess`는 `subject_kind=file_pair` 판정을 받는다. 입력은 sweep inventory SHA와 양쪽 현재 raw SHA. 판정 종류는 기존 8개를 그대로 쓴다.
+- 판정에서 실행으로:
+
+| 판정 | 실행 (batch 수량·plan SHA 1회 승인) |
+| --- | --- |
+| `one_copy_ok` | 선호하지 않는 쪽을 관리형 `user_quarantine`(keep = 선호 사본)으로 격리. item은 판정이 연결된 `cleared`로 생기고 영구 삭제는 다음 2단계에서 한다 |
+| `both_preserve_variant` | `same_work_distinct_variant` 관계 저장(`actor=user_approval`) |
+| `distinct_work` | `distinct_work` 관계 저장 |
+| `merge_needed` | 5장의 합본 절차 |
+| `foreign_insert` | 혼입 구간 분리 보류 목록(원문 그대로 분리, 별도 입고) |
+| `keep_direction_wrong` | file_pair에서는 쓰지 않는다(`one_copy_ok`의 선호 사본으로 표현) |
+| `technical_unresolved`·`human_needed` | 사람 검토 목록. 처분하지 않음 |
+
+- 패치 이전 관계를 뒤집는 판정은 `apply_decision`의 supersede로 같은 batch 승인에 포함한다(결정 사항 6).
+- 격리 대상이 보호·대표·managed 판본이면 기존 관리형 미리보기가 거부하므로 계획 단계에서 `preview:` 사유로 차단한다.
+
+## 5. 합본 절차 (`merge`)
+
+2026-11-16 감사의 일회성 스크립트(후보 생성·검증·입고)를 `backend/merge_candidates.py`와 `quarantine_review.py merge-*` 명령으로 옮긴다. TXT만 지원하고 EPUB 합본은 보류(사람 검토)한다.
+
+1. **구간 선택(AI)**: `packet`의 차이 구간을 읽고 기준본과 삽입 구간을 고른다. 입력은 원본 file ID·현재 raw SHA·인코딩, 원문 half-open 문자 좌표, 앞뒤 anchor, 선택 이유다. 연결 문장 생성·의역·요약은 받지 않는다.
+2. **후보 생성(결정적)**: `merge-build`가 manifest만으로 후보 바이트를 만든다. 공백·줄바꿈도 원문 구간에서 가져온다.
+3. **검증(결정적)**: 기준본이 정확히 재구성되는지, 삽입 구간마다 원본 바이트와 같은지, 기준본의 종결부가 그대로인지, 중복 삽입이 없는지 확인한다. 각 원본의 본문 전체가 합본에 순서대로 포함되는지 coverage를 계산한다. 반복·재배치로 설명되는 차이는 후보로 만들지 않는다.
+4. **AI 합류 검토**: 회차 경계·중간과 마지막 회차·외전·작품 경계를 읽고 `merge_needed` 판정(후보 SHA 포함)을 `assess`로 기록한다.
+5. **반영(관리형)**: 후보를 root lock·backup·actual-run manifest 아래 `house_ingest`로 기준본 폴더에 `[복구합본]` 이름으로 입고한다. coverage가 증명된 원본은 **둘 다** 합본을 keep으로 `user_quarantine`한다(2026-12-01 기본값). 증명되지 않은 원본과 보호·대표·managed 판본은 남기고 사유를 기록한다.
+6. **완료 검증**: house의 합본을 manifest로 다시 구성해 바이트·SHA를 대조하고 Doctor·미완료 작업·index를 확인한다.
+
+## 6. watermark와 `recall`
+
+- 강화 sweep batch가 끝나면 `recall_watermarks`에 `full_sweep`(정책 묶음 ID, 마지막 batch, 그 시점 최대 `house_ingest` operation ID)을 기록한다.
+- `recall --since-watermark`(2단계 기본): watermark 이후 입고 파일 × 서재의 스케치 후보 중 1단계가 후보로 만들지 않았고 유효한 판정·관계가 없는 쌍을 낸다. 끝나면 `incremental_recall` watermark를 올린다.
+
+## 구현 순서와 인수
+
+1. 버전 정립(1.6.0, 정책 묶음, normalizer 1.3.4)
+2. 내용 지도 cache와 보강 일괄 작업(TXT·EPUB)
+3. `sweep`·`packet --pair`
+4. `assess`·`plan`·`apply`의 `file_pair` 확장
+5. `merge-build`·`merge-verify`와 반영 경로(이전 감사의 합본 반례를 회귀에 포함)
+6. watermark·`recall`
+7. **외부 리뷰**(아래) → 지적 반영
+8. 소량 표본으로 운영 사본 리허설 → 전체 지도 보강 → 강화 sweep → AI 판정 → 승인 → 실행 → 2단계 정리
+
+## 외부 리뷰 관문
+
+실데이터에 대한 무거운 작업(전체 지도 보강, 강화 sweep, 실행) 전에 외부 리뷰를 한 번 받는다(2026-12-01 사용자 요구). 리뷰는 결함과 함께 **데이터 구조의 효율**을 본다. 강화 sweep 뒤에는 같은 전체 읽기를 다시 하지 않는 것이 목표이므로 다음을 묻는다.
+
+- 내용 지도의 청크 규칙·버전 키가 앞으로의 정책 변경(일치율 기준, 누락·합본 판단, 형식 간 비교)을 재읽기 없이 감당하는가. 무엇을 더 저장해야 다음 전체 읽기를 피할 수 있는가(예: 회차 표지 위치, 원문 좌표 역매핑 anchor, EPUB 자산 SHA).
+- cache와 상태 DB의 분리, 표본 역색인의 회수율, 저장 크기와 조회 비용.
+- 판정 재사용 키와 정책 묶음 ID가 다음 sweep을 증분으로 만들기에 충분한가.
+
+인수 기준: 같은 정책·SHA의 판정이 재사용되고 한쪽 SHA가 바뀌면 다시 판정된다. 패치 이후 사람 판정은 sweep이 번복하지 못한다. 합본은 manifest만으로 바이트가 재현되고, 원본은 coverage 증명이 있을 때만 격리된다. 보고에 후보 출처별 수, 기계 분류 수, AI가 읽은 쌍·문자 수, 판정별 수, 실행·보류 수를 남긴다.
