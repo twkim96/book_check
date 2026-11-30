@@ -882,6 +882,19 @@ def units_comparable(unit_a, unit_b):
     return unit_a == unit_b
 
 
+def _has_several_volume_tokens(filename):
+    base, _, _ = _mask_title_literals(materialize_structure_hints(_without_extension(filename)))
+    base = re.sub(r"\[.*?\]|\(.*?\)|【.*?】|\{.*?\}", " ", _strip_leading_post_status(base))
+    base = re.sub(r"@[^\s]+", " ", base)
+    number = r"\d+(?:\.\d+)?"
+    masked = re.sub(rf"{number}\s*권\s*[~\-]\s*{number}\s*권", " ", base)
+    masked = re.sub(rf"{number}\s*[~\-]\s*{number}\s*권", " ", masked)
+    return len(re.findall(
+        rf"(?<![\d.])({number})\s*권(?:(?![가-힣])|(?=완결|완(?![가-힣])|합완|합본|외전|외(?![가-힣])|까지))",
+        masked,
+    )) > 1
+
+
 def extract_volume_number(filename):
     """권별/부별 분리 파일의 시리즈 좌표를 반환한다.
 
@@ -926,7 +939,10 @@ def extract_volume_number(filename):
     masked = re.sub(rf"{number}\s*권\s*[~\-]\s*{number}\s*권", " ", base)
     masked = re.sub(rf"{number}\s*[~\-]\s*{number}\s*권", " ", masked)
     # `3권력자`처럼 권 뒤에 낱말이 이어지면 권 좌표가 아니다(`권완`·`권합`·`권외`·`권까지`는 메타).
-    match_vol = re.search(rf"(?<![\d.])({number})\s*권(?:(?![가-힣])|(?=완결|완(?![가-힣])|합완|합본|외전|외(?![가-힣])|까지))", masked)
+    volume_tokens = list(re.finditer(rf"(?<![\d.])({number})\s*권(?:(?![가-힣])|(?=완결|완(?![가-힣])|합완|합본|외전|외(?![가-힣])|까지))", masked))
+    # Several single-volume tokens (`04.5권 05권`) name no one volume: the
+    # same fail-closed rule as the DB coordinate (volume_policy).
+    match_vol = volume_tokens[0] if len(volume_tokens) == 1 else None
     volume = None
     if match_vol:
         raw_volume = match_vol.group(1)
@@ -1118,6 +1134,9 @@ def analyze_name(name):
     core_name = strip_pass_marker(strip_disambig_marker(normalized_name))
     _, ext = _split_supported_extension(core_name)
     episode_span, span_ambiguous = _select_episode_span(core_name)
+    if _has_several_volume_tokens(core_name):
+        # No single coordinate: never report a held range for it either.
+        span_ambiguous = True
     volume_number = extract_volume_number(core_name)
     return {
         "name": normalized_name,

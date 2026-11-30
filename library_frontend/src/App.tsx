@@ -954,6 +954,7 @@ const volumeBlockerLabels: Record<string, string> = {
   at_least_two_files_required: "두 파일 이상 필요",
   unknown_selected_file: "현재 그룹에 없는 파일 선택",
   target_filename_collision: "목적 폴더 파일명 충돌",
+  target_path_registered: "목적지 경로를 다른 파일 이력이 사용 중",
   target_folder_invalid: "목적 폴더 경로가 안전하지 않음",
   source_missing_or_not_regular: "원본 파일 누락 또는 링크",
   source_identity_stale: "원본 파일 상태 변경",

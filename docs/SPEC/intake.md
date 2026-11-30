@@ -29,7 +29,7 @@ manifest는 canonical `actual-UUID`/claim UUID를 사용해 고정된 관리 디
 
 ## 디렉터리·unpack·최근 입고
 
-디렉터리 입고는 사전 no-follow inventory의 상대 경로·identity·SHA·목적지를 `directory_house_ingest` group에 기록하고 자식 입고 operation을 연결한다. 재실행은 이전 group이 committed한 destination과 DB 경로가 그대로인 파일만 재사용한다. 새로 추가·변경된 입력, 변조된 destination, symlink는 자동 합치지 않는다. 빈 하위 shell은 도서 의미 데이터로 복제하지 않고 모든 승인 파일이 처리된 뒤 정리한다. OS가 폴더마다 만드는 메타데이터 파일(`.DS_Store`, `._*`, `Thumbs.db`, `desktop.ini`, `Icon\r`, `.localized`)은 inventory·등록·이동 대상이 아니며, group이 committed된 뒤 원본 폴더에서 지운다(Finder가 다시 쓰면 등록 파일의 identity가 바뀌어 Doctor가 막히기 때문이다). 표지 이미지 같은 그 밖의 부속 파일은 계속 함께 등록·이동한다.
+디렉터리 입고는 사전 no-follow inventory의 상대 경로·identity·SHA·목적지를 `directory_house_ingest` group에 기록하고 자식 입고 operation을 연결한다. 재실행은 이전 group이 committed한 destination과 DB 경로가 그대로인 파일만 재사용한다. 새로 추가·변경된 입력, 변조된 destination, symlink는 자동 합치지 않는다. 빈 하위 shell은 도서 의미 데이터로 복제하지 않고 모든 승인 파일이 처리된 뒤 정리한다. OS가 폴더마다 만드는 메타데이터 파일(`.DS_Store`, `._*`, `Thumbs.db`, `desktop.ini`, `Icon\r`, `.localized`)은 inventory·등록·이동 대상이 아니며, group이 committed된 뒤 원본 폴더에서 지운다(Finder가 다시 쓰면 등록 파일의 identity가 바뀌어 Doctor가 막히기 때문이다). 표지 이미지 같은 그 밖의 부속 파일은 계속 함께 등록·이동한다. OS 메타데이터만 남은 폴더는 빈 폴더로 정리하고, commit 뒤 정리는 group이 기록한 원본 폴더 identity가 그대로일 때만 한다. 제목 교정 충돌 보관함(`title_cleanup_collision_N`)은 지원 도서를 풀어 입고하되, 그 밖의 파일이 남아 있으면 폐기하지 않고 폴더째 보존(`kept_non_book_files`, 검토 필요)한다. 하드 링크를 쓸 수 없는 볼륨에서는 커널의 원자적 no-replace rename(macOS `RENAME_EXCL`, Linux `RENAME_NOREPLACE`)으로만 게시하고, 그것도 없으면 실패한다.
 
 `txt_temp/unpack`과 legacy `___*`는 포장 폴더를 유지하지 않고 지원 도서를 개별 입고한다. 지원 파일이 모두 이동·격리되고 symlink와 inventory 검증을 통과한 wrapper의 비지원 JPG·ZIP 등은 영구 폐기한다. 복구용 quarantine은 만들지 않는다. 관찰 뒤 들어온 항목은 지우지 않으며, 부분 실패 시 이미 삭제한 건수·byte와 오류를 기록한다. 재사용할 `unpack` 루트는 유지한다.
 

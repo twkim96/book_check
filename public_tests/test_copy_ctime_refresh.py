@@ -166,3 +166,28 @@ def test_an_interrupt_right_after_the_final_link_leaves_no_copy_behind(tmp_path,
     assert list(destination.parent.iterdir()) == []
     assert source.read_bytes() == b"book bytes"
     assert real_publish is not None
+
+
+def test_without_hard_links_publication_still_never_replaces_a_file(tmp_path, monkeypatch):
+    import errno
+
+    import pytest
+
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"book bytes")
+
+    def no_links(*args, **kwargs):
+        raise OSError(errno.EXDEV, "hard links unsupported")
+
+    monkeypatch.setattr(mutation_io.os, "link", no_links)
+    copied = mutation_io.copy_no_clobber(source, tmp_path / "out" / "book.txt")
+    assert (tmp_path / "out" / "book.txt").read_bytes() == b"book bytes"
+    assert copied.destination_evidence.sha256 == copied.source_evidence.sha256
+
+    other = tmp_path / "other.txt"
+    other.write_bytes(b"other")
+    taken = tmp_path / "taken.txt"
+    taken.write_bytes(b"someone else's file")
+    with pytest.raises(FileExistsError):
+        mutation_io.rename_exclusive(other, taken)
+    assert taken.read_bytes() == b"someone else's file"

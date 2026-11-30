@@ -244,9 +244,18 @@ def _validate_purge_candidate(conn, row):
         source_owned = (
             revalidation["source_path"] == str(quarantine)
             and revalidation["file_id"] == row["file_id"]
-            # Same custody rule as quarantine_custody_matches: an APFS remount
-            # may change only st_dev of the inactive quarantine copy; inode,
+            # Same custody rule as quarantine_custody_matches: st_dev may
+            # differ only when the whole quarantine volume (its folder and the
+            # run's temp root) moved to the current device together; inode,
             # size, mtime and SHA-256 stay strict.
+            and (
+                revalidation["source_dev"] == quarantine_evidence.dev
+                or decision_store._device_only_drift_ok(
+                    conn,
+                    conn.execute("SELECT * FROM operations WHERE operation_id = ?",
+                                 (row["operation_id"],)).fetchone(),
+                    quarantine_evidence, compare_file_snapshot=False)
+            )
             and revalidation["source_ino"] == quarantine_evidence.ino
             and revalidation["expected_size"] == quarantine_evidence.size
             and revalidation["expected_mtime_ns"] == quarantine_evidence.mtime_ns
@@ -405,6 +414,13 @@ def _validate_purge_candidate(conn, row):
             )
             if expected_keep != actual_keep:
                 raise RuntimeError("user purge keep snapshot is stale")
+            if (
+                keep["expected_raw_sha256"]
+                and keep_evidence.sha256 != keep["expected_raw_sha256"]
+            ):
+                # Same inode/size/mtime is not proof of the same bytes: compare
+                # the approved keep content whenever its SHA is recorded.
+                raise RuntimeError("user purge keep content changed after quarantine")
             if keep["current_fingerprint_id"] != row["expected_keep_fingerprint_id"]:
                 if (
                     not keep["expected_raw_sha256"]

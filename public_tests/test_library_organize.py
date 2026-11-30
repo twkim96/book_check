@@ -1030,3 +1030,28 @@ def test_a_failed_folder_quarantine_group_closes_its_items(tmp_path):
         ).fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def test_folder_quarantine_recovery_does_not_commit_a_missing_item(tmp_path):
+    from library_organize import recover_operation_group
+
+    state_db, house, temp, index, source, _, _ = _fixture(tmp_path)
+    folder = source.parent
+    plan = folder_quarantine_preview(
+        state_db, house_dir=house, temp_dir=temp, folder_path=str(folder)
+    )
+    result = apply_folder_quarantine(
+        state_db, house_dir=house, temp_dir=temp, index_path=index,
+        folder_path=str(folder), confirm_count=plan["item_count"],
+        confirm_plan_sha256=plan["plan_sha256"],
+    )
+    (Path(result["destination_path"]) / source.name).unlink()   # lost while interrupted
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with decision_store.transaction(conn):
+            conn.execute("UPDATE operation_groups SET state = 'db_done' WHERE group_id = ?",
+                         (result["group_id"],))
+            conn.execute("UPDATE operations SET state = 'db_done' WHERE action = 'user_quarantine'")
+        assert recover_operation_group(conn, result["group_id"]) == "failed"
+    finally:
+        conn.close()

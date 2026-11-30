@@ -565,7 +565,8 @@ def test_a_fresh_full_scan_validates_for_part_and_numbered_side_story_files(tmp_
     house = tmp_path / "house"
     folder = house / "ㅈ"
     folder.mkdir(parents=True)
-    for name in ("작품A 2부.txt", "작품A 1부 1-6권 완.txt", "작품B 2부작.epub", "작품C 외전 1 (작가).epub"):
+    for name in ("작품A 2부.txt", "작품A 1부 1-6권 완.txt", "작품B 2부작.epub", "작품C 외전 1 (작가).epub",
+                 "작품D 04.5권 05권 (작가).epub", "[[5권]] 1권.epub"):
         (folder / name).write_text("본문", encoding="utf-8")
     state_db = tmp_path / ".dedup_state" / "dedup_decisions.sqlite3"
     decision_store.initialize_state_db(state_db).close()

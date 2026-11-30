@@ -268,3 +268,25 @@ def test_activation_failure_before_claim_releases_the_one_time_approval(tmp_path
         decision_store.issue_actual_run_token(conn, str(backup), house_dir=house, temp_dir=temp)
     finally:
         conn.close()
+
+
+def test_a_stale_receipt_never_cancels_a_newer_approval(tmp_path):
+    import pytest
+
+    state_db, house, temp, backup, old_run, receipt = _approved_run(tmp_path, prevalidated=True)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        decision_store.disable_actual_run(conn)   # run A is withdrawn ...
+        new_run = decision_store.issue_actual_run_token(   # ... and run B approved
+            conn, str(backup), house_dir=house, temp_dir=temp)
+    finally:
+        conn.close()
+    with pytest.raises(RuntimeError):
+        decision_store.prepare_actual_run(state_db, house, temp, preflight_receipt=receipt)
+    conn = decision_store.connect_state_db_readonly(state_db)
+    try:
+        assert conn.execute(
+            "SELECT state FROM actual_runs WHERE run_id = ?", (new_run,)
+        ).fetchone()[0] == "approved"
+    finally:
+        conn.close()

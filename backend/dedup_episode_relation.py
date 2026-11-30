@@ -358,6 +358,15 @@ def classify_dedup_coordinate_relation(
     Equal totals, side-story redistribution, and episode/volume editions leave
     keep selection to the existing ``choose_keep`` policy.
     """
+    from volume_policy import coordinate_fields_from_name
+
+    left_part = coordinate_fields_from_name(left_name).get("part_num")
+    right_part = coordinate_fields_from_name(right_name).get("part_num")
+    if left_part is not None and right_part is not None and left_part != right_part:
+        # 1부 vs 2부: different parts, whatever the episode numbers say
+        # (also for the special season/aggregate notations below).
+        return None
+
     special = _special_coordinate_profiles(left_name, right_name)
     if special is not None:
         mode, left, right = special
@@ -374,21 +383,18 @@ def classify_dedup_coordinate_relation(
             return DedupCoordinateRelation(mode, None, left, right)
         preferred = "left" if left.total_count > right.total_count else "right"
         wider, narrower = (left, right) if preferred == "left" else (right, left)
-        if not _ranges_cover(wider.side_ranges, narrower.side_ranges):
-            # The narrower file declares side stories the wider one lacks.
+        if (
+            wider.primary_end < narrower.primary_end
+            or not _ranges_cover(wider.side_ranges, narrower.side_ranges)
+        ):
+            # The "wider" file lacks main episodes or side stories the other
+            # declares: no direction.
             return None
         return DedupCoordinateRelation(mode, preferred, left, right)
 
     left = episode_profile(left_name, span_ambiguous=left_span_ambiguous)
     right = episode_profile(right_name, span_ambiguous=right_span_ambiguous)
     if left is None or right is None:
-        return None
-    from volume_policy import coordinate_fields_from_name
-
-    left_part = coordinate_fields_from_name(left_name).get("part_num")
-    right_part = coordinate_fields_from_name(right_name).get("part_num")
-    if left_part is not None and right_part is not None and left_part != right_part:
-        # 1부 vs 2부: different parts, whatever the episode numbers say.
         return None
 
     if left.unit != right.unit:

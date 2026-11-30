@@ -341,3 +341,83 @@ def test_folder_intake_leaves_os_metadata_files_out_of_the_library(tmp_path):
         conn.close()
     assert sorted(p.name for p in Path(destination).iterdir()) == ["cover.jpg", "폴더 작품 1권.epub"]
     assert list(source.iterdir()) == []   # same as before: only the emptied folder remains
+
+
+def test_a_folder_holding_only_os_metadata_is_an_empty_folder(tmp_path):
+    script_dir = tmp_path / "project"
+    state_db = tmp_path / "state" / "state.sqlite3"
+    house = tmp_path / "house"
+    temp = tmp_path / "temp"
+    for path in (script_dir / "extension", house, temp):
+        path.mkdir(parents=True)
+    leftover = temp / "다 옮긴 폴더"
+    leftover.mkdir()
+    (leftover / ".DS_Store").write_bytes(b"finder")
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        backup = decision_store.backup_state_db(conn, state_db.parent / "backups" / "b.sqlite3")
+        decision_store.issue_actual_run_token(conn, str(backup), house_dir=house, temp_dir=temp)
+    finally:
+        conn.close()
+
+    result = folderling._process_items_with_lock_held(
+        str(temp), str(house), str(script_dir), state_db_path=str(state_db)
+    )
+
+    assert result["failure_count"] == 0
+    assert not leftover.exists()
+
+
+def test_metadata_cleanup_touches_only_the_recorded_source_folder(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    recorded = os.lstat(source)
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "._keep").write_bytes(b"x")
+    source.rmdir()
+    source.symlink_to(other)   # the source path now leads somewhere else
+    assert folderling._remove_os_metadata_files(str(source), (recorded.st_dev, recorded.st_ino)) == []
+    assert (other / "._keep").exists()
+
+
+def test_index_deployment_recovery_finishes_only_its_authorized_generation(tmp_path):
+    from scanner import INDEX_GENERATION_FILENAME
+
+    house = tmp_path / "house"
+    (house / "ㅂ").mkdir(parents=True)
+    (house / "ㅂ" / "배포 작품 1-3.txt").write_text("배포 본문", encoding="utf-8")
+    state_db = tmp_path / "state.sqlite3"
+    decision_store.initialize_state_db(state_db).close()
+    base = tmp_path / "project"
+    base.mkdir()
+    file_list, file_index = base / "file_list.json", base / "file_index.json"
+    house_index = house / "file_index.json"
+    extension_index = base / "extension" / "file_index.json"
+    extension_index.parent.mkdir()
+    house_index.write_text("{}", encoding="utf-8")
+    extension_index.write_text("{}", encoding="utf-8")
+    assert generate_file_list([str(house)], str(file_list), str(file_index), state_db_path=str(state_db))
+    paths = [file_list, file_index, base / INDEX_GENERATION_FILENAME, house_index, extension_index]
+    snapshot = folderling._capture_index_deployment([str(path) for path in paths], str(base))
+    folderling._authorize_index_deployment(snapshot, {str(file_index): "0" * 64})   # some other generation
+    outcomes = folderling.recover_pending_index_deployments(
+        str(base), file_list_path=str(file_list), file_index_path=str(file_index),
+        house_index_path=str(house_index), extension_index_path=str(extension_index),
+    )
+    assert [outcome["status"] for outcome in outcomes] == ["needs_review"]
+    assert house_index.read_text(encoding="utf-8") == "{}"
+
+
+def test_a_collision_holder_name_never_discards_a_persons_files(tmp_path):
+    temp = tmp_path / "temp"
+    holder = temp / "title_cleanup_collision_1"
+    holder.mkdir(parents=True)
+    (holder / "표지.jpg").write_bytes(b"cover")
+    (holder / "메모.hwp").write_bytes(b"note")
+    (holder / ".DS_Store").write_bytes(b"finder")
+
+    [result] = cleanup_unpack_sources(str(temp))
+
+    assert result["status"] == "kept_non_book_files"
+    assert (holder / "표지.jpg").exists() and (holder / "메모.hwp").exists()

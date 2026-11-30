@@ -630,3 +630,70 @@ def test_a_decoded_leading_dot_never_hides_an_intake_file():
     from normalizer import normalize_filename
 
     assert normalize_filename("%2E작품 1-3.txt") == "작품 1-3.txt"
+
+
+def test_schema_validation_sees_table_level_unique_constraints(tmp_path):
+    import sqlite3
+
+    import state_repository
+    from state_schema import SCHEMA_SQL
+
+    good = tmp_path / "good.sqlite3"
+    decision_store.initialize_state_db(good).close()
+    conn = sqlite3.connect(str(good))
+    try:
+        state_repository.validate_schema(conn)   # the fresh schema passes
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        settings = conn.execute("SELECT key, value FROM settings").fetchall()
+    finally:
+        conn.close()
+
+    old = "    canonical_path TEXT NOT NULL UNIQUE,"
+    assert SCHEMA_SQL.count(old) >= 1
+    broken_sql = SCHEMA_SQL.replace(old, "    canonical_path TEXT NOT NULL,", 1)
+    broken = sqlite3.connect(str(tmp_path / "broken.sqlite3"))
+    try:
+        broken.executescript(broken_sql)
+        broken.executemany("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", settings)
+        broken.execute(f"PRAGMA user_version = {version}")
+        broken.commit()
+        with pytest.raises(RuntimeError, match="unique"):
+            state_repository.validate_schema(broken)
+    finally:
+        broken.close()
+
+
+def test_a_payload_journal_from_before_epoch_names_still_validates(tmp_path):
+    import migrate_fingerprint_payloads as migrator
+
+    state_db = tmp_path / "state.sqlite3"
+    migration_id = "a" * 32
+    legacy_backup, report = migrator._artifact_paths(state_db, migration_id, 1)
+    journal = {
+        "kind": "fingerprint_payload_migration_journal",
+        "state_db": str(state_db),
+        "target_version": migrator.TARGET_VERSION,
+        "target_schema": decision_store.SCHEMA_VERSION,
+        "phase": next(iter(migrator._PHASES)),
+        "migration_id": migration_id,
+        "writer_epoch": 2,                       # retried once by the old writer
+        "backup_path": str(legacy_backup),       # ... which kept the epoch-1 name
+        "backup_partial_path": str(legacy_backup) + ".partial",
+        "report_path": str(report),
+    }
+    migrator._validate_journal_identity(journal, state_db)
+    journal["backup_path"] = str(tmp_path / "elsewhere.sqlite3")
+    journal["backup_partial_path"] = journal["backup_path"] + ".partial"
+    with pytest.raises(RuntimeError, match="backup path"):
+        migrator._validate_journal_identity(journal, state_db)
+
+
+def test_several_volume_tokens_name_no_volume_anywhere():
+    from normalizer import analyze_name
+    from volume_policy import coordinate_fields_from_name
+
+    info = analyze_name("작품명 04.5권 05권 (작가).epub")
+    assert (info["volume_number"], info["effective_max"], info["span_ambiguous"]) == (None, 0, True)
+    # A title literal's `5권` is title text, not a second volume token.
+    literal = coordinate_fields_from_name("[[5권]] 1권.epub")
+    assert (literal["coordinate_kind"], literal["volume_num"], literal["span_ambiguous"]) == ("volume", 1, 0)

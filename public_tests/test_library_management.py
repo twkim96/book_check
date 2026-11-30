@@ -619,6 +619,18 @@ def test_user_approved_revalidation_binds_old_quarantine_to_current_keep(tmp_pat
     drifted = purge_preview(state_db, operation_ids=[quarantined["operation_id"]])
     assert drifted["apply_available"] is True, drifted
 
+    # Without the volume-wide proof (the DB row no longer owns this quarantine
+    # path) a device difference is not excused.
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with decision_store.transaction(conn):
+            conn.execute("UPDATE files SET canonical_path = canonical_path || '.moved' WHERE file_id = ?",
+                         (ids[0],))
+    finally:
+        conn.close()
+    unowned = purge_preview(state_db, operation_ids=[quarantined["operation_id"]])
+    assert unowned["apply_available"] is False
+
 
 def test_interrupted_restore_rolls_bytes_back_to_quarantine(tmp_path, monkeypatch):
     state_db, house, temp, index, paths, ids = _fixture(tmp_path)
@@ -899,3 +911,24 @@ def test_quarantine_preview_counts_a_queue_member_of_the_variant(tmp_path):
     plan = quarantine_preview(state_db, temp_dir=temp, source_file_id=ids[0])
     assert not plan["apply_available"]
     assert "variant_has_no_managed_replacement" in plan["blocked_reasons"]
+
+
+def test_purge_refuses_a_keep_whose_bytes_changed_under_the_same_identity(tmp_path):
+    import os
+
+    state_db, house, temp, index, paths, ids = _fixture(tmp_path)
+    plan = quarantine_preview(state_db, temp_dir=temp, source_file_id=ids[0], keep_file_id=ids[1])
+    quarantined = apply_quarantine(
+        state_db, house_dir=house, temp_dir=temp, index_path=index,
+        source_file_id=ids[0], keep_file_id=ids[1],
+        confirm_count=1, confirm_plan_sha256=plan["plan_sha256"],
+    )
+    keep = paths[1]
+    before = keep.stat()
+    data = bytearray(keep.read_bytes())
+    data[0] = (data[0] + 1) % 256          # same length, different bytes
+    with open(keep, "r+b") as stream:      # same inode
+        stream.write(bytes(data))
+    os.utime(keep, ns=(before.st_atime_ns, before.st_mtime_ns))
+    purge = purge_preview(state_db, operation_ids=[quarantined["operation_id"]])
+    assert purge["apply_available"] is False

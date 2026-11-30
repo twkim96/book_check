@@ -75,6 +75,8 @@ CASES = [
     "작품 1부완벽 1-20.txt",
     "작품 3권합의.epub",
     "작품 1부작용 1-30.txt",
+    "작품명 04.5권 05권 (작가).epub",
+    "[[5권]] 1권.epub",
 ]
 
 READABLE_EXPECTATIONS = {

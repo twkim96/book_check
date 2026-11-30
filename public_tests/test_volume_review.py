@@ -679,3 +679,27 @@ def test_volume_listing_search_filter_and_cursor(tmp_path):
     )
     assert len(second["items"]) == 1
     assert second["items"][0]["case_id"] != result["items"][0]["case_id"]
+
+
+def test_volume_preview_blocks_a_destination_an_inactive_row_still_owns(tmp_path):
+    state_db, house = _fixture(tmp_path)
+    [case] = list_volume_cases(
+        state_db, house_dir=house, search="우주 도서", classification="auto_ready", limit=10,
+    )["items"]
+    owned = house / "ㅇ" / "우주 도서 전권" / "우주 도서 1권.txt"
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with decision_store.transaction(conn):   # an old, inactive row of that path
+            conn.execute(
+                "INSERT INTO files(file_id, canonical_path, source, active, size, mtime_ns) "
+                "VALUES ('old-owner', ?, 'house', 0, 1, 1)",
+                (decision_store.canonicalize_path(owned),),
+            )
+    finally:
+        conn.close()
+    preview = preview_volume_group(
+        state_db, house_dir=house, case_id=case["case_id"],
+        source_revision=case["source_revision"], target_folder_name="우주 도서 전권",
+    )
+    assert "target_path_registered" in preview["blocked_reasons"]
+    assert preview["apply_available"] is False

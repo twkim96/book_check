@@ -1655,6 +1655,39 @@ _LINK_UNSUPPORTED_ERRNOS = frozenset(
 )
 
 
+_AT_FDCWD = -2 if sys.platform == "darwin" else -100
+
+
+def rename_exclusive(source, destination, *, src_dir_fd=None, dst_dir_fd=None):
+    """rename() that fails instead of replacing an existing destination.
+
+    Uses the kernel's atomic no-replace rename (macOS RENAME_EXCL, Linux
+    RENAME_NOREPLACE). Where neither exists the call fails: a check-then-
+    rename could replace a file created in between by a writer outside the
+    roots lock (a sync tool, another process).
+    """
+    import ctypes
+    import ctypes.util
+
+    src_fd = _AT_FDCWD if src_dir_fd is None else src_dir_fd
+    dst_fd = _AT_FDCWD if dst_dir_fd is None else dst_dir_fd
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        function, flag = getattr(libc, "renameatx_np", None), 0x00000004   # RENAME_EXCL
+    else:
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or None, use_errno=True)
+        function, flag = getattr(libc, "renameat2", None), 0x1            # RENAME_NOREPLACE
+    if function is None:
+        raise OSError(errno.ENOTSUP, "atomic no-replace rename is unavailable", str(destination))
+    function.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    function.restype = ctypes.c_int
+    if function(src_fd, os.fsencode(source), dst_fd, os.fsencode(destination), flag) != 0:
+        code = ctypes.get_errno()
+        if code in {errno.EEXIST, errno.ENOTEMPTY}:
+            raise FileExistsError(errno.EEXIST, "destination exists", str(destination))
+        raise OSError(code, os.strerror(code), str(destination))
+
+
 def _publish_no_clobber(parent_fd, temporary_leaf, destination_leaf):
     """Give a verified temporary file its final name without overwriting.
 
@@ -1668,12 +1701,8 @@ def _publish_no_clobber(parent_fd, temporary_leaf, destination_leaf):
     except OSError as exc:
         if isinstance(exc, FileExistsError) or exc.errno not in _LINK_UNSUPPORTED_ERRNOS:
             raise
-        try:
-            os.stat(destination_leaf, dir_fd=parent_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            os.rename(temporary_leaf, destination_leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            return
-        raise FileExistsError(errno.EEXIST, "destination exists", destination_leaf) from exc
+        rename_exclusive(temporary_leaf, destination_leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        return
     os.unlink(temporary_leaf, dir_fd=parent_fd)
 
 

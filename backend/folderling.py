@@ -389,6 +389,21 @@ def cleanup_unpack_sources(src_dir, *, before_mutation=None):
                 "discarded_bytes": 0,
             })
             continue
+        if _TITLE_CLEANUP_COLLISION_RE.fullmatch(normalize_nfc(name).strip()) and any(
+            not is_os_metadata_file(os.path.basename(entry[0])) for entry in files
+        ):
+            # A collision holder only carries the books title cleanup put
+            # there; anything else in it (an existing folder that happens to
+            # have this name) is a person's file and is never discarded.
+            results.append({
+                "name": name,
+                "path": root,
+                "status": "kept_non_book_files",
+                "remaining_supported": 0,
+                "discarded_files": 0,
+                "discarded_bytes": 0,
+            })
+            continue
         try:
             if before_mutation is not None:
                 before_mutation()
@@ -434,9 +449,13 @@ def prune_empty_intake_tree(path):
         return 0
 
     removed = 0
-    for current, _, _ in os.walk(path, topdown=False, followlinks=False):
+    for current, _, files in os.walk(path, topdown=False, followlinks=False):
         if os.path.islink(current):
             continue
+        # OS metadata (`.DS_Store` ...) does not make a folder non-empty.
+        for filename in files:
+            if is_os_metadata_file(filename):
+                _unlink_regular(os.path.join(current, filename))
         try:
             os.rmdir(current)
             removed += 1
@@ -448,9 +467,13 @@ def prune_empty_intake_tree(path):
 
 
 def directory_has_files(path):
-    """Return whether a directory tree contains any file-like intake payload."""
+    """Return whether a directory tree contains any file-like intake payload.
+
+    OS metadata files are not payload: a folder holding only `.DS_Store` is
+    an empty folder (the intake inventory skips them as well).
+    """
     for _, _, files in os.walk(path, followlinks=False):
-        if files:
+        if any(not is_os_metadata_file(name) for name in files):
             return True
     return False
 
@@ -475,22 +498,35 @@ def is_os_metadata_file(name):
     return name in _OS_METADATA_NAMES or name.startswith("._")
 
 
-def _remove_os_metadata_files(source_root):
-    """Best-effort removal of OS metadata left in a committed intake source."""
+def _unlink_regular(path):
+    try:
+        if stat.S_ISREG(os.lstat(path).st_mode):
+            os.unlink(path)
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _remove_os_metadata_files(source_root, expected_identity):
+    """Best-effort removal of OS metadata left in a committed intake source.
+
+    Only inside the very directory the group recorded: a source path replaced
+    by a link or another directory is left alone.
+    """
+    try:
+        current = os.lstat(source_root)
+    except OSError:
+        return []
+    if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != expected_identity:
+        return []
     removed = []
     for root, dirs, files in os.walk(source_root, followlinks=False):
         dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
         for filename in files:
-            if not is_os_metadata_file(filename):
-                continue
             path = os.path.join(root, filename)
-            try:
-                info = os.lstat(path)
-                if stat.S_ISREG(info.st_mode):
-                    os.unlink(path)
-                    removed.append(path)
-            except OSError:
-                continue
+            if is_os_metadata_file(filename) and _unlink_regular(path):
+                removed.append(path)
     return removed
 
 
@@ -815,7 +851,7 @@ def _ingest_directory_group(conn, source_root, destination_root, run_id):
             decision_store.transition_operation_group(conn, group_id, "fs_done")
             decision_store.transition_operation_group(conn, group_id, "db_done")
             decision_store.transition_operation_group(conn, group_id, "committed")
-        _remove_os_metadata_files(source_root)
+        _remove_os_metadata_files(source_root, (source_stat.st_dev, source_stat.st_ino))
         return {
             "group_id": group_id,
             "resumed_from_group_id": prior_group["group_id"] if prior_group else None,
@@ -1107,6 +1143,15 @@ def recover_pending_index_deployments(
             list_sha256 = inspect_regular_file(file_list_path).sha256
             index_sha256 = inspect_regular_file(file_index_path).sha256
             manifest_sha256 = inspect_regular_file(manifest_path).sha256
+            # A journal that already authorized a generation finishes only
+            # that generation, never one another writer produced since.
+            authorized_index = next(
+                (record.get("expected_current_sha256") for record in snapshot["records"]
+                 if os.path.abspath(record["path"]) == os.path.abspath(file_index_path)),
+                None,
+            )
+            if authorized_index is not None and authorized_index != index_sha256:
+                raise RuntimeError("project index is not the generation this deployment authorized")
             # The deployed copies may be overwritten only while they still
             # hold what this deployment saw (original/authorized) or already
             # the generation being finished; anything else changed outside it.

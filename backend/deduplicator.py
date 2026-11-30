@@ -1456,6 +1456,9 @@ def mark_multi_representative_candidates(
             continue
         entry["assignment_state"] = "decision_required"
         entry["mutation_eligible"] = False
+        # Distinct from an ordinary decision_required: no automatic path may
+        # pick one of the several matching representatives for this file.
+        entry["multi_representative_conflict"] = True
         if entry.get("file_id"):
             file_ids.append(entry["file_id"])
     if dry_run or not file_ids:
@@ -2284,6 +2287,8 @@ def _contained_upgrade_direction(relation):
     if "house" not in {shorter.get("source"), longer.get("source")}:
         return None
     def automatic_endpoint(entry):
+        if entry.get("multi_representative_conflict"):
+            return False
         return entry.get("mutation_eligible", True) or (
             entry.get("assignment_state") == "decision_required"
             and not entry.get("protected")
@@ -2436,6 +2441,8 @@ def _ordered_body_direction(relation):
         discard = right if keep is left else left
 
     def automatic_endpoint(entry):
+        if entry.get("multi_representative_conflict"):
+            return False
         return entry.get("mutation_eligible", True) or (
             entry.get("assignment_state") == "decision_required"
             and not entry.get("protected")

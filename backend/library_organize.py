@@ -1789,6 +1789,37 @@ def folder_quarantine_preview(
         conn.close()
 
 
+def _folder_quarantine_items_present(conn, group) -> bool:
+    """Every item the folder group moved is still its own regular file.
+
+    A matching folder inode does not prove its contents: an item deleted or
+    replaced inside it while the run was interrupted must not be committed.
+    """
+    from mutation_io import inspect_regular_file
+
+    items = conn.execute(
+        """
+        SELECT o.source_sha256, o.expected_size, f.canonical_path, f.active, f.source
+        FROM operations AS o JOIN files AS f ON f.file_id = o.file_id
+        WHERE o.run_id = ? AND o.action = ? AND o.state IN ('fs_done', 'db_done')
+        """,
+        (group["run_id"], FOLDER_QUARANTINE_ITEM_ACTION),
+    ).fetchall()
+    for item in items:
+        path = Path(item["canonical_path"])
+        if item["active"] or item["source"] != "quarantine" or path.is_symlink() or not path.is_file():
+            return False
+        try:
+            evidence = inspect_regular_file(path)
+        except (OSError, RuntimeError):
+            return False
+        if item["expected_size"] is not None and evidence.size != item["expected_size"]:
+            return False
+        if item["source_sha256"] and evidence.sha256 != item["source_sha256"]:
+            return False
+    return True
+
+
 def recover_folder_quarantine_group(conn, group_id: int) -> str:
     group = _group_row(conn, group_id)
     if group["action"] != FOLDER_QUARANTINE_ACTION:
@@ -1840,7 +1871,10 @@ def recover_folder_quarantine_group(conn, group_id: int) -> str:
         "AND canonical_path LIKE ? ESCAPE '\\'",
         (_descendant_pattern(destination),),
     ).fetchone()[0]
-    if matches(destination) and not source.exists() and active == 0 and quarantined > 0:
+    if (
+        matches(destination) and not source.exists() and active == 0 and quarantined > 0
+        and _folder_quarantine_items_present(conn, group)
+    ):
         with decision_store.transaction(conn):
             resumed = [
                 row[0] for row in conn.execute(

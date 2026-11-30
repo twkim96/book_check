@@ -76,10 +76,14 @@ def coordinate_fields_from_name(name: str) -> dict:
         part, bare_volume = info["volume_number"]
     part_rational = canonical_rational(part)
 
+    from normalizer import _mask_title_literals
+
+    # A `[[...]]` title literal is title text, never a volume token.
+    literal_free = _mask_title_literals(stem)[0]
     masked = re.sub(
         r"\d+(?:\.\d+)?\s*(?:권\s*)?[-~－～〜]\s*\d+(?:\.\d+)?\s*권",
         " ",
-        stem,
+        literal_free,
     )
     numeric_matches = re.findall(r"(?<![\d.])(\d+(?:\.\d+)?)\s*권(?:(?![가-힣])|(?=완결|완(?![가-힣])|합완|합본|외전|외(?![가-힣])|까지))", masked)
     volume_rational = canonical_rational(numeric_matches[0]) if len(numeric_matches) == 1 else None

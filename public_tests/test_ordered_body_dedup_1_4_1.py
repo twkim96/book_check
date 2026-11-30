@@ -820,6 +820,9 @@ def test_special_coordinate_profiles_keep_the_general_boundaries():
         "테스트 작품 100+외전5.txt", "테스트 작품 1-100화 외전 6-8화.txt") is None
     relation = classify_dedup_coordinate_relation("테스트 작품 100+외전5.txt", "테스트 작품 1-100화.txt")
     assert (relation.mode, relation.preferred_side) == ("aggregate_suffix_contained", "left")
+    # Different parts never relate, and a larger total alone is not wider.
+    assert classify_dedup_coordinate_relation("작품 120＋10 완 1부.txt", "작품 120＋20 완 2부.txt") is None
+    assert classify_dedup_coordinate_relation("작품 120＋외전20 완.txt", "작품 120＋10 완.txt") is None
 
 
 def test_hash_and_preview_helpers_refuse_a_symlink(tmp_path):

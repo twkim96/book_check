@@ -830,6 +830,17 @@ def _backup_path(state_db: Path) -> Path:
     )
 
 
+def _destination_registered_to_other(state_db, destination, file_id) -> bool:
+    conn = decision_store.connect_state_db_readonly(state_db)
+    try:
+        return conn.execute(
+            "SELECT 1 FROM files WHERE canonical_path = ? AND file_id <> ? LIMIT 1",
+            (decision_store.canonicalize_path(destination), str(file_id)),
+        ).fetchone() is not None
+    finally:
+        conn.close()
+
+
 def preview_volume_group(
     state_db: Path,
     *,
@@ -910,6 +921,10 @@ def preview_volume_group(
         moved_count += 1
         if destination.exists() or destination.is_symlink():
             blockers.append("target_filename_collision")
+        elif _destination_registered_to_other(state_db, destination, item["file_id"]):
+            # Same rule as the mutation's pre-move check: an inactive DB row
+            # may still own a path that looks free on disk.
+            blockers.append("target_path_registered")
     preserved_source_items = (
         _preserved_source_items(items, Path(house_dir)) if items else []
     )

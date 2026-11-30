@@ -304,3 +304,21 @@ def test_recall_sweep_treats_a_short_file_as_nothing_to_recall(tmp_path):
     result = duplicate_auditor.run_audit(args)
     assert 'content_recall_sweep_incomplete' not in result.stop_reasons
     assert 'content_recall_sweep_unavailable_files' not in result.coverage_reasons
+
+
+def test_a_cached_pre_policy_ordered_result_for_normalized_equal_txt_is_strong(tmp_path):
+    house, temp = tmp_path / 'house', tmp_path / 'temp'
+    house.mkdir(); temp.mkdir()
+    lines = _lines()
+    (house / '같은본문 1-100.txt').write_text('\n'.join(lines), encoding='utf-8')
+    (house / '같은본문 1-100 완.txt').write_text('\r\n'.join(lines), encoding='utf-8')   # same normalized text
+    index = tmp_path / 'file_index.json'; db = tmp_path / 'state.sqlite3'
+    generate_file_list([str(house)], str(tmp_path / 'file_list.json'), str(index), state_db_path=str(db))
+    args = duplicate_auditor.build_parser().parse_args([
+        '--house', str(house), '--temp', str(temp), '--index', str(index), '--state-db', str(db)])
+    first = duplicate_auditor.run_audit(args)
+    assert {r['classification'] for r in first.results} == {'text_equivalent'}
+    with decision_store.connect_state_db(db) as c:   # as an older policy would have cached it
+        c.execute("UPDATE pair_cache SET classification = 'ordered_body_match'")
+    again = duplicate_auditor.run_audit(args)
+    assert {r['classification'] for r in again.results} == {'text_equivalent'}

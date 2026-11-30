@@ -27,7 +27,8 @@ from mutation_io import (
     inspect_regular_file,
     mutation_lock_for_roots,
 )
-from normalizer import analyze_name
+from dedup_episode_relation import classify_dedup_coordinate_relation
+from normalizer import analyze_name, normalize_filename
 from run_folderling_one_button import (
     _prune_folderling_backups,
     _unique_backup_path,
@@ -244,6 +245,8 @@ def build_plan(conn, scope="queueable", review_ids=None):
     ).fetchall()
     representatives = {r[0] for r in conn.execute("SELECT file_id FROM representatives")}
     files = {}
+    file_rows = {}
+    direct_pairs = set()
     edge_records = []
     for row in rows:
         right_row = conn.execute(
@@ -278,18 +281,34 @@ def build_plan(conn, scope="queueable", review_ids=None):
             continue
         if not _managed_identity_compatible(row, right):
             continue
-        if not _managed_members_movable(row, right, representatives, row["classification"]):
-            continue
-        if (
-            not decision_store.coordinates_compatible(row, right)
-            and not _spine_evidence_allows_coordinate_override(
-                row["classification"], review_evidence
-            )
+        # The mutation this edge feeds: all-pending sends every pair to the
+        # human queue (house_review_move); otherwise strong pairs go to the
+        # strong-equivalent quarantine. Plan with that mutation's own rules.
+        strong_mutation = scope != "all-pending" and row["classification"] in EXACT_EQUIVALENT
+        if not _managed_members_movable(
+            row, right, representatives,
+            row["classification"] if strong_mutation else None,
         ):
+            continue
+        coordinates_ok = (
+            decision_store.coordinates_compatible(row, right)
+            or _spine_evidence_allows_coordinate_override(row["classification"], review_evidence)
+        )
+        if not coordinates_ok and strong_mutation:
+            coordinates_ok = classify_dedup_coordinate_relation(
+                normalize_filename(Path(row["canonical_path"]).name),
+                normalize_filename(Path(right["canonical_path"]).name),
+                left_span_ambiguous=bool(row["span_ambiguous"]),
+                right_span_ambiguous=bool(right["span_ambiguous"]),
+            ) is not None
+        if not coordinates_ok:
             continue
         left_entry, right_entry = _entry(row), _entry(right)
         files[left_entry["file_id"]] = left_entry
         files[right_entry["file_id"]] = right_entry
+        file_rows[left_entry["file_id"]] = dict(row)
+        file_rows[right_entry["file_id"]] = right
+        direct_pairs.add(frozenset((left_entry["file_id"], right_entry["file_id"])))
         edge = {
             "review_id": row["review_id"],
             "classification": row["classification"],
@@ -302,6 +321,7 @@ def build_plan(conn, scope="queueable", review_ids=None):
         edge_records.append((left_entry["file_id"], right_entry["file_id"], edge))
 
     union_parent = {file_id: file_id for file_id in files}
+    members = {file_id: {file_id} for file_id in files}
 
     def find(node):
         while union_parent[node] != node:
@@ -309,16 +329,40 @@ def build_plan(conn, scope="queueable", review_ids=None):
             node = union_parent[node]
         return node
 
+    def pair_blocked(a, b):
+        """A pair that may never end with only one copy kept."""
+        if frozenset((a, b)) in direct_pairs:
+            return False   # its own review edge was already admitted above
+        if human_veto_reason(conn, a, b) or human_veto_reason(conn, b, a):
+            return True
+        if decision_store.active_distinct_decision_for_pair(conn, a, b) is not None:
+            return True
+        return not decision_store.coordinates_compatible(file_rows[a], file_rows[b])
+
+    def groups_compatible(left_members, right_members):
+        # Chaining A-B-C would leave one survivor: every cross pair, not
+        # only the edge being added, must allow that.
+        return not any(
+            pair_blocked(a, b) for a in left_members for b in right_members
+        )
+
     def union(left, right):
         left_root, right_root = find(left), find(right)
-        if left_root != right_root:
-            union_parent[max(left_root, right_root)] = min(left_root, right_root)
+        if left_root == right_root:
+            return True
+        if not groups_compatible(members[left_root], members[right_root]):
+            return False
+        keep_root, drop_root = min(left_root, right_root), max(left_root, right_root)
+        union_parent[drop_root] = keep_root
+        members[keep_root] |= members.pop(drop_root)
+        return True
 
     strong_adjacency = defaultdict(list)
     for left, right, edge in edge_records:
         if edge["classification"] not in EXACT_EQUIVALENT:
             continue
-        union(left, right)
+        if not union(left, right):
+            continue
         strong_adjacency[left].append((right, edge))
         strong_adjacency[right].append((left, edge))
 
@@ -391,6 +435,19 @@ def build_plan(conn, scope="queueable", review_ids=None):
             ))
 
     weak_adjacency = defaultdict(list)
+    weak_parent = {}
+    weak_members = {}
+    for file_id in files:
+        root = representative[file_id]
+        weak_parent.setdefault(root, root)
+        weak_members.setdefault(root, set()).add(file_id)
+
+    def weak_find(node):
+        while weak_parent[node] != node:
+            weak_parent[node] = weak_parent[weak_parent[node]]
+            node = weak_parent[node]
+        return node
+
     for left, right, edge in edge_records:
         if edge["classification"] in EXACT_EQUIVALENT:
             continue
@@ -403,6 +460,13 @@ def build_plan(conn, scope="queueable", review_ids=None):
             or representative_protected.get(mapped_right, False)
         ):
             continue
+        left_root, right_root = weak_find(mapped_left), weak_find(mapped_right)
+        if left_root != right_root:
+            if not groups_compatible(weak_members[left_root], weak_members[right_root]):
+                continue
+            keep_root, drop_root = min(left_root, right_root), max(left_root, right_root)
+            weak_parent[drop_root] = keep_root
+            weak_members[keep_root] |= weak_members.pop(drop_root)
         weak_adjacency[mapped_left].append((mapped_right, edge))
         weak_adjacency[mapped_right].append((mapped_left, edge))
 
@@ -865,7 +929,8 @@ def main(argv=None):
         ensure_ascii=False,
         indent=2,
     ))
-    return 0
+    # The run was closed as failed when the final Doctor found issues.
+    return 1 if result.get("final_doctor_issue_count") else 0
 
 
 if __name__ == "__main__":

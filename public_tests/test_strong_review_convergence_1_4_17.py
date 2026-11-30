@@ -1444,3 +1444,25 @@ def test_a_fresh_restore_run_moves_only_files_its_manifest_pinned(tmp_path):
             decision_store.finish_actual_run(conn, run_id, success=False, error="test")
         finally:
             conn.close()
+
+
+def test_a_multi_representative_conflict_is_never_an_automatic_endpoint():
+    def entry(name, source, state, chars):
+        return {"name": name, "path": "/x/" + name, "source": source, "core_title": "확장작품",
+                "author": None, "unit": "화", "complete": True, "span_ambiguous": False,
+                "assignment_state": state,
+                "mutation_eligible": state not in {"legacy_unresolved", "decision_required"},
+                "variant_id": None, "protected": False, "representative": False,
+                "char_count": chars, "size": chars}
+
+    house = entry("확장작품 1-100 완.txt", "house", "unassigned", 100_000)
+    incoming = entry("확장작품 1-200 완.txt", "temp", "decision_required", 200_000)
+    deduplicator.mark_multi_representative_candidates(
+        [incoming], {incoming["path"]}, None, dry_run=True)
+    evidence = {"left_normalized_length": 100_000, "right_normalized_length": 200_000}
+    for classification, select in (
+        ("contained_exact", deduplicator._contained_upgrade_direction),
+        ("ordered_body_match", deduplicator._ordered_body_direction),
+    ):
+        assert select({"classification": classification, "left": house,
+                       "right": incoming, "evidence": evidence}) is None

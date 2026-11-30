@@ -658,7 +658,9 @@ export function extractVolumeNumber(value) {
   const number = "\\d+(?:\\.\\d+)?";
   let masked = base.replace(new RegExp(`${number}\\s*권\\s*[~\\-]\\s*${number}\\s*권`, "g"), " ");
   masked = masked.replace(new RegExp(`${number}\\s*[~\\-]\\s*${number}\\s*권`, "g"), " ");
-  const volumeMatch = masked.match(new RegExp(`(?<![\\d.])(${number})\\s*권(?:(?![가-힣])|(?=완결|완(?![가-힣])|합완|합본|외전|외(?![가-힣])|까지))`));
+  // Several single-volume tokens (`04.5권 05권`) name no one volume (Python parity).
+  const volumeTokens = [...masked.matchAll(new RegExp(`(?<![\\d.])(${number})\\s*권(?:(?![가-힣])|(?=완결|완(?![가-힣])|합완|합본|외전|외(?![가-힣])|까지))`, "g"))];
+  const volumeMatch = volumeTokens.length === 1 ? volumeTokens[0] : null;
   let volume = null;
   if (volumeMatch) {
     const raw = volumeMatch[1];
@@ -747,9 +749,24 @@ export function isSideStory(value) {
   return true;
 }
 
+function _hasSeveralVolumeTokens(value) {
+  let base = stripLeadingPostStatus(
+    _maskTitleLiterals(materializeStructureHints(removeExtension(value))).masked,
+  );
+  base = base.replace(/\[.*?\]|\(.*?\)|【.*?】|\{.*?\}/g, " ").replace(/@[^\s]+/g, " ");
+  const number = "\\d+(?:\\.\\d+)?";
+  let masked = base.replace(new RegExp(`${number}\\s*권\\s*[~\\-]\\s*${number}\\s*권`, "g"), " ");
+  masked = masked.replace(new RegExp(`${number}\\s*[~\\-]\\s*${number}\\s*권`, "g"), " ");
+  return [...masked.matchAll(new RegExp(`(?<![\\d.])(${number})\\s*권(?:(?![가-힣])|(?=완결|완(?![가-힣])|합완|합본|외전|외(?![가-힣])|까지))`, "g"))].length > 1;
+}
+
 export function analyzeTitle(value) {
   const name = normalizeNfc(value);
-  const selection = _episodeSelection(name);
+  const rawSelection = _episodeSelection(name);
+  // Several volume tokens: no single coordinate, so no held range (Python parity).
+  const selection = _hasSeveralVolumeTokens(name)
+    ? { span: rawSelection.span, ambiguous: true }
+    : rawSelection;
   const volumeNumber = extractVolumeNumber(name);
   return {
     name,

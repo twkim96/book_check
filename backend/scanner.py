@@ -629,9 +629,9 @@ def _build_verified_index_snapshot_from_state_db(
                 "volume_number": volume_number,
                 "start_number": start_number,
                 "end_number": end_number,
+                # Same source as the full scan: the DB coordinate's flag.
+                "span_ambiguous": bool(row["span_ambiguous"]),
             })
-            if row["coordinate_kind"] == "volume" and row["volume_num"] is not None:
-                analysis["span_ambiguous"] = False
             projection = {
                 "file_id": row["file_id"],
                 "variant_id": row["variant_id"],

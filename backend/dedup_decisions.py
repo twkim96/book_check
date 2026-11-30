@@ -287,7 +287,12 @@ def run(args):
 
 def _finish_with_doctor(conn, run_id: str) -> None:
     """Close a CLI run as successful only when the Doctor is clean afterwards."""
-    issues = decision_store.doctor_issues(conn, allowed_active_run_id=run_id)
+    try:
+        issues = decision_store.doctor_issues(conn, allowed_active_run_id=run_id)
+    except BaseException as exc:
+        # The run must not stay active when the final Doctor itself fails.
+        decision_store.finish_actual_run(conn, run_id, success=False, error=f"final Doctor failed: {exc}")
+        raise
     if issues:
         decision_store.finish_actual_run(
             conn, run_id, success=False, error=f"doctor failed after run: {issues[0]['kind']}")

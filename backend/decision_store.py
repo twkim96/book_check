@@ -906,8 +906,12 @@ def _manifest_lookup_from_records(records):
     return lookup
 
 
-def _cancel_unclaimed_approval(path, reason: str) -> None:
-    """Cancel the pending one-time approval when activation never claimed it."""
+def _cancel_unclaimed_approval(path, reason: str, run_id: str | None = None) -> None:
+    """Cancel the pending one-time approval when activation never claimed it.
+
+    With ``run_id`` only that approval is cancelled: a stale receipt for an
+    older run must never cancel a newer, unrelated approval.
+    """
     try:
         conn = connect_state_db(path)
     except Exception:
@@ -921,7 +925,7 @@ def _cancel_unclaimed_approval(path, reason: str) -> None:
                 WHERE ar.state = 'approved' AND ar.activation_claim IS NULL
                 """
             ).fetchone()
-            if row is None:
+            if row is None or (run_id is not None and row["run_id"] != run_id):
                 return
             conn.execute(
                 "UPDATE settings SET value = '0', updated_at = CURRENT_TIMESTAMP "
@@ -940,13 +944,16 @@ def prepare_actual_run(
     preflight_receipt=None, _test_failpoint=None,
 ):
     """Consume one approval before any filesystem mutation and record its manifest."""
+    receipt_checked = False
+    receipt_run_id = None
     try:
-        _validated_receipt_run_id(
+        receipt_run_id = _validated_receipt_run_id(
             preflight_receipt,
             path,
             house_dir=house_dir,
             temp_dir=temp_dir,
         )
+        receipt_checked = True
         if preflight_receipt is None:
             ready, reason = verify_state_db_ready(path)
         else:
@@ -998,7 +1005,12 @@ def prepare_actual_run(
     except BaseException as exc:
         # Nothing was claimed: the one-time approval would otherwise stay
         # 'approved' and refuse every later approval until a restart/disable.
-        _cancel_unclaimed_approval(path, f"activation failed before claim: {exc}")
+        # An invalid receipt proves nothing about the current approval; a
+        # valid one names the only approval this call may cancel.
+        if receipt_checked:
+            _cancel_unclaimed_approval(
+                path, f"activation failed before claim: {exc}", run_id=receipt_run_id,
+            )
         raise
     if _test_failpoint is not None:
         _test_failpoint("claim_committed")
@@ -2133,7 +2145,9 @@ def backup_state_db(conn: sqlite3.Connection, backup_path: os.PathLike | str) ->
         except OSError as exc:
             if isinstance(exc, FileExistsError) or os.path.lexists(target):
                 raise FileExistsError(target) from exc
-            os.rename(partial, target)
+            from mutation_io import rename_exclusive
+
+            rename_exclusive(partial, target)   # never replaces a backup that appeared meanwhile
         else:
             partial.unlink()
         directory_fd = os.open(target.parent, os.O_RDONLY)
@@ -2612,7 +2626,12 @@ def quarantine_custody_matches(conn, operation_id, current) -> bool:
     return _device_only_drift_ok(conn, op, current)
 
 
-def _device_only_drift_ok(conn, op, current) -> bool:
+def _device_only_drift_ok(conn, op, current, *, compare_file_snapshot=True) -> bool:
+    """Whether only st_dev changed, because the whole quarantine volume moved.
+
+    ``compare_file_snapshot=False`` is for callers that already pinned inode,
+    size, mtime and SHA against a newer record (1.4.4 revalidation).
+    """
     path = Path(op["quarantine_path"])
     file_row = conn.execute(
         "SELECT canonical_path, source, active, ino, size, mtime_ns FROM files WHERE file_id = ?",
@@ -2620,8 +2639,9 @@ def _device_only_drift_ok(conn, op, current) -> bool:
     ).fetchone()
     if (file_row is None or file_row["active"] != 0 or file_row["source"] != "quarantine"
             or file_row["canonical_path"] != str(path)
-            or (file_row["ino"], file_row["size"], file_row["mtime_ns"])
-            != (current.ino, current.size, current.mtime_ns)):
+            or (compare_file_snapshot
+                and (file_row["ino"], file_row["size"], file_row["mtime_ns"])
+                != (current.ino, current.size, current.mtime_ns))):
         return False
     run = conn.execute("SELECT temp_root FROM actual_runs WHERE run_id = ?", (op["run_id"],)).fetchone()
     try:

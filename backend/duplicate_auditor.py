@@ -1764,9 +1764,23 @@ class PersistentAuditCache:
             self.stats["pair_cache_misses"] += 1
             return None
         self.stats["pair_cache_hits"] += 1
+        classification = row["classification"]
+        if classification in {"ordered_body_match", "ordered_body_review"}:
+            # Rows cached before normalized-equal TXT stayed strong keep the
+            # same policy version; settle them from the stored fingerprints
+            # instead of re-reading every cached pair.
+            hashes = self.conn.execute(
+                "SELECT normalized_sha256 FROM fingerprints WHERE fingerprint_id IN (?, ?)",
+                (left_id, right_id),
+            ).fetchall()
+            if (
+                candidate.left.ext == ".txt" and candidate.right.ext == ".txt"
+                and len(hashes) == 2 and hashes[0][0] and hashes[0][0] == hashes[1][0]
+            ):
+                classification = "text_equivalent"
         result = _basic_result(
             candidate,
-            row["classification"],
+            classification,
             json.loads(row["evidence_json"] or "{}"),
         )
         self.cache_hit_pair_ids.add(candidate.pair_id)

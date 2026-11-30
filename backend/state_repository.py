@@ -960,9 +960,32 @@ def _canonical_schema():
                 "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
             )
         }
+        uniques, foreign_keys = _table_constraints(memory)
     finally:
         memory.close()
-    return tables, indexes, triggers
+    return tables, indexes, triggers, uniques, foreign_keys
+
+
+def _table_constraints(conn):
+    """Declared UNIQUE/PRIMARY KEY column sets and foreign keys per table.
+
+    Table-level constraints become ``sqlite_autoindex_*`` objects without SQL
+    text, so the index comparison alone never saw them.
+    """
+    uniques, foreign_keys = set(), set()
+    for (table,) in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+    ).fetchall():
+        for index in conn.execute(f"PRAGMA index_list({table})").fetchall():
+            # (seq, name, unique, origin, partial)
+            if index[2] and index[3] in ("u", "pk"):
+                columns = tuple(
+                    row[2] for row in conn.execute(f"PRAGMA index_info({index[1]!r})")
+                )
+                uniques.add((table, columns))
+        for key in conn.execute(f"PRAGMA foreign_key_list({table})").fetchall():
+            foreign_keys.add((table, key[2], key[3], key[4]))
+    return uniques, foreign_keys
 
 
 def _quarantine_pipeline_cutoff_problem(conn):
@@ -1064,7 +1087,8 @@ def validate_schema(
             "anchor_payload_state", "anchor_payload_hash",
         },
     }
-    canonical_tables, canonical_indexes, canonical_triggers = _canonical_schema()
+    (canonical_tables, canonical_indexes, canonical_triggers,
+     canonical_uniques, canonical_foreign_keys) = _canonical_schema()
     for table, columns in canonical_tables.items():
         if table in pipeline_tables:
             continue
@@ -1078,6 +1102,17 @@ def validate_schema(
             raise RuntimeError(
                 f"schema columns missing from {table}: {sorted(missing_columns)}"
             )
+    actual_uniques, actual_foreign_keys = _table_constraints(conn)
+    missing_uniques = sorted(
+        item for item in canonical_uniques - actual_uniques if item[0] not in pipeline_tables
+    )
+    if missing_uniques:
+        raise RuntimeError(f"schema unique constraints missing: {missing_uniques}")
+    missing_foreign_keys = sorted(
+        item for item in canonical_foreign_keys - actual_foreign_keys if item[0] not in pipeline_tables
+    )
+    if missing_foreign_keys:
+        raise RuntimeError(f"schema foreign keys missing: {missing_foreign_keys}")
     indexes = {
         row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'index'"

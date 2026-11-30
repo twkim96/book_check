@@ -71,3 +71,29 @@ def test_repository_schema_roundtrip_through_the_facade(tmp_path):
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 20
     finally:
         conn.close()
+
+
+def test_local_calls_only_pass_keywords_their_callee_accepts():
+    """A bulk edit once passed index_path to execute(); catch that class."""
+    import ast
+    from pathlib import Path
+
+    backend = Path(__file__).resolve().parents[1] / "backend"
+    problems = []
+    for path in sorted(backend.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        functions = {
+            node.name: node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+                continue
+            target = functions.get(node.func.id)
+            if target is None or target.args.kwarg is not None:
+                continue
+            accepted = {a.arg for a in target.args.args + target.args.kwonlyargs + target.args.posonlyargs}
+            for keyword in node.keywords:
+                if keyword.arg is not None and keyword.arg not in accepted:
+                    problems.append(f"{path.name}:{node.lineno} {node.func.id}({keyword.arg}=)")
+    assert problems == []

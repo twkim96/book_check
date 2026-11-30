@@ -103,7 +103,7 @@ PYTHONPATH=backend .venv/bin/python backend/migrate_quarantine_pipeline.py
    - `plan --house`에는 실제 house 경로를 준다. 미리보기는 읽기 전용이며, 분리 경로를 주면 복원·교체가 `keep_outside_house`로 차단된다.
    - 사본에서는 `apply`를 실행하지 않는다.
 2. **writer 중지**: 서버(`book_check`)의 진행 중 작업을 비우고 서버·Folderling·카탈로그 등 이 DB를 여는 프로세스와 자동 재시작(pm2)을 멈춘다. 이미 열려 있는 schema 19 writer는 새 gate를 읽지 못하므로, 프로세스를 띄워 둔 채 변환하지 않는다. approved/active run과 미완료 operation/group이 없어야 한다.
-3. **Doctor**: 계획이 schema 19 Doctor(파일 identity 포함)를 실행한다. 활성 파일·관리 폴더의 device drift가 Doctor에 나오면 schema 19 빌드의 원버튼 rebind를 먼저 거친다. 비활성 격리본의 기록 `st_dev` drift는 Doctor가 아니라 `queue`의 `execution_notes`로 나오며 변환을 막지 않는다. 다만 관리형 영구 삭제는 그 항목을 거부하므로 2단계에서 차단된다(후속 과제).
+3. **Doctor**: 계획이 schema 19 Doctor(파일 identity 포함)를 실행한다. 활성 파일·관리 폴더의 device drift가 Doctor에 나오면 schema 19 빌드의 원버튼 rebind를 먼저 거친다. 비활성 격리본의 기록 `st_dev` drift는 Doctor가 아니라 `queue`의 `execution_notes`로 나오며 변환을 막지 않는다. 관리형 영구 삭제는 inode·크기·mtime·SHA가 같고 격리 폴더와 run의 temp root가 모두 현재 device일 때만 그 drift를 받아들인다(1.4.4 재검증 격리본도 같은 조건).
 4. **계획과 승인**: 변환은 커밋된 clean checkout(schema 20 릴리스 커밋)에서 실행한다. dirty tree는 `build_provenance`로 차단된다(`--allow-dirty`는 명시 승인한 긴급 경우만). writer가 멈춘 상태에서 계획의 blockers·build를 확인하고 승인한다. schema 19 구조·payload 결함은 계획 단계의 Doctor가 `doctor:schema:<내용>`으로 보고한다. `--run`은 실행 시 계획을 다시 만든다. 승인과 실행 사이에 쓰기가 있었다면 계획부터 다시 본다.
 5. **실행·인수**: `--run` 뒤 report·backup SHA·projection과 gate 해제를 확인하고 schema 20 빌드의 서버를 시작한다. `/health`의 build commit·schema·migration 상태와 실제 조회를 확인한 뒤 Folderling을 다시 허용한다.
 6. **rollback 분기**:

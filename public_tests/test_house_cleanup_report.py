@@ -699,3 +699,66 @@ def test_plan_never_queues_a_managed_variant_member(tmp_path):
         assert run_house_cleanup_once.build_plan(conn, scope="all-pending") == []
     finally:
         conn.close()
+
+
+def test_plan_never_chains_two_copies_a_person_kept_apart(tmp_path):
+    body = "같은 본문 " * 200
+    graph = _house_review_graph(
+        tmp_path,
+        {"갑 작품 1-3.txt": body, "을 작품 1-3.txt": body, "병 작품 1-3.txt": body},
+        [("을 작품 1-3.txt", "갑 작품 1-3.txt", "text_equivalent"),
+         ("병 작품 1-3.txt", "을 작품 1-3.txt", "text_equivalent")],
+    )
+    conn = graph["conn"]
+    try:
+        a = graph["rows"]["갑 작품 1-3.txt"]["file_id"]
+        c = graph["rows"]["병 작품 1-3.txt"]["file_id"]
+        rows = {row["file_id"]: row for row in conn.execute(
+            "SELECT f.file_id, f.current_fingerprint_id, fp.raw_sha256 FROM files AS f "
+            "JOIN fingerprints AS fp ON fp.fingerprint_id = f.current_fingerprint_id")}
+        with decision_store.transaction(conn):   # a person restored both A and C
+            conn.execute(
+                "INSERT INTO review_items(candidate_file_id, reference_file_id, left_fingerprint_id, "
+                "right_fingerprint_id, classification, state, evidence_json) VALUES (?,?,?,?,?,?,?)",
+                (a, c, rows[a]["current_fingerprint_id"], rows[c]["current_fingerprint_id"],
+                 "near_identical", "superseded",
+                 json.dumps({"human_disposition": "user_selected_restore",
+                             "human_disposition_raw_sha256": {a: rows[a]["raw_sha256"],
+                                                              c: rows[c]["raw_sha256"]}})))
+        assert dedup_mutations.human_veto_reason(conn, a, c) == "user_selected_restore"
+        moved = {plan["move_file_id"] for plan in run_house_cleanup_once.build_plan(conn)}
+        # Going through B must not leave only one of A and C.
+        assert not ({a, c} & moved)
+    finally:
+        conn.close()
+
+
+def test_all_pending_plans_a_managed_member_only_where_its_mutation_accepts_it(tmp_path):
+    body = "관리 본문 " * 200
+    graph = _house_review_graph(
+        tmp_path,
+        {"관리 대표 1-3.txt": body, "관리 사본 1-3.txt": body},
+        [("관리 사본 1-3.txt", "관리 대표 1-3.txt", "text_equivalent")],
+    )
+    conn = graph["conn"]
+    try:
+        rep = graph["rows"]["관리 대표 1-3.txt"]["file_id"]
+        member = graph["rows"]["관리 사본 1-3.txt"]["file_id"]
+        with decision_store.transaction(conn):
+            work = conn.execute("INSERT INTO works(display_title) VALUES ('관리')").lastrowid
+            variant = conn.execute(
+                "INSERT INTO variants(work_bucket_id, variant_kind) VALUES (?, 'base')", (work,)
+            ).lastrowid
+            conn.execute(
+                "UPDATE files SET variant_id = ?, assignment_state = 'managed', "
+                "assignment_origin = 'human_decision' WHERE file_id IN (?, ?)",
+                (variant, rep, member),
+            )
+            conn.execute("UPDATE files SET protected = 1 WHERE file_id = ?", (rep,))
+            conn.execute("INSERT INTO representatives(variant_id, file_id) VALUES (?, ?)", (variant, rep))
+        # Strong quarantine may consume the member toward its representative ...
+        assert [p["move_file_id"] for p in run_house_cleanup_once.build_plan(conn)] == [member]
+        # ... but all-pending would use house_review_move, which refuses it.
+        assert run_house_cleanup_once.build_plan(conn, scope="all-pending") == []
+    finally:
+        conn.close()

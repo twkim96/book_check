@@ -252,9 +252,13 @@ def _validate_journal_identity(journal: dict, state_db: Path) -> None:
     if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 1:
         raise RuntimeError("migration journal writer epoch is invalid")
     backup, report = _artifact_paths(state_db, migration_id, epoch)
-    if journal.get("backup_path") != str(backup):
+    # A journal written before per-epoch names (3f97781 and earlier) keeps the
+    # epoch-1 backup name at every epoch; both spellings name this migration.
+    legacy_backup, _ = _artifact_paths(state_db, migration_id, 1)
+    accepted = {str(backup), str(legacy_backup)}
+    if journal.get("backup_path") not in accepted:
         raise RuntimeError("migration journal backup path is invalid")
-    if journal.get("backup_partial_path") != str(backup) + ".partial":
+    if journal.get("backup_partial_path") != journal["backup_path"] + ".partial":
         raise RuntimeError("migration journal partial backup path is invalid")
     if journal.get("report_path") != str(report):
         raise RuntimeError("migration journal report path is invalid")

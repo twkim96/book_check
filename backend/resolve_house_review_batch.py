@@ -1691,7 +1691,6 @@ def main(argv=None):
         result = execute(
             plan,
             state_db=args.state_db,
-            index_path=_index_targets(args.house, args.state_db)[1],
             house=args.house,
             temp=args.temp,
             report_path=report_target,
@@ -1742,7 +1741,8 @@ def main(argv=None):
         ensure_ascii=False,
         indent=2,
     ))
-    return 0
+    # The run was closed as failed when the final Doctor found issues.
+    return 1 if result.get("final_doctor_issue_count") else 0
 
 
 if __name__ == "__main__":

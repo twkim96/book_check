@@ -75,7 +75,7 @@ house 복원은 관계를 distinct/variant로 닫고 원래 빈 경로로 복원
 - 중복 pair의 현재 keep은 house에 활성 상태로 보존되고 필요한 내용 증거가 다시 성립한다. exact는 현재 keep raw SHA도 다시 같다.
 - 사람 승인 격리의 과거 대표가 이동·교체된 경우에는 별도 승인 작업으로 이미 committed된 revalidation group의 양쪽 identity·SHA와 승인 plan SHA 근거를 재검증한다. purge 자체가 이 승인 근거를 새로 만들지는 않는다.
 - standalone user discard에는 keep이 없으므로 사용자 처리함 판정과 별도 purge 승인·quarantine 소유권이 필요하다.
-- 보관 증거는 원 격리 journal이며, rollback된 복원이 다시 만든 사본과 비활성 격리본의 device-only drift만 예외로 인정한다([identity 규칙](../SPEC/state-and-index.md#identity와-ctime-보정)). `human_quarantine`의 keep도 no-follow·단일 link로 읽고 dev·inode·size·mtime·raw SHA를 대조한다.
+- 보관 증거는 원 격리 journal이며, rollback된 복원이 다시 만든 사본과 비활성 격리본의 device-only drift만 예외로 인정한다([identity 규칙](../SPEC/state-and-index.md#identity와-ctime-보정)). `human_quarantine`의 keep도 no-follow·단일 link로 읽고 dev·inode·size·mtime·raw SHA를 대조한다. 짝이 있는 `user_quarantine`의 keep은 승인 당시 raw SHA가 있으면 identity가 같아도 항상 SHA를 다시 대조한다.
 - CLI 후보는 이미 복원되거나 영구 삭제된 격리를 제외한다. 다시 격리된 파일은 최신 격리 operation이 맡는다.
 - unlink 전에 개별 `quarantine_purge` journal을 남긴다. unlink와 DB 기록 사이 중단도 recovery할 수 있다. 이 journal이 삭제된 bytes를 복원해 주는 것은 아니다.
 
