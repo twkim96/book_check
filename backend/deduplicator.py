@@ -1316,7 +1316,14 @@ def build_auditor_suspect_groups(
             if not component_blocked:
                 if entry.get("source") == "temp":
                     move_entries.append(entry)
-                elif entry.get("source") == "house" and not entry.get("protected"):
+                elif (
+                    entry.get("source") == "house"
+                    and not entry.get("protected")
+                    # A managed variant member keeps its relation; the queue
+                    # move would refuse it mid-run (house_review_move).
+                    and not entry.get("representative")
+                    and entry.get("variant_id") is None
+                ):
                     same_house_entries.append(entry)
         authors = sorted({entry["author"] for entry in members if entry.get("author")})
         groups.append({
@@ -1791,7 +1798,7 @@ def cleanup_post_intake_exact_duplicates(
 def _relationship_preserving_queue_exact_pairs(conn):
     """Return exact two-file queue pairs whose review edges are redundant."""
 
-    from dedup_mutations import queue_exact_review_relationships_preserved
+    from dedup_mutations import exact_pair_refusal, queue_exact_review_relationships_preserved
 
     pairs = []
     groups = conn.execute(
@@ -1834,6 +1841,9 @@ def _relationship_preserving_queue_exact_pairs(conn):
             if queue_exact_review_relationships_preserved(
                 conn, source["file_id"], keep["file_id"]
             )
+            # A pair the mutation would refuse (symlink, managed relation,
+            # coordinates) is skipped instead of aborting the whole cleanup.
+            and exact_pair_refusal(conn, source["file_id"], keep["file_id"]) is None
         ), None)
         if selected is None:
             continue

@@ -1072,6 +1072,27 @@ def recover_pending_index_deployments(
             list_sha256 = inspect_regular_file(file_list_path).sha256
             index_sha256 = inspect_regular_file(file_index_path).sha256
             manifest_sha256 = inspect_regular_file(manifest_path).sha256
+            # The deployed copies may be overwritten only while they still
+            # hold what this deployment saw (original/authorized) or already
+            # the generation being finished; anything else changed outside it.
+            deployed = {os.path.abspath(house_index_path), os.path.abspath(extension_index_path)}
+            for record in snapshot["records"]:
+                target = os.path.abspath(record["path"])
+                if target not in deployed or not os.path.lexists(target):
+                    continue
+                if os.path.islink(target) or not os.path.isfile(target):
+                    raise RuntimeError(f"deployed index is not a regular file: {target}")
+                allowed = {
+                    value for value in (
+                        record.get("original_sha256"),
+                        record.get("expected_current_sha256"),
+                        index_sha256,
+                    ) if value is not None
+                }
+                if inspect_regular_file(target).sha256 not in allowed:
+                    raise RuntimeError(
+                        f"deployed index changed outside this deployment: {target}"
+                    )
         except Exception as exc:
             outcomes.append({
                 "journal": journal,

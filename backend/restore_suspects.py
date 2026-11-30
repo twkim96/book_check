@@ -186,9 +186,12 @@ def _restore_managed_queue(
         if not dry_run and house_dir is not None:
             stack.enter_context(mutation_lock_for_roots(house_dir, temp_dir, "restore-suspects"))
         if not dry_run:
+            if house_dir is None:
+                raise RuntimeError("--house is required for a managed queue restore")
             # One Doctor and one restorable DB snapshot for the whole run.
             backup = decision_store.managed_cli_preflight(conn, "queue_restore")
             print(f"🛟 DB 백업: {backup}")
+        planned = []
         selected_file_id = file_id
         if review_id is not None:
             selected_file_id = _queued_file_for_review(conn, review_id)
@@ -220,16 +223,32 @@ def _restore_managed_queue(
                 print(f"⚠️ [{sub}] DB 원래 경로 없음 (스킵): {filename}")
                 failed += 1
                 continue
+            source_label = "house" if origin["action"] == "house_review_move" else "temp"
             if dry_run:
-                source_label = "house" if origin["action"] == "house_review_move" else "temp"
                 print(f"[미리보기] [{sub}] {filename} → [{source_label}] {origin['source_path']}")
+                restored += 1
             else:
-                decision_store.restore_committed_queue_file(conn, row["file_id"])
-                source_label = "house" if origin["action"] == "house_review_move" else "temp"
-                print(f"✅ [{sub}] {filename} → [{source_label}] {origin['source_path']}")
-            restored += 1
+                planned.append((row["file_id"], src, sub, filename, source_label, origin["source_path"]))
         if selected_file_id is not None and not selected_found:
             raise RuntimeError(f"active queue file not found: {selected_file_id}")
+        if planned:
+            # A fresh one-time actual run whose manifest pins every queue file,
+            # like the web restore; the original queue-move run is not reused.
+            decision_store.issue_actual_run_token(
+                conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
+            run_id, _manifest = decision_store.prepare_actual_run(
+                state_db_path, house_dir, temp_dir,
+                manifest_paths=[item[1] for item in planned],
+            )
+            try:
+                for queued_id, _src, sub, filename, source_label, original_path in planned:
+                    decision_store.restore_committed_queue_file(conn, queued_id, run_id=run_id)
+                    print(f"✅ [{sub}] {filename} → [{source_label}] {original_path}")
+                    restored += 1
+            except BaseException as exc:
+                decision_store.finish_actual_run(conn, run_id, success=False, error=str(exc))
+                raise
+            decision_store.finish_actual_run(conn, run_id, success=True)
     finally:
         try:
             stack.close()

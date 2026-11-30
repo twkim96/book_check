@@ -1182,6 +1182,47 @@ def queue_exact_review_relationships_preserved(
     return all(keep_counts[key] >= count for key, count in source_counts.items())
 
 
+def exact_pair_refusal(conn, source_file_id, keep_file_id):
+    """Why ``exact_quarantine`` would refuse this pair, read-only, or None.
+
+    Mirrors the identity/relationship/coordinate guards so a batch can skip a
+    pair up front instead of aborting mid-run on it. The mutation re-checks
+    everything (and the bytes) itself.
+    """
+    source = _file_state(conn, source_file_id)
+    keep = _file_state(conn, keep_file_id)
+    for row in (source, keep):
+        path = Path(row["canonical_path"])
+        if not path.is_file() or path.is_symlink():
+            return "not_a_regular_file"
+    if source["protected"] or source["representative"]:
+        return "protected_source"
+    if keep["assignment_state"] not in {
+        "managed", "unassigned", "legacy_unresolved", "decision_required"
+    }:
+        return "keep_assignment_state"
+    if keep["assignment_state"] == "managed" and not keep["representative"]:
+        return "managed_keep_not_representative"
+    if source["assignment_state"] == "managed" and (
+        keep["assignment_state"] != "managed" or source["variant_id"] != keep["variant_id"]
+    ):
+        return "distinct_variant"
+    source_name, keep_name = Path(source["canonical_path"]).name, Path(keep["canonical_path"]).name
+    if (
+        analyze_name(source_name).get("core_title") == analyze_name(keep_name).get("core_title")
+        and classify_dedup_coordinate_relation(
+            source_name, keep_name,
+            left_span_ambiguous=bool(source["span_ambiguous"]),
+            right_span_ambiguous=bool(keep["span_ambiguous"]),
+        ) is None
+        and not decision_store.coordinates_compatible(
+            _coordinate_view(source), _coordinate_view(keep)
+        )
+    ):
+        return "coordinate_conflict"
+    return None
+
+
 def _exact_quarantine(
     conn,
     *,

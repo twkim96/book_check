@@ -644,3 +644,32 @@ def test_a_non_library_run_never_writes_the_project_or_extension_index(tmp_path)
         assert project is False
         assert file_index == state_db.parent / "file_index.json"
         assert file_list.parent == state_db.parent
+
+
+def test_plan_skips_reviews_of_an_older_file_version(tmp_path):
+    graph = _house_review_graph(
+        tmp_path,
+        {"갱신 작품 1-3.txt": "본문 " * 200, "갱신 작품 사본 1-3.txt": "본문 " * 200},
+        [("갱신 작품 사본 1-3.txt", "갱신 작품 1-3.txt", "text_equivalent")],
+    )
+    conn = graph["conn"]
+    try:
+        changed = graph["house"] / "갱신 작품 1-3.txt"
+        changed.write_text("새 본문 " * 300, encoding="utf-8")
+        with decision_store.transaction(conn):
+            decision_store.reconcile_file_metadata(conn, changed, source="house")
+        dedup_mutations.refresh_user_approved_snapshot(
+            conn, graph["rows"]["갱신 작품 1-3.txt"]["file_id"]
+        )
+        assert run_house_cleanup_once.build_plan(conn) == []
+    finally:
+        conn.close()
+
+
+def test_same_name_keep_prefers_the_larger_copy_over_the_shallower_path():
+    small = {"name": "같은 이름 1-3.txt", "path": "/h/같은 이름 1-3.txt", "size": 1_000,
+             "ext": ".txt", "effective_max": 3, "unit": "화", "complete": False}
+    large = {**small, "path": "/h/ㄱ/폴더/같은 이름 1-3.txt", "size": 400_000}
+    assert run_house_cleanup_once._better_house_entry(small, large) is large
+    twin = {**small, "path": "/h/ㄱ/같은 이름 1-3.txt"}
+    assert run_house_cleanup_once._better_house_entry(twin, small) is small

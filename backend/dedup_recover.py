@@ -578,10 +578,7 @@ def run(args):
             else:
                 group_ids = [args.group_id]
             if args.operation_id is None and args.group_id is None:
-                operation_ids = [row[0] for row in conn.execute(
-                    "SELECT operation_id FROM operations WHERE state IN ('planned', 'fs_done', 'db_done') "
-                    "AND action != 'managed_folder_relocate_item' ORDER BY operation_id"
-                )]
+                operation_ids = _standalone_unfinished_operation_ids(conn)
             elif args.operation_id is not None:
                 operation_ids = [args.operation_id]
             else:
@@ -604,10 +601,7 @@ def run(args):
                 with _group_lock(conn, group_id):
                     group_outcomes[group_id] = recover_operation_group(conn, group_id)
             if args.operation_id is None and args.group_id is None:
-                operation_ids = [row[0] for row in conn.execute(
-                    "SELECT operation_id FROM operations WHERE state IN ('planned', 'fs_done', 'db_done') "
-                    "AND action != 'managed_folder_relocate_item' ORDER BY operation_id"
-                )]
+                operation_ids = _standalone_unfinished_operation_ids(conn)
             outcomes = {
                 operation_id: decision_store.recover_interrupted_operation(conn, operation_id)
                 for operation_id in operation_ids
@@ -708,6 +702,26 @@ def run(args):
         raise RuntimeError(f"unsupported command: {args.command}")
     finally:
         conn.close()
+
+
+def _standalone_unfinished_operation_ids(conn) -> list[int]:
+    """Unfinished operations that recover on their own.
+
+    Managed-folder relocate items and folder-quarantine items belong to their
+    folder group: when that group could not be recovered (stale/failed) the
+    items wait for review instead of being moved one by one.
+    """
+    return [row[0] for row in conn.execute(
+        """
+        SELECT operation_id FROM operations AS o
+        WHERE o.state IN ('planned', 'fs_done', 'db_done')
+          AND o.action != 'managed_folder_relocate_item'
+          AND NOT (o.action = 'user_quarantine' AND EXISTS (
+                SELECT 1 FROM operation_groups AS g
+                WHERE g.run_id = o.run_id AND g.action = 'user_folder_quarantine'))
+        ORDER BY o.operation_id
+        """
+    )]
 
 
 def main(argv=None):

@@ -34,7 +34,7 @@
 
 일반 이름·위치 정리는 현재 분석 core/readable/query/작가/좌표가 동일할 때 기존 file ID와 관계를 유지한다. 공식 제목 확인으로 검색 제목만 교정하는 경우와 core가 바뀌는 경우는 [제목 교정](titles-and-series.md#제목-교정과-재입고)의 조건을 따른다.
 
-관리 폴더를 생성하거나 현재 폴더를 `primary/edition/auxiliary`로 등록할 수 있다. 폴더 이동·전체 격리는 DB 도서·JPG/ZIP 등 부속 파일·빈 하위 폴더를 group으로 묶는다. symlink·root 밖 목적지·기존 목적지·stale·다른 작품 혼재를 차단하고 자동 suffix나 덮어쓰기를 하지 않는다. 전체 격리는 `user_approved_folder_discard` 아래에 보존한다. 관리 폴더 생성·등록은 활성 작품에만 허용하고, 어떤 상태로든 등록된 경로(퇴역 폴더 포함)로 등록·이동하지 않는다. 기존 폴더 등록은 실행 직전 도서·하위 폴더를 계획과 actual manifest로 다시 대조한다. 사용자 승인 격리 미리보기는 같은 variant의 모든 활성 멤버(큐·temp 포함)를 세고, 지문 없는 파일도 identity를 계획 SHA에 넣는다. 활성 alias가 경로로 쓰는 폴더는 격리를 막는다(퇴역하면 Doctor `alias_route_invalid`가 모든 관리 변경을 막기 때문). 격리 직전 lock 안에서 도서마다 SHA를 계산해 journal과 2단계 근거에 남기고, 자식 operation을 group에 연결한다. 중간 DB 실패는 group 복구로 되돌린다. 폴더 이동 group이 `failed`·`stale`로 닫히면 자식 journal도 함께 닫힌다.
+관리 폴더를 생성하거나 현재 폴더를 `primary/edition/auxiliary`로 등록할 수 있다. 폴더 이동·전체 격리는 DB 도서·JPG/ZIP 등 부속 파일·빈 하위 폴더를 group으로 묶는다. symlink·root 밖 목적지·기존 목적지·stale·다른 작품 혼재를 차단하고 자동 suffix나 덮어쓰기를 하지 않는다. 전체 격리는 `user_approved_folder_discard` 아래에 보존한다. 격리 미리보기의 관계 영향은 실제 동작대로 "대표 해제 · 판본/작품에 남는 파일 없음"으로 표시한다(판본·작품 행은 복원을 위해 활성으로 남는다). 폴더·격리 탭은 대기열에 넣은 작업을 끝까지 따라가 실패·재확인을 화면에 표시하고, 폴더 정리는 상세에서 새로 읽은 관리 폴더 ID로 연다. 관리 폴더 생성·등록은 활성 작품에만 허용하고, 어떤 상태로든 등록된 경로(퇴역 폴더 포함)로 등록·이동하지 않는다. 기존 폴더 등록은 실행 직전 도서·하위 폴더를 계획과 actual manifest로 다시 대조한다. 사용자 승인 격리 미리보기는 같은 variant의 모든 활성 멤버(큐·temp 포함)를 세고, 지문 없는 파일도 identity를 계획 SHA에 넣는다. 활성 alias가 경로로 쓰는 폴더는 격리를 막는다(퇴역하면 Doctor `alias_route_invalid`가 모든 관리 변경을 막기 때문). 격리 직전 lock 안에서 도서마다 SHA를 계산해 journal과 2단계 근거에 남기고, 자식 operation을 group에 연결한다. 중간 DB 실패는 group 복구로 되돌린다. 폴더 이동 group이 `failed`·`stale`로 닫히면 자식 journal도 함께 닫힌다.
 
 작품 merge는 bytes 이동 없이 variant·폴더·alias를 이전하고 source work를 retired 이력으로 보존한다. primary가 충돌하면 유지 work의 primary를 남기고 source는 edition으로 바꾼다. split은 선택 variant와 폴더가 양방향으로 맞아야 하며 같은 폴더에 미선택 variant가 남으면 먼저 물리 폴더를 나눠야 한다. 제목 교정 일괄 실행은 계획 확인 시점의 변경 목록만 보내고, 실행 오류는 확인 창 안에 표시한다. 재확인이 실패하면 이전 미리보기·계획을 지워 실행할 수 없게 한다. 현재 관계에 모순된 과거 active decision은 삭제하지 않고 퇴역시키며 preview SHA에 퇴역 목록을 포함한다. 병합·분리 미리보기는 퇴역할 판단의 수와 ID·판정·판본 쌍을 보여준다.
 
@@ -64,6 +64,6 @@ UI는 숫자 ID 직접 입력 대신 작품 검색·폴더 추천을 사용한�
 
 ## AI 검토 경로
 
-검토함은 기본 `사람 검토`와 `AI 후속`·`보존`·`전체` 보기로 나눈다. AI 의견은 사람 결정과 구분해 review evidence에 저장하며, 유효한 현재 파일 증거가 없는 평가는 사람 검토로 돌아온다. 파일 탐색의 검토 필터와 대시보드 사람 검토 수도 같은 경로를 따른다. 분류·증거 기록 절차는 [AI 직접 검토 운영](../operations/ai-review.md#ai-평가와-사람-검토-분리)을 따른다.
+검토함은 기본 `사람 검토`와 `AI 후속`·`보존`·`전체` 보기로 나눈다. AI 의견은 사람 결정과 구분해 review evidence에 저장하며, 유효한 현재 파일 증거가 없는 평가는 사람 검토로 돌아온다. 파일 탐색의 검토 필터와 대시보드 사람 검토 수도 같은 사람 검토 판정을 쓰되, 대시보드는 열린 검토 관계 수(검토함 기준, queue 포함)이고 탐색 필터는 queue 밖 활성 파일 기준이다. schema 20에서는 격리 정리 파이프라인이 사람 확인(`human_review`·`blocked`)으로 남긴 항목 수도 대시보드 다음 작업에 따로 표시한다. 분류·증거 기록 절차는 [AI 직접 검토 운영](../operations/ai-review.md#ai-평가와-사람-검토-분리)을 따른다.
 
 화면 상단은 `/health`를 확인해 서버 연결 실패나 DB 장애와 WAL 복구용 백업 상태를 표시한다. 복구 작업은 [SQLite WAL 복구](../operations/state-maintenance.md#실행-중-wal-연결-장애)를 따른다.

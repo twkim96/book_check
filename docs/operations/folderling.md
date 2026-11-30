@@ -48,7 +48,7 @@ PYTHONPATH=backend .venv/bin/python backend/dedup_recover.py doctor
 
 source/destination 교체, root 부모 symlink, 충돌·stale 증거가 있으면 수동 확인하고 파일을 보존한다. backup·manifest·journal을 지워 Doctor를 조용하게 만들지 않는다. `recover --run`의 순서와 lock은 다음과 같다. 각 group은 해당 run root의 lock 안에서 복구한다.
 1. 자기 항목을 소유한 group(디렉터리 입고·관리 폴더 생성/이동/채택·폴더 격리)
-2. 남은 개별 operation(다시 조회)
+2. 남은 개별 operation(다시 조회). 폴더 격리 run의 `user_quarantine` 항목은 폴더 group 소유라서 개별 복구하지 않는다. group이 stale/failed로 끝나면 항목은 수동 확인으로 남는다.
 3. 묶음 group(`manual_house_cleanup_restore`·`volume_false_series_restore`·`quarantine_cleanup_1_4_4_revalidation`): 자식 operation의 결과로 닫는다. `db_done`이고 자식이 모두 committed이면 committed, 그 밖은 자식 상태를 남긴 `failed`다. 실패한 묶음 작업의 계획은 다시 세운다.
 
 CLI가 실제 run이 없는 id(`purge-<uuid>`)로 lock을 잡을 때도 DB 경로 lock이 아니라 이 DB의 최근 run root lock을 잡는다. 구 schema·미완료 payload migration은 [별도 변환 절차](state-maintenance.md#schema-변환과-rollback)로 해결한다.

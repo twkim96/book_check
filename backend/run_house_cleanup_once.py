@@ -67,8 +67,12 @@ def _entry(row):
 
 
 def _better_house_entry(left, right):
-    """Use content/completeness rules, then prefer the shallower identical name."""
-    if left["name"] == right["name"]:
+    """Use content/completeness rules, then prefer the shallower identical name.
+
+    The path tie-break applies only to same-name copies of the same size; a
+    same-name copy that is larger goes through the completeness rules.
+    """
+    if left["name"] == right["name"] and left["size"] == right["size"]:
         return min(
             (left, right),
             key=lambda entry: (
@@ -265,6 +269,13 @@ def build_plan(conn, scope="queueable", review_ids=None):
         if row["source"] != "house" or right["source"] != "house":
             continue
         if not row["active"] or not right["active"]:
+            continue
+        if (
+            row["current_fingerprint_id"] != row["left_fingerprint_id"]
+            or right["current_fingerprint_id"] != row["right_fingerprint_id"]
+        ):
+            # Evidence for an older version of either file: the mutation
+            # boundary would refuse it mid-batch, so it never enters the plan.
             continue
         if (
             (row["protected"] or right["protected"])

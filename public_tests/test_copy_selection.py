@@ -288,3 +288,19 @@ def test_a_managed_variant_member_never_enters_the_cleanup_queue(tmp_path):
             )
     finally:
         conn.close()
+
+
+def test_recall_sweep_treats_a_short_file_as_nothing_to_recall(tmp_path):
+    house, temp = tmp_path / 'house', tmp_path / 'temp'
+    house.mkdir(); temp.mkdir()
+    (house / '짧은 글 1-2.txt').write_text('짧은 본문', encoding='utf-8')
+    (house / '긴 글 1-100.txt').write_text('\n'.join(_lines()), encoding='utf-8')
+    index = tmp_path / 'file_index.json'; db = tmp_path / 'state.sqlite3'
+    generate_file_list([str(house)], str(tmp_path / 'file_list.json'), str(index), state_db_path=str(db))
+    args = duplicate_auditor.build_parser().parse_args([
+        '--house', str(house), '--temp', str(temp), '--index', str(index), '--state-db', str(db),
+        '--content-recall-sweep',
+    ])
+    result = duplicate_auditor.run_audit(args)
+    assert 'content_recall_sweep_incomplete' not in result.stop_reasons
+    assert 'content_recall_sweep_unavailable_files' not in result.coverage_reasons

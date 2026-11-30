@@ -271,3 +271,33 @@ def test_a_failing_final_doctor_still_closes_the_actual_run(tmp_path, monkeypatc
         ).fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def test_index_deployment_recovery_never_overwrites_an_externally_changed_copy(tmp_path):
+    from scanner import INDEX_GENERATION_FILENAME
+
+    house = tmp_path / "house"
+    (house / "ㅂ").mkdir(parents=True)
+    (house / "ㅂ" / "배포 작품 1-3.txt").write_text("배포 본문", encoding="utf-8")
+    state_db = tmp_path / "state.sqlite3"
+    decision_store.initialize_state_db(state_db).close()
+    base = tmp_path / "project"
+    base.mkdir()
+    file_list, file_index = base / "file_list.json", base / "file_index.json"
+    assert generate_file_list([str(house)], str(file_list), str(file_index), state_db_path=str(state_db))
+    house_index = house / "file_index.json"
+    extension_index = base / "extension" / "file_index.json"
+    extension_index.parent.mkdir()
+    house_index.write_text("{}", encoding="utf-8")
+    extension_index.write_text("{}", encoding="utf-8")
+    paths = [file_list, file_index, base / INDEX_GENERATION_FILENAME, house_index, extension_index]
+    folderling._capture_index_deployment([str(path) for path in paths], str(base))
+    # After the crash someone replaced the extension copy by hand.
+    extension_index.write_text('{"edited": true}', encoding="utf-8")
+
+    outcomes = folderling.recover_pending_index_deployments(
+        str(base), file_list_path=str(file_list), file_index_path=str(file_index),
+        house_index_path=str(house_index), extension_index_path=str(extension_index),
+    )
+    assert [outcome["status"] for outcome in outcomes] == ["needs_review"]
+    assert extension_index.read_text(encoding="utf-8") == '{"edited": true}'

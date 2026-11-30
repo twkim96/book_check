@@ -1336,3 +1336,47 @@ def test_cli_discard_runs_under_a_fresh_actual_run_and_manifest(tmp_path, capsys
         conn.close()
     assert op[0] != origin_run, "a new, approved run owns the move"
     assert run[0] == "finished" and run[1]
+
+
+def test_cli_queue_restore_runs_under_its_own_fresh_actual_run(tmp_path):
+    import restore_suspects
+
+    house, temp = tmp_path / "house", tmp_path / "temp"
+    house.mkdir()
+    temp.mkdir()
+    state_db = tmp_path / ".state" / "dedup.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        keep = _add_text(conn, temp / "batch" / "되돌림 작품 1-10 완.txt", "temp", "기준 본문\n" * 50)
+        moved = _add_text(conn, house / "ㄷ" / "되돌림 작품 1-10.txt", "house", "기존 본문\n" * 50)
+        review_id = _add_review(conn, keep, moved, "longer_unresolved")
+    finally:
+        conn.close()
+    with mutation_lock_for_roots(house, temp, "test-house-review-move"):
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            queue_run = _approve(conn, state_db, house, temp)
+            dedup_mutations.house_review_move(
+                conn, review_id=review_id, move_file_id=moved["file_id"], keep_file_id=keep["file_id"],
+                classification="longer_unresolved", queue_dir=temp / "trash_bin" / "warning", run_id=queue_run,
+            )
+            decision_store.finish_actual_run(conn, queue_run, success=True)
+        finally:
+            conn.close()
+
+    restore_suspects._restore_managed_queue(
+        str(temp), str(state_db), False, file_id=moved["file_id"], house_dir=str(house),
+    )
+
+    conn = decision_store.connect_state_db_readonly(state_db)
+    try:
+        restore_run = conn.execute(
+            "SELECT run_id FROM operations WHERE action = 'queue_restore' AND state = 'committed'"
+        ).fetchone()[0]
+        assert restore_run != queue_run
+        assert conn.execute(
+            "SELECT state FROM actual_runs WHERE run_id = ?", (restore_run,)
+        ).fetchone()[0] == "finished"
+        assert (house / "ㄷ" / "되돌림 작품 1-10.txt").is_file()
+    finally:
+        conn.close()

@@ -3953,11 +3953,20 @@ def run_audit(args):
                 if persistent is not None and entry.path not in persistent.fingerprint_ids:
                     persistent.analysis(entry)
                 try:
-                    current = analyze_text_file(entry.path, budget=main_budget,
-                                                max_file_bytes=args.max_file_bytes)
+                    # Same anchor/strength settings as candidate analysis, so a
+                    # sweep fingerprint matches the one a candidate would make.
+                    current = analyze_text_file(
+                        entry.path, budget=main_budget, max_file_bytes=args.max_file_bytes,
+                        anchor_chars=args.anchor_chars, min_strong_chars=args.min_strong_chars,
+                    )
                 except BodyBudgetExceeded:
                     stop_reasons.append("body_budget_exhausted")
                     break
+                except (OSError, StaleInputDuringAnalysis):
+                    # The file changed or vanished under the sweep.
+                    stop_reasons.append("stale_input")
+                    preloaded_analyses[entry.path] = _stale_analysis(entry)
+                    continue
                 if not _analysis_matches_current(entry, current) or (previous and previous.raw_sha256 and previous.raw_sha256 != current.raw_sha256):
                     stop_reasons.append("stale_input")
                     preloaded_analyses[entry.path] = _stale_analysis(entry)
@@ -3967,6 +3976,10 @@ def run_audit(args):
                     if persistent is not None and entry.path in persistent.pending_identities:
                         current = persistent.store_analysis(entry, current) or current
                     preloaded_analyses[entry.path] = current
+                elif current.status in {"empty_text", "insufficient_text"}:
+                    # Too little text for a content signature: nothing to
+                    # recall, and not an incomplete sweep.
+                    coverage["content_recall_sweep_short_files"] += 1
                 else:
                     coverage["content_recall_sweep_unavailable_files"] += 1
                     stop_reasons.append("content_recall_sweep_incomplete")
@@ -3998,12 +4011,16 @@ def run_audit(args):
 
         candidates = merge_mandatory_candidates(candidates, mandatory_candidates)
         max_candidate_files = getattr(args, "max_candidate_files", None)
-        if max_candidate_files is not None:
+        selected_paths = set()
+
+        def limit_candidates(pool):
+            """Keep --max-candidate-files across both candidate passes."""
+            if max_candidate_files is None:
+                return pool
             selected = []
-            selected_paths = set()
             deferred_pairs = 0
             deferred_paths = set()
-            for candidate in candidates:
+            for candidate in pool:
                 pair_paths = {candidate.left.path, candidate.right.path}
                 if len(selected_paths | pair_paths) <= max_candidate_files:
                     selected.append(candidate)
@@ -4015,7 +4032,9 @@ def run_audit(args):
                 coverage["candidate_file_limit_deferred_pairs"] += deferred_pairs
                 coverage["candidate_file_limit_deferred_files"] += len(deferred_paths)
                 stop_reasons.append("candidate_file_limit")
-            candidates = selected
+            return selected
+
+        candidates = limit_candidates(candidates)
 
         results, budget, cache, stop_reasons = analyze_candidates(
             candidates,
@@ -4055,6 +4074,7 @@ def run_audit(args):
                     for reason in candidate.reasons:
                         if reason not in existing.reasons:
                             existing.reasons.append(reason)
+            new_candidates = limit_candidates(new_candidates)
             if new_candidates:
                 extra_results, _extra_budget, _extra_cache, stop_reasons = (
                     analyze_candidates(

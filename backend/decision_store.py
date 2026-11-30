@@ -3553,7 +3553,12 @@ def doctor_issues(
     return issues
 
 
-def restore_committed_queue_file(conn: sqlite3.Connection, file_id: str):
+def restore_committed_queue_file(conn: sqlite3.Connection, file_id: str, *, run_id: str | None = None):
+    """Return a committed queue file to its original place.
+
+    With ``run_id`` (the managed CLI path) the move runs under that fresh,
+    active actual run; without it, under the closed run of the queue move.
+    """
     from mutation_io import mutation_lock
     origin = conn.execute(
         """
@@ -3566,12 +3571,12 @@ def restore_committed_queue_file(conn: sqlite3.Connection, file_id: str):
     if origin is None:
         raise RuntimeError("committed queue origin not found")
     with mutation_lock(
-        conn, f"queue_restore:{file_id}", run_id=origin["run_id"]
+        conn, f"queue_restore:{file_id}", run_id=run_id or origin["run_id"]
     ):
-        return _restore_committed_queue_file(conn, file_id)
+        return _restore_committed_queue_file(conn, file_id, run_id=run_id)
 
 
-def _restore_committed_queue_file(conn: sqlite3.Connection, file_id: str):
+def _restore_committed_queue_file(conn: sqlite3.Connection, file_id: str, *, run_id: str | None = None):
     file_row = conn.execute(
         """
         SELECT f.*, CASE WHEN r.file_id IS NULL THEN 0 ELSE 1 END AS representative
@@ -3606,7 +3611,10 @@ def _restore_committed_queue_file(conn: sqlite3.Connection, file_id: str):
         raise RuntimeError("committed queue origin not found")
     queue_path = Path(file_row["canonical_path"])
     destination = Path(original["source_path"])
-    actual_run = _actual_run_for_operation(conn, original["run_id"])
+    actual_run = (
+        assert_active_actual_run(conn, run_id) if run_id is not None
+        else _actual_run_for_operation(conn, original["run_id"])
+    )
     assert_actual_run_path(actual_run, queue_path, "temp_root")
     if original["action"] == "house_review_move":
         assert_actual_run_path(actual_run, destination, "house_root")
@@ -3622,7 +3630,7 @@ def _restore_committed_queue_file(conn: sqlite3.Connection, file_id: str):
     with transaction(conn):
         operation_id = create_operation(
             conn,
-            run_id=original["run_id"],
+            run_id=run_id or original["run_id"],
             action="queue_restore",
             source_path=str(queue_path),
             dest_path=str(destination),

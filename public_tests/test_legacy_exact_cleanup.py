@@ -841,3 +841,33 @@ def test_exact_cleanup_quarantines_unprotected_legacy_duplicate(tmp_path):
     assert record["action"] == "exact_quarantine"
     assert Path(record["dest_path"]).is_file()
     assert Path(keep["canonical_path"]).is_file()
+
+
+def test_queue_exact_cleanup_skips_a_pair_with_conflicting_coordinates(tmp_path):
+    house = tmp_path / "house"
+    temp = tmp_path / "temp"
+    house.mkdir()
+    temp.mkdir()
+    state_db = tmp_path / ".state" / "dedup.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        # Same bytes, but explicit sibling volumes: exact_quarantine refuses
+        # them, so the cleanup must skip the pair instead of aborting.
+        _add(conn, temp / "trash_bin" / "warning" / "좌표 작품 1권.txt", "queue")
+        _add(conn, temp / "trash_bin" / "warning" / "좌표 작품 2권.txt", "queue")
+    finally:
+        conn.close()
+
+    run_id = _approve(state_db, house, temp)
+    records = deduplicator.cleanup_relationship_preserving_queue_exact_duplicates(
+        str(state_db), str(temp), run_id
+    )
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        decision_store.finish_actual_run(conn, run_id, success=True)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM files WHERE active = 1 AND source = 'queue'"
+        ).fetchone()[0] == 2
+    finally:
+        conn.close()
+    assert records == []

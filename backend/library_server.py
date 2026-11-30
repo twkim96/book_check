@@ -617,6 +617,15 @@ def dashboard_snapshot(config: LibraryServerConfig, runner: JobRunner) -> dict:
         pending_reviews = sum(get_review_route(conn, row) == "human" for row in conn.execute(
             "SELECT * FROM review_items WHERE state IN ('pending', 'deferred')"
         ).fetchall())
+        # Schema 20 quarantine items waiting for a person live outside
+        # review_items; count them so the dashboard does not read zero.
+        quarantine_human_review = 0
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'quarantine_items'"
+        ).fetchone():
+            quarantine_human_review = conn.execute(
+                "SELECT COUNT(*) FROM quarantine_items WHERE state IN ('human_review', 'blocked')"
+            ).fetchone()[0]
         no_ok_titles = conn.execute(
             """
             SELECT COUNT(DISTINCT fa.core_title)
@@ -668,6 +677,14 @@ def dashboard_snapshot(config: LibraryServerConfig, runner: JobRunner) -> dict:
             "href": "/review/queue",
             "severity": "warning",
         })
+    if quarantine_human_review:
+        next_actions.append({
+            "code": "quarantine_human_review",
+            "label": f"격리 정리 사람 확인 {quarantine_human_review:,}건",
+            "detail": "격리 정리 파이프라인이 사람 확인(human_review·blocked)으로 남긴 항목입니다.",
+            "href": "/review/queue",
+            "severity": "warning",
+        })
     if no_ok_titles:
         next_actions.append({
             "code": "metadata",
@@ -703,6 +720,7 @@ def dashboard_snapshot(config: LibraryServerConfig, runner: JobRunner) -> dict:
             "catalog_titles": catalog_titles,
             "titles_without_ok_metadata": no_ok_titles,
             "pending_reviews": pending_reviews,
+            "quarantine_human_review": quarantine_human_review,
         },
         "filesystem": {
             "folderling_pending": folderling_pending,

@@ -107,6 +107,7 @@ spine text 보완은 같은 core·선언 좌표와 명시 작가 호환, 공백 
 - 같은 쌍의 열린 review가 여럿이면 `exact_bytes`·`manual_review`가 자동 관계보다 우선하고, 목록에 없는 분류도 `metadata_only` 같은 약한 진단에 밀리지 않는다.
 - house 파일을 검토 큐로 옮기는 `house_review_move`는 대표·관리 판본 파일을 거부한다. 순서형 격리의 commit 근거는 실행 직전 고정한 역방향 본문 증명을 역방향 coverage로 남긴다.
 - 본문 읽기(`analyze_text_file`·`read_text_edges`)와 temp 스캔은 symlink를 따라가지 않으며, index의 절대경로·`..` 항목은 house 밖으로 나가지 않는다.
+- 일회성 house 정리 계획은 현재 fingerprint와 맞는 review만 쓰고, 같은 이름의 사본은 크기가 같을 때만 얕은 경로를 고르며 그 밖에는 완결성 규칙을 따른다. auditor 의심 그룹의 house 이동 대상에서 관리 판본 멤버를 뺀다. queue 정확 중복 정리는 실행이 거부할 쌍(symlink·관리 관계·좌표 충돌)을 미리 건너뛴다. auditor의 두 번째 후보 단계도 `--max-candidate-files` 한도를 따르며, recall sweep은 후보 분석과 같은 anchor 설정을 쓰고 짧은 파일을 미완료로 세지 않는다.
 - 반복·재배치 검색은 구분선과 회차 표지를 뺀 본문끼리 비교한다. 반복 블록 안의 구분선 한 줄이 반복을 고유 본문으로 바꾸지 않는다.
 - 중간 누락 후보와 반대편의 후속 내용이 함께 있거나 양쪽에 중요한 비반복 차이가 있으면 두 원본을 원래 위치에 유지하고 AI 검토로 남긴다. 작은 고유 문장이나 일부 수정은 기존 기준으로 처리하며 100% 원문 일치 규칙을 추가하지 않는다.
 - 비교 그래프·전체 문자·검색량 한도는 `text_preview.py`와 `copy_selection.py`가 기준이다. 선택 근거를 충분히 비교하지 못한 결과는 `coverage_limited`로 기록한다. 기존 엄격한 문자 보완 증거는 유지한다.

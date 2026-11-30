@@ -47,9 +47,9 @@ PYTHONPATH=backend .venv/bin/python backend/dedup_decisions.py discard --review-
 
 `restore_suspects.py`는 모르는 인자나 값이 빠진 인자를 거부한다(오타가 범위 제한을 풀지 않는다). 검토 처리함 `delete`로 옮긴 파일이 보호·대표면 claim과 실행 직전 모두 거부한다. 검토 큐 목록을 물리 카테고리로 보면 그 폴더의 DB 연결 파일이 route와 함께 보인다.
 
-`dedup_decisions.py discard --run`은 웹 격리와 같은 관리형 경로다: Doctor·새 backup 뒤 일회성 actual run을 승인하고, 버릴 파일과 keep의 manifest를 만든 run으로 옮긴다(원 큐 이동의 run을 재사용하지 않는다). keep은 house 파일이어야 한다. `ai_review_tools.py`는 근거를 얻지 못하면 종료 코드 1을 낸다.
+`restore_suspects.py --run`도 같은 방식으로 Doctor·새 backup 뒤 일회성 actual run을 승인하고, 복원할 queue 파일 전부의 manifest를 만든 run으로 되돌린다(`--house` 필요). `dedup_decisions.py`의 decide·cancel·correct·protect·representative `--run`은 실행 전 Doctor와 새 backup을 거친다. `dedup_decisions.py discard --run`은 웹 격리와 같은 관리형 경로다: Doctor·새 backup 뒤 일회성 actual run을 승인하고, 버릴 파일과 keep의 manifest를 만든 run으로 옮긴다(원 큐 이동의 run을 재사용하지 않는다). keep은 house 파일이어야 한다. `ai_review_tools.py`는 근거를 얻지 못하면 종료 코드 1을 낸다.
 
-`restore_suspects.py --run`과 `dedup_decisions.py discard --run`은 실행마다 한 번 root lock 안에서 Doctor가 깨끗한지 확인하고 새 DB backup(`before_queue_restore_*`·`before_human_quarantine_*`)을 만든다. 출력에 backup 경로가 남는다. 파일 이동은 원 queue 이동의 actual run root를 재사용한다. discard는 keep이 house 파일인지, 양쪽의 dev·inode·size·mtime이 기록과 같은지 다시 확인한다. queue 파일 조회는 NFC 경로로 한다. house review 이동을 되돌리는 `queue_restore`가 중단되면 recovery가 house root를 목적지로 인정해 queue로 rollback한다.
+`restore_suspects.py --run`과 `dedup_decisions.py discard --run`은 실행마다 한 번 root lock 안에서 Doctor가 깨끗한지 확인하고 새 DB backup(`before_queue_restore_*`·`before_human_quarantine_*`)을 만든다. 출력에 backup 경로가 남는다. discard는 keep이 house 파일인지, 양쪽의 dev·inode·size·mtime이 기록과 같은지 다시 확인한다. queue 파일 조회는 NFC 경로로 한다. house review 이동을 되돌리는 `queue_restore`가 중단되면 recovery가 house root를 목적지로 인정해 queue로 rollback한다.
 
 house 복원은 관계를 distinct/variant로 닫고 원래 빈 경로로 복원한다. `same_content`는 비대표 격리를 preview하며 다른 pending/deferred 관계가 남으면 discard를 거부한다. 웹 quarantine 복원은 현재 활성 비교 파일과 distinct verdict를 함께 저장한다. 목적지 충돌은 덮어쓰기나 자동 suffix로 해결하지 않는다. [현재 identity 재검증](../SPEC/state-and-index.md#identity와-ctime-보정)을 통과한 계획만 실제 적용한다.
 

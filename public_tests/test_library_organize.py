@@ -971,3 +971,31 @@ def test_folder_adopt_rejects_a_book_changed_after_the_actual_manifest(tmp_path,
         assert raw.execute("SELECT COUNT(*) FROM work_folders WHERE state = 'active'").fetchone()[0] == 0
     finally:
         raw.close()
+
+
+def test_folder_quarantine_items_are_not_recovered_one_by_one(tmp_path):
+    import dedup_recover
+
+    state_db, house, temp, index, source, _, _ = _fixture(tmp_path)
+    folder = source.parent
+    plan = folder_quarantine_preview(
+        state_db, house_dir=house, temp_dir=temp, folder_path=str(folder)
+    )
+    apply_folder_quarantine(
+        state_db, house_dir=house, temp_dir=temp, index_path=index,
+        folder_path=str(folder), confirm_count=plan["item_count"],
+        confirm_plan_sha256=plan["plan_sha256"],
+    )
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        # A crash-left item whose folder group could not be recovered.
+        with decision_store.transaction(conn):
+            conn.execute(
+                "UPDATE operations SET state = 'fs_done' WHERE action = 'user_quarantine'"
+            )
+        assert conn.execute(
+            "SELECT COUNT(*) FROM operations WHERE action = 'user_quarantine' AND state = 'fs_done'"
+        ).fetchone()[0] == 1
+        assert dedup_recover._standalone_unfinished_operation_ids(conn) == []
+    finally:
+        conn.close()
