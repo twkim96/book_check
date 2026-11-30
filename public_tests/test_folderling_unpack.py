@@ -301,3 +301,43 @@ def test_index_deployment_recovery_never_overwrites_an_externally_changed_copy(t
     )
     assert [outcome["status"] for outcome in outcomes] == ["needs_review"]
     assert extension_index.read_text(encoding="utf-8") == '{"edited": true}'
+
+
+def test_folder_intake_leaves_os_metadata_files_out_of_the_library(tmp_path):
+    from io import StringIO
+    from pathlib import Path
+
+    house, temp = tmp_path / "house", tmp_path / "temp"
+    house.mkdir()
+    temp.mkdir()
+    source = temp / "폴더 작품"
+    source.mkdir()
+    (source / "폴더 작품 1권.epub").write_bytes(b"book one")
+    (source / "cover.jpg").write_bytes(b"cover")
+    (source / ".DS_Store").write_bytes(b"finder")
+    (source / "._cover.jpg").write_bytes(b"appledouble")
+    state_db = tmp_path / "state.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        backup = decision_store.backup_state_db(conn, tmp_path / "backup.sqlite3")
+        decision_store.issue_actual_run_token(conn, str(backup), house_dir=house, temp_dir=temp)
+    finally:
+        conn.close()
+    run_id = decision_store.prepare_actual_run(state_db, house, temp)[0]
+
+    destination = folderling.move_to_house(
+        str(source), str(house), str(house / "_최근"), "폴더 작품", StringIO(), "",
+        state_db_path=str(state_db), run_id=run_id,
+    )
+
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        decision_store.finish_actual_run(conn, run_id, success=True)
+        names = sorted(Path(row[0]).name for row in conn.execute(
+            "SELECT canonical_path FROM files WHERE active = 1"))
+        assert names == ["cover.jpg", "폴더 작품 1권.epub"]
+        assert decision_store.doctor_issues(conn) == []
+    finally:
+        conn.close()
+    assert sorted(p.name for p in Path(destination).iterdir()) == ["cover.jpg", "폴더 작품 1권.epub"]
+    assert list(source.iterdir()) == []   # same as before: only the emptied folder remains

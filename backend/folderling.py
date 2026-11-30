@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -464,6 +465,35 @@ def _atomic_publish_file(source, destination):
 DIRECTORY_INTAKE_ACTION = "directory_house_ingest"
 
 
+# Files the operating system writes into any folder a person opens (Finder,
+# Explorer). They are not library content: a folder intake neither registers
+# nor moves them, and removes them from the source once the intake commits.
+_OS_METADATA_NAMES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini", "Icon\r", ".localized"})
+
+
+def is_os_metadata_file(name):
+    return name in _OS_METADATA_NAMES or name.startswith("._")
+
+
+def _remove_os_metadata_files(source_root):
+    """Best-effort removal of OS metadata left in a committed intake source."""
+    removed = []
+    for root, dirs, files in os.walk(source_root, followlinks=False):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+        for filename in files:
+            if not is_os_metadata_file(filename):
+                continue
+            path = os.path.join(root, filename)
+            try:
+                info = os.lstat(path)
+                if stat.S_ISREG(info.st_mode):
+                    os.unlink(path)
+                    removed.append(path)
+            except OSError:
+                continue
+    return removed
+
+
 def _directory_source_inventory(source_root, destination_root):
     """Capture one immutable, no-follow directory intake manifest."""
     from mutation_io import inspect_regular_file
@@ -483,6 +513,10 @@ def _directory_source_inventory(source_root, destination_root):
             source = os.path.join(root, filename)
             if os.path.islink(source):
                 raise RuntimeError(f"directory intake contains a symlink: {source}")
+            if is_os_metadata_file(filename):
+                # A Finder visit rewrites these; registered, they would put
+                # Doctor at stale_snapshot for every later managed change.
+                continue
             relative = os.path.relpath(source, source_root)
             normalized_relative = normalize_nfc(relative)
             if normalized_relative in normalized_paths:
@@ -781,6 +815,7 @@ def _ingest_directory_group(conn, source_root, destination_root, run_id):
             decision_store.transition_operation_group(conn, group_id, "fs_done")
             decision_store.transition_operation_group(conn, group_id, "db_done")
             decision_store.transition_operation_group(conn, group_id, "committed")
+        _remove_os_metadata_files(source_root)
         return {
             "group_id": group_id,
             "resumed_from_group_id": prior_group["group_id"] if prior_group else None,
