@@ -33,6 +33,10 @@ SUPPRESSION_VERSION = "1.5.4-context-v2"
 # is used only to collapse multiple open rows for the same unordered file pair;
 # superseded rows retain their evidence for audit/recovery.
 _REVIEW_CLASSIFICATION_PRIORITY = {
+    # Byte-identical proof and an explicit human review request are never
+    # collapsed into a weaker automatic relation.
+    "exact_bytes": 110,
+    "manual_review": 105,
     "text_equivalent": 100,
     "epub_equivalent": 100,
     "ordered_body_match": 95,
@@ -49,13 +53,17 @@ _REVIEW_CLASSIFICATION_PRIORITY = {
 }
 
 
+_INCLUDES_SIDE_STORY = re.compile(r"외전\s*포함|외포")
+
+
 def terminal_epub_volume(name: str) -> tuple[str, int] | None:
     """Return a conservative base/volume pair for ``Title 05.epub`` names."""
     path = Path(str(name))
     if path.suffix.casefold() != ".epub":
         return None
     stem = unicodedata.normalize("NFKC", path.stem).strip()
-    match = re.fullmatch(r"(.+?)\s+(0*[1-9]\d{0,2})", stem)
+    # 1..99 only: three-digit trailing numbers are usually episode labels.
+    match = re.fullmatch(r"(.+?)\s+(0*[1-9]\d?)", stem)
     if match is None:
         return None
     base = re.sub(r"[^0-9A-Za-z가-힣]+", "", match.group(1)).casefold()
@@ -80,6 +88,9 @@ def side_story_vs_numbered_epub_volume(left_name: str, right_name: str) -> bool:
     left_path = Path(str(left_name))
     right_path = Path(str(right_name))
     if left_path.suffix.casefold() != ".epub" or right_path.suffix.casefold() != ".epub":
+        return False
+    if _INCLUDES_SIDE_STORY.search(left_path.stem) or _INCLUDES_SIDE_STORY.search(right_path.stem):
+        # "1권 (외전 포함)" is a numbered volume that also carries a side story.
         return False
     left_side = is_side_story(left_path.name)
     right_side = is_side_story(right_path.name)
@@ -107,6 +118,8 @@ def structurally_distinct_epub_books(left_name: str, right_name: str) -> bool:
     right_path = Path(str(right_name))
     if left_path.suffix.casefold() != ".epub" or right_path.suffix.casefold() != ".epub":
         return False
+    if _INCLUDES_SIDE_STORY.search(left_path.stem) or _INCLUDES_SIDE_STORY.search(right_path.stem):
+        return False
     left = decision_store.coordinate_fields_from_name(left_path.name)
     right = decision_store.coordinate_fields_from_name(right_path.name)
     if (
@@ -116,7 +129,25 @@ def structurally_distinct_epub_books(left_name: str, right_name: str) -> bool:
         or right.get("coordinate_kind") is None
     ):
         return False
-    return not decision_store.coordinates_compatible(left, right)
+    if (left.get("part_num") is not None and right.get("part_num") is not None
+            and left["part_num"] != right["part_num"]):
+        return True
+    # Only disjoint coordinates of the same kind prove two different books.
+    # A compilation vs. one of its volumes, a range vs. a member, or main
+    # vs. volume may hold the same text and stays reviewable.
+    if left["coordinate_kind"] != right["coordinate_kind"]:
+        return False
+    kind = left["coordinate_kind"]
+    if kind == "volume":
+        return (left.get("volume_num"), left.get("volume_den")) != (
+            right.get("volume_num"), right.get("volume_den"))
+    if kind in {"episode", "part"}:
+        spans = [(side.get("episode_start"), side.get("episode_end")) for side in (left, right)]
+        if any(None in span for span in spans):
+            return False
+        (a_start, a_end), (b_start, b_end) = spans
+        return a_end < b_start or b_end < a_start
+    return False
 
 
 def diagnostic_only_review_reason(
@@ -297,7 +328,8 @@ def find_redundant_open_reviews(conn, *, excluded_review_ids=()) -> list[dict]:
             key=lambda row: (
                 int(row["current_evidence"]),
                 int(bool(row["queue_path"])),
-                _REVIEW_CLASSIFICATION_PRIORITY.get(row["classification"], 0),
+                # An unlisted classification still outranks the weak noise ones.
+                _REVIEW_CLASSIFICATION_PRIORITY.get(row["classification"], 50),
                 int(row["review_id"]),
             ),
         )

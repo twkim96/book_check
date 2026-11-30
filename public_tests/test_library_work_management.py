@@ -635,3 +635,13 @@ def test_work_split_rejects_selected_folder_without_selected_variant(tmp_path):
         f"selected_folder_has_no_selected_variants:{unrelated_folder}"
         in plan["blocked_reasons"]
     )
+
+
+def test_a_title_with_no_alias_key_simply_has_no_route(tmp_path):
+    state_db = tmp_path / "state.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    try:   # a [[...]]-protected core that is only a status word, a blank folder name
+        assert resolve_work_route(conn, core_title="19금", folder_name="   ") == {
+            "status": "no_alias", "matched": False}
+    finally:
+        conn.close()

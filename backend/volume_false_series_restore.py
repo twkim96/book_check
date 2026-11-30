@@ -23,6 +23,7 @@ from mutation_io import (
     mutation_lock_for_roots,
 )
 from project_paths import FILE_INDEX, HOUSE_DIR, STATE_DB, TEMP_DIR
+from state_repository import sqlite_file_uri
 
 
 SOURCE_ACTION = "volume_group_merge"
@@ -43,7 +44,7 @@ def _json_hash(payload: Mapping[str, object]) -> str:
 
 def _connect_readonly(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(
-        f"file:{Path(path).expanduser().resolve().as_posix()}?mode=ro",
+        sqlite_file_uri(Path(path).expanduser().resolve(), "mode=ro"),
         uri=True,
         timeout=5,
     )
@@ -759,8 +760,12 @@ def apply_restore_plan(
             with decision_store.transaction(conn):
                 decision_store.transition_operation_group(conn, group_id, "committed")
 
+            managed_folders = {row[0] for row in conn.execute(
+                "SELECT canonical_path FROM work_folders WHERE state = 'active'")}
             for group in plan["false_groups"]:
                 folder = Path(str(group["destination_parent"]))
+                if decision_store.canonicalize_path(folder) in managed_folders:
+                    continue   # a managed work folder stays (Doctor: managed_folder_missing)
                 try:
                     folder.rmdir()
                 except OSError:

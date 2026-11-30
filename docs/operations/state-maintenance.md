@@ -23,7 +23,7 @@
 
 ## SQLite backup과 retention
 
-상태 변경 작업은 검증 SQLite online backup을 만든다. 최신 backup은 작업 종류와 관계없이 공용 retention의 최신 10개를 유지한다. approved/active actual run·unfinished operation/group·migration rollback/legacy evidence가 참조하는 backup은 추가 보호한다. symlink·여러 hardlink 파일은 자동 제거하지 않는다. 보호 계산은 `decision_store.protected_state_backup_paths`, 정책은 `prune_state_backups`가 기준이다.
+상태 변경 작업은 검증 SQLite online backup을 만든다. backup은 숨김 임시 이름에 쓰고, DELETE journal 모드로 바꿔 혼자 열리는 파일로 만든다. 무결성 검사와 fsync를 마친 뒤 최종 이름을 준다. 중단된 backup은 신뢰할 이름을 남기지 않는다. 오래된 backup 정리는 `.state_archive.lock`을 기다리지 않고 시도하며, cold archive가 실행 중이면 이번 정리를 건너뛴다. 삭제는 폴더 descriptor 기준으로 같은 inode·단일 link일 때만 한다. 최신 backup은 작업 종류와 관계없이 공용 retention의 최신 10개를 유지한다. approved/active actual run·unfinished operation/group·migration rollback/legacy evidence가 참조하는 backup은 추가 보호한다. symlink·여러 hardlink 파일은 자동 제거하지 않는다. 보호 계산은 `decision_store.protected_state_backup_paths`, 정책은 `prune_state_backups`가 기준이다.
 
 완료 run의 오래된 backup을 hot retention이 직접 지우는 기존 정책과 cold archive는 아직 하나의 장기 수명주기로 통합되지 않았다. 과거 actual_runs 참조가 반드시 hot 실파일로 남는다고 가정하지 않는다. 참조 schema·복원 조회 없는 일괄 보호/참조 재작성/삭제는 하지 않는다. [남은 설계](../TODO.md#보류된-설계와-계측)를 따른다.
 
@@ -33,7 +33,7 @@ DB·WAL/SHM·과거 fingerprint/pair·manifest를 용량만 보고 삭제하거�
 
 도서 관리 서버가 열어 둔 SQLite WAL 파일이 사라지거나 다른 파일로 바뀌면 `/health`가 `wal_disconnected`와 HTTP 503을 반환한다. 도서 관리 화면에 복구 상태가 표시되고, 컨트롤서버에는 health 실패와 도서 관리 로그가 남는다. DB 조회와 변경 요청은 중단되며 작업 이력 조회와 대기 작업 취소는 가능하다.
 
-서버는 실행·대기 작업이 없고 라이브러리 lock을 획득하면 기존 SQLite 연결에서 최신 커밋을 복구용 백업으로 저장한다. `.dedup_state/wal-recovery/` 아래의 `recovery.json`과 SQLite 사본이 현재 DB의 경로·파일 identity·SHA에 연결된다. 스냅샷의 무결성·스키마 검증에 성공하면 화면에 백업 상태가 표시된다. 작업이 진행 중이면 완료까지 기다리고, 백업 실패는 도서 관리 로그에서 확인한다.
+서버는 실행·대기 작업이 없고 라이브러리 lock을 획득하면 기존 SQLite 연결에서 최신 커밋을 복구용 백업으로 저장한다. `.dedup_state/wal-recovery/` 아래의 `recovery.json`과 SQLite 사본이 현재 DB의 경로·파일 identity·SHA에 연결된다. 스냅샷의 무결성·스키마 검증에 성공하면 화면에 백업 상태가 표시된다. 작업이 진행 중이면 완료까지 기다린다. 백업이 실패하면(예: 외부 CLI가 잠시 DB를 잡음) 5초·30초·2분·10분 간격으로 다시 시도한다. `/health`에 `attempts`·`last_error`·`will_retry`가 표시되며, 마지막 시도까지 실패하면 `failed`로 남는다. 서버가 WAL 파일 없이 시작했어도 DB 본체의 교체(`database_path_changed`)는 감지한다. 일시적인 stat 오류는 그 회차의 판정을 건너뛸 뿐 장애로 보지 않는다.
 
 백업이 준비되면 다음 명령으로 확인한다. `--apply`는 로컬 컨트롤서버의 `book_check`를 정상 종료한다. 종료 시 도서 관리 서버는 기존 SQLite 연결을 닫아 WAL을 반영한다. Doctor와 복구용 백업의 테이블 대조를 통과하면 컨트롤서버로 다시 시작하고 `/health`를 검증한다.
 

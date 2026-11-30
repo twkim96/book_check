@@ -65,6 +65,7 @@ def render_dedup_report_text(payload: Mapping[str, Any]) -> str:
     summary = payload.get("summary")
     if not isinstance(summary, Mapping):
         summary = {}
+    exact_records = payload.get("exact_records") or []
     suspect_groups = payload.get("suspect_groups") or []
     suspect_move_records = payload.get("suspect_move_records") or []
     disambig_records = payload.get("disambig_records") or []
@@ -87,6 +88,19 @@ def render_dedup_report_text(payload: Mapping[str, Any]) -> str:
     if summary.get("unsafe_legacy_bridge"):
         output.write("[안전 차단] unsafe_legacy_bridge=true\n")
         output.write("- 이 auditor 연결 결과는 1.2.1 Phase D 전까지 dry-run 참고용이며 actual mutation에 사용할 수 없습니다.\n\n")
+
+    output.write("[1단계] 정확 중복 (raw SHA 동일)\n")
+    if not exact_records:
+        output.write("- 정확 중복 없음\n")
+    else:
+        for record in exact_records:
+            action = str(record.get("action") or "-")
+            tag = "[report-only]" if action not in {"exact_quarantine", "move", "delete"} else (
+                "[격리 예정]" if record.get("dry_run") else "[quarantine]"
+            )
+            output.write(f"  {tag} {_format_entry(record.get('entry'))}\n")
+            output.write(f"    유지: {_format_entry(record.get('keep'))}\n")
+    output.write("\n")
 
     output.write("[1.5단계] 본문 유사도 기반 분리 마커 부여 (별개 작품 〔Dn〕)\n")
     if not disambig_records:
@@ -152,6 +166,10 @@ def render_dedup_report_text(payload: Mapping[str, Any]) -> str:
                     marker = "[애매 → warning 보류]"
                 elif path in paths_by_status.get("metadata_only", set()):
                     marker = "[metadata_only → warning 보류]"
+                elif path in paths_by_status.get("ordered_duplicate", set()):
+                    marker = "[본문 95% 동일 → 자동 격리]"
+                elif path in paths_by_status.get("superseded", set()):
+                    marker = "[포함된 짧은 판본 → 자동 격리]"
                 else:
                     marker = "[검토 후보]"
                 output.write(f"  {marker} {_format_entry(entry)}\n")

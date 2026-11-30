@@ -1061,6 +1061,7 @@ def apply_volume_plan(
                 [item["source_path"] for item in staged],
                 house_root=house_dir,
                 destination_root=Path(plan["destination_root"]),
+                state_db=state_db,
             )
         except Exception as exc:
             removed_folders = []
@@ -1174,6 +1175,7 @@ def apply_auto_ready_volume_groups(
                 [item["source_path"] for item in staged],
                 house_root=house_dir,
                 destination_root=destination_root,
+                state_db=state_db,
             )
             removed_empty_folders.extend(removed)
             moved.extend(result["moved"])

@@ -184,7 +184,11 @@ export function QuickTitleCorrectionManager({ fileId, close, started }: { fileId
       if (nextPreview.runnable) {
         setPlan(await postJson<TitlePlan>("/api/review/titles/plan", { changes: [{ file_id: fileId, source_revision: item.source_revision, new_body: value }] }));
       } else setPlan(undefined);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "제목 교정 계획을 만들지 못했습니다."); }
+    } catch (reason) {
+      // A failed re-check must not leave the previous plan runnable.
+      setPreview(undefined); setPlan(undefined); setMetadataAcknowledged(false);
+      setError(reason instanceof Error ? reason.message : "제목 교정 계획을 만들지 못했습니다.");
+    }
     finally { setBusy(false); }
   };
   const apply = async () => {

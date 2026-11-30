@@ -313,6 +313,8 @@ def review_queue_listing(
     needle = search.casefold()
     all_items = []
     linked_queue_paths = set()
+    trash_root = Path(temp_dir) / "trash_bin"
+    category_root = None if category in {"all", "database"} else (trash_root / category).resolve()
     conn = decision_store.connect_state_db_readonly(state_db)
     try:
         rows = conn.execute("""
@@ -337,11 +339,19 @@ def review_queue_listing(
             if not physical_path and row["reference_source"] == "queue":
                 physical_path = row["reference_path"]
             path = Path(physical_path).expanduser() if physical_path else None
+            is_open = row["state"] in ("pending", "deferred")
+            if category_root is None:
+                in_category = True
+            else:
+                # A physical category shows its DB-linked files as database
+                # items (keeping their route); only an emitted item may hide
+                # the same file from the filesystem pass below.
+                in_category = path is not None and (
+                    path.resolve() == category_root or category_root in path.resolve().parents)
+            if (not is_open and path is None) or not in_category:
+                continue
             if path is not None:
                 linked_queue_paths.add(str(path.resolve()))
-            is_open = row["state"] in ("pending", "deferred")
-            if (not is_open and path is None) or category not in {"all", "database"}:
-                continue
             haystack = " ".join(str(row[key] or "") for key in row.keys()).casefold()
             if needle and needle not in haystack:
                 continue
@@ -361,7 +371,6 @@ def review_queue_listing(
             all_items.append(item)
     finally:
         conn.close()
-    trash_root = Path(temp_dir) / "trash_bin"
     categories = REVIEW_QUEUE_NAMES if category == "all" else (category,)
     for name in categories:
         if name == "database":

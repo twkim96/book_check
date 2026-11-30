@@ -23,7 +23,7 @@ PYTHONPATH=backend .venv/bin/python backend/dedup_decisions.py decide --review-i
 PYTHONPATH=backend .venv/bin/python backend/dedup_decisions.py defer --review-id REVIEW_ID
 ```
 
-최종 판정은 `same_content`, `same_work_distinct_variant`, `distinct_work`; defer는 review state다. 실제 판정은 현재 양쪽 fingerprint에 묶이며 파일 내용이 바뀌면 새 검토가 필요하다. 일반 웹 관계 모달은 [관리 UI 계약](../SPEC/library-ui.md#관계-판정과-격리)을 따른다.
+최종 판정은 `same_content`, `same_work_distinct_variant`, `distinct_work`; defer는 review state다. 판정 취소(`cancel`, 웹 관계 취소)는 한쪽 파일이 격리·폐기돼 비활성이면 거부된다. 대표 교체는 house의 활성 관리 파일만 받는다. 실제 판정은 현재 양쪽 fingerprint에 묶이며 파일 내용이 바뀌면 새 검토가 필요하다. 일반 웹 관계 모달은 [관리 UI 계약](../SPEC/library-ui.md#관계-판정과-격리)을 따른다.
 
 ## 실제 파일 처리함
 
@@ -44,6 +44,12 @@ legacy `pass/`를 새 승인 입력으로 사용하지 않는다. 원버튼의 b
 PYTHONPATH=backend .venv/bin/python backend/restore_suspects.py --file-id FILE_ID --dry-run
 PYTHONPATH=backend .venv/bin/python backend/dedup_decisions.py discard --review-id REVIEW_ID
 ```
+
+`restore_suspects.py`는 모르는 인자나 값이 빠진 인자를 거부한다(오타가 범위 제한을 풀지 않는다). 검토 처리함 `delete`로 옮긴 파일이 보호·대표면 claim과 실행 직전 모두 거부한다. 검토 큐 목록을 물리 카테고리로 보면 그 폴더의 DB 연결 파일이 route와 함께 보인다.
+
+`dedup_decisions.py discard --run`은 웹 격리와 같은 관리형 경로다: Doctor·새 backup 뒤 일회성 actual run을 승인하고, 버릴 파일과 keep의 manifest를 만든 run으로 옮긴다(원 큐 이동의 run을 재사용하지 않는다). keep은 house 파일이어야 한다. `ai_review_tools.py`는 근거를 얻지 못하면 종료 코드 1을 낸다.
+
+`restore_suspects.py --run`과 `dedup_decisions.py discard --run`은 실행마다 한 번 root lock 안에서 Doctor가 깨끗한지 확인하고 새 DB backup(`before_queue_restore_*`·`before_human_quarantine_*`)을 만든다. 출력에 backup 경로가 남는다. 파일 이동은 원 queue 이동의 actual run root를 재사용한다. discard는 keep이 house 파일인지, 양쪽의 dev·inode·size·mtime이 기록과 같은지 다시 확인한다. queue 파일 조회는 NFC 경로로 한다. house review 이동을 되돌리는 `queue_restore`가 중단되면 recovery가 house root를 목적지로 인정해 queue로 rollback한다.
 
 house 복원은 관계를 distinct/variant로 닫고 원래 빈 경로로 복원한다. `same_content`는 비대표 격리를 preview하며 다른 pending/deferred 관계가 남으면 discard를 거부한다. 웹 quarantine 복원은 현재 활성 비교 파일과 distinct verdict를 함께 저장한다. 목적지 충돌은 덮어쓰기나 자동 suffix로 해결하지 않는다. [현재 identity 재검증](../SPEC/state-and-index.md#identity와-ctime-보정)을 통과한 계획만 실제 적용한다.
 
@@ -69,6 +75,8 @@ house 복원은 관계를 distinct/variant로 닫고 원래 빈 경로로 복원
 - 중복 pair의 현재 keep은 house에 활성 상태로 보존되고 필요한 내용 증거가 다시 성립한다. exact는 현재 keep raw SHA도 다시 같다.
 - 사람 승인 격리의 과거 대표가 이동·교체된 경우에는 별도 승인 작업으로 이미 committed된 revalidation group의 양쪽 identity·SHA와 승인 plan SHA 근거를 재검증한다. purge 자체가 이 승인 근거를 새로 만들지는 않는다.
 - standalone user discard에는 keep이 없으므로 사용자 처리함 판정과 별도 purge 승인·quarantine 소유권이 필요하다.
+- 보관 증거는 원 격리 journal이며, rollback된 복원이 다시 만든 사본과 비활성 격리본의 device-only drift만 예외로 인정한다([identity 규칙](../SPEC/state-and-index.md#identity와-ctime-보정)). `human_quarantine`의 keep도 no-follow·단일 link로 읽고 dev·inode·size·mtime·raw SHA를 대조한다.
+- CLI 후보는 이미 복원되거나 영구 삭제된 격리를 제외한다. 다시 격리된 파일은 최신 격리 operation이 맡는다.
 - unlink 전에 개별 `quarantine_purge` journal을 남긴다. unlink와 DB 기록 사이 중단도 recovery할 수 있다. 이 journal이 삭제된 bytes를 복원해 주는 것은 아니다.
 
 ### 웹 관리: 선택 대상과 계획 확인

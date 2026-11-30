@@ -371,7 +371,7 @@ function WorksCatalog() {
             <tr>
               <td><strong>{item.display_title}</strong><code className="core">{item.title_key}</code>{item.author && <small>{item.author}</small>}{item.canonical_genre && <small className="catalog-genre">통합 장르 {item.canonical_genre}</small>}{item.genre_review_required && <small className="blocked">장르 검토 {item.genre_candidates.join(" · ")}</small>}{item.work_bucket_ids.length > 0 && <small>work {item.work_bucket_ids.join(", ")} · 판본 {item.variant_ids.length}</small>}</td>
               <td><b>{item.file_count}개</b><small>{item.effective_max ? `~${formatNumber(item.effective_max)}${item.unit}${item.complete ? " 완" : ""}` : "범위 미상"}</small><small>{item.folders.length > 1 ? `${item.folders.length}개 폴더 분산` : "한 폴더"}</small></td>
-              {(["series", "kakao", "novelpia"] as const).map((platform) => { const value = item.platforms[platform]; const tags = value.tags?.length ? value.tags.map((tag) => `#${tag}`).join(" ") : ""; return <td key={platform}><StatusBadge status={value.status} /><span>{catalogMetric(item, platform)}</span>{value.genre && <small className="catalog-genre">장르 {value.genre}</small>}{tags && <small className="catalog-tags">{tags}</small>}{value.remote_url && <a href={value.remote_url ?? undefined} target="_blank" rel="noreferrer">원문 ↗</a>}</td>; })}
+              {(["series", "kakao", "novelpia"] as const).map((platform) => { const value = item.platforms[platform]; const tags = value.tags?.length ? value.tags.map((tag) => `#${tag}`).join(" ") : ""; return <td key={platform}><StatusBadge status={value.status} /><span>{catalogMetric(item, platform)}</span>{value.genre && <small className="catalog-genre">장르 {value.genre}</small>}{tags && <small className="catalog-tags">{tags}</small>}{value.remote_url && /^https:\/\//i.test(value.remote_url) && <a href={value.remote_url} target="_blank" rel="noreferrer">원문 ↗</a>}</td>; })}
               <td><button className="button ghost" onClick={() => setExpanded((current) => { const next = new Set(current); if (next.has(item.title_key)) next.delete(item.title_key); else next.add(item.title_key); return next; })}>{isOpen ? "접기" : "파일 보기"}</button>{item.work_bucket_ids.length === 1 && <button className="button secondary" onClick={() => setManageWorkId(item.work_bucket_ids[0])}>작품 관리</button>}</td>
             </tr>
             {isOpen && <tr className="catalog-detail-row"><td colSpan={6}><div className="catalog-detail-grid">
@@ -600,6 +600,7 @@ function TitleReview() {
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [error, setError] = useState("");
   const [plan, setPlan] = useState<TitlePlan>();
+  const [planChanges, setPlanChanges] = useState<Array<{ file_id: string; source_revision: string; new_body: string }>>([]);
   const [planning, setPlanning] = useState(false);
   const [pendingJob, setPendingJob] = useState<PendingTitleJob>();
   const [jobNotice, setJobNotice] = useState<{ job_id: string; message: string }>();
@@ -678,7 +679,11 @@ function TitleReview() {
     setPlanning(true);
     setError("");
     try {
-      setPlan(await postJson<TitlePlan>("/api/review/titles/plan", { changes: selectedChanges }));
+      // The plan is confirmed for exactly these changes; later checkbox edits
+      // must not alter what "확인하고 실행" submits.
+      const changes = [...selectedChanges];
+      setPlan(await postJson<TitlePlan>("/api/review/titles/plan", { changes }));
+      setPlanChanges(changes);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "계획을 만들지 못했습니다.");
     } finally {
@@ -688,11 +693,12 @@ function TitleReview() {
 
   const applyPlan = async () => {
     if (!plan) return;
-    const appliedChanges = [...selectedChanges];
+    const appliedChanges = planChanges;
     setPlanning(true);
+    setError("");
     try {
       const job = await postJson<JobRecord>("/api/review/titles/apply", {
-        changes: selectedChanges,
+        changes: appliedChanges,
         confirm_count: plan.item_count,
         confirm_plan_sha256: plan.plan_sha256
       });
@@ -798,7 +804,7 @@ function TitleReview() {
           </div>
         </section>
       )}
-      {plan && <PlanDialog plan={plan} busy={planning} onClose={() => setPlan(undefined)} onApply={applyPlan} />}
+      {plan && <PlanDialog plan={plan} busy={planning} error={error} onClose={() => setPlan(undefined)} onApply={applyPlan} />}
     </>
   );
 }
@@ -894,7 +900,7 @@ function TitleRow({ item, draft, pending, onChange }: { item: TitleCase; draft?:
   );
 }
 
-function PlanDialog({ plan, busy, onClose, onApply }: { plan: TitlePlan; busy: boolean; onClose: () => void; onApply: () => void }) {
+function PlanDialog({ plan, busy, error, onClose, onApply }: { plan: TitlePlan; busy: boolean; error: string; onClose: () => void; onApply: () => void }) {
   const coreChanged = plan.items.filter((item) => item.core_changed);
   const existingTarget = coreChanged.filter((item) => item.metadata_strategy === "reuse_existing_target");
   const [metadataAcknowledged, setMetadataAcknowledged] = useState(coreChanged.length === 0);
@@ -916,6 +922,7 @@ function PlanDialog({ plan, busy, onClose, onApply }: { plan: TitlePlan; busy: b
           <input type="checkbox" checked={metadataAcknowledged} onChange={(event) => setMetadataAcknowledged(event.target.checked)} />
           <span><strong>core_title 변경 {coreChanged.length}건의 메타데이터 처리를 확인했습니다</strong><small>옛 core의 공용 메타데이터는 삭제하지 않지만 새 core로 승계하지 않습니다. Folderling 재입고 뒤 플랫폼 DB 업데이트가 필요합니다.{existingTarget.length ? ` 이 중 ${existingTarget.length}건은 새 core에 기존 플랫폼 메타데이터가 있어 같은 작품인지 반드시 확인해야 합니다.` : ""}</small></span>
         </label>}
+        {error && <div className="inline-error">{error}</div>}
         <footer>
           <button className="button secondary" disabled={busy} onClick={onClose}>취소</button>
           <button className="button danger" disabled={busy || !plan.runnable || !metadataAcknowledged} onClick={onApply}>{busy ? "등록 중…" : "확인하고 실행"}</button>
@@ -1172,6 +1179,9 @@ function VolumePreviewDialog({ value, onClose, onStarted, onTitleStarted }: { va
       }));
       setConfirmed(false);
     } catch (reason) {
+      // Never keep a previous preview runnable after a failed refresh.
+      setPreview(undefined);
+      setConfirmed(false);
       setError(reason instanceof Error ? reason.message : "분권 계획을 만들지 못했습니다.");
     } finally {
       setBusy(false);

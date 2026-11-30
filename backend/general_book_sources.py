@@ -100,9 +100,17 @@ def read_epub_cover(path):
 
 
 def _isbn(value):
+    """A checksum-valid ISBN as ISBN-13 (ISBN-10 is converted), else None."""
     s = re.sub(r'(?i)^\s*(?:urn:)?isbn(?:-1[03])?\s*:?\s*', '', value or '')
     s = re.sub(r'[\s-]', '', s).upper()
-    return s if re.fullmatch(r'(?:\d{13}|\d{9}[\dX])', s) else None
+    if re.fullmatch(r'\d{9}[\dX]', s):
+        if sum((10 - n) * (10 if c == 'X' else int(c)) for n, c in enumerate(s)) % 11:
+            return None
+        base = '978' + s[:-1]
+        return base + str(-sum(int(c) * (1 + 2 * (n % 2)) for n, c in enumerate(base)) % 10)
+    if re.fullmatch(r'97[89]\d{10}', s) and sum(int(c) * (1 + 2 * (n % 2)) for n, c in enumerate(s)) % 10 == 0:
+        return s
+    return None
 
 
 def _canonical(source, link):

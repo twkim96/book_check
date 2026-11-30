@@ -550,11 +550,21 @@ class LibraryServiceRegistry:
                             self.state_db
                         )
                     )
+                    from review_actions import action_directories, should_exclude_file
+
+                    review_action_count = sum(
+                        1 for directory in action_directories(self.temp_dir).values()
+                        if directory.is_dir()
+                        for path in directory.iterdir()
+                        if not should_exclude_file(path.name)
+                    )
                     target_count = (
                         intake_count + strong_review_count + decided_review_count
+                        + review_action_count
                     )
                     preview = {
                         "intake_count": intake_count,
+                        "review_action_count": review_action_count,
                         "actionable_strong_review_count": strong_review_count,
                         "decided_review_cleanup_count": decided_review_count,
                     }
@@ -785,8 +795,13 @@ class LibraryServiceRegistry:
                         for key in (
                             "identity_conflict", "unavailable", "stale_target",
                             "tombstoned",
+                            # Lookup errors are retried later, but a run whose
+                            # lookups failed must not report plain success.
+                            "error",
                         )
                     )
+                    statuses = dict(section.get("status_counts") or {})
+                    review_count += int(statuses.get("error", 0) or 0)
                 completion = dict(result.get("metadata_completion") or {})
                 review_count += int(completion.get("pending_pairs") or 0)
                 review_count += int(completion.get("review_pairs") or 0)

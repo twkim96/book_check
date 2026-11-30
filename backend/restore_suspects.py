@@ -45,23 +45,27 @@ def parse_args(argv):
         "file_id": None,
         "review_id": None,
     }
-    for i, arg in enumerate(argv):
+    # Strict: an unknown flag or a flag without its value is an error. A
+    # silently ignored typo (e.g. --file_id) would widen --run to every
+    # queued file.
+    valued = {"--temp": "temp_dir", "--house": "house_dir", "--log": "log_path",
+              "--state-db": "state_db_path", "--file-id": "file_id", "--review-id": "review_id"}
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
         if arg == "--run":
             args["dry_run"] = False
         elif arg == "--dry-run":
             args["dry_run"] = True
-        elif arg == "--temp" and i + 1 < len(argv):
-            args["temp_dir"] = argv[i + 1]
-        elif arg == "--house" and i + 1 < len(argv):
-            args["house_dir"] = argv[i + 1]
-        elif arg == "--log" and i + 1 < len(argv):
-            args["log_path"] = argv[i + 1]
-        elif arg == "--state-db" and i + 1 < len(argv):
-            args["state_db_path"] = argv[i + 1]
-        elif arg == "--file-id" and i + 1 < len(argv):
-            args["file_id"] = argv[i + 1]
-        elif arg == "--review-id" and i + 1 < len(argv):
-            args["review_id"] = int(argv[i + 1])
+        elif arg in valued:
+            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                raise ValueError(f"{arg} requires a value")
+            value = argv[i + 1]
+            args[valued[arg]] = int(value) if arg == "--review-id" else value
+            i += 1
+        else:
+            raise ValueError(f"unknown argument: {arg}")
+        i += 1
     if args["file_id"] and args["review_id"] is not None:
         raise ValueError("--file-id and --review-id are mutually exclusive")
     return args
@@ -167,14 +171,24 @@ def _queued_file_for_review(conn, review_id):
 
 
 def _restore_managed_queue(
-    temp_dir, state_db_path, dry_run, *, file_id=None, review_id=None
+    temp_dir, state_db_path, dry_run, *, file_id=None, review_id=None, house_dir=None
 ):
     import decision_store
+    from contextlib import ExitStack
+
+    from mutation_io import mutation_lock_for_roots
 
     conn = decision_store.connect_state_db(state_db_path)
     restored = 0
     failed = 0
+    stack = ExitStack()
     try:
+        if not dry_run and house_dir is not None:
+            stack.enter_context(mutation_lock_for_roots(house_dir, temp_dir, "restore-suspects"))
+        if not dry_run:
+            # One Doctor and one restorable DB snapshot for the whole run.
+            backup = decision_store.managed_cli_preflight(conn, "queue_restore")
+            print(f"🛟 DB 백업: {backup}")
         selected_file_id = file_id
         if review_id is not None:
             selected_file_id = _queued_file_for_review(conn, review_id)
@@ -182,7 +196,7 @@ def _restore_managed_queue(
         for sub, filename, src in iter_trash_files(temp_dir):
             row = conn.execute(
                 "SELECT file_id FROM files WHERE canonical_path = ? AND active = 1 AND source = 'queue'",
-                (os.path.abspath(src),),
+                (decision_store.canonicalize_path(src),),
             ).fetchone()
             if row is None:
                 print(f"⚠️ [{sub}] DB queue identity 없음 (스킵): {filename}")
@@ -217,7 +231,10 @@ def _restore_managed_queue(
         if selected_file_id is not None and not selected_found:
             raise RuntimeError(f"active queue file not found: {selected_file_id}")
     finally:
-        conn.close()
+        try:
+            stack.close()
+        finally:
+            conn.close()
     label = "미리보기" if dry_run else "실행"
     print(f"\n{label} 완료(DB): 복원 {restored}개, 실패/스킵 {failed}개")
 
@@ -239,6 +256,7 @@ def restore_files(
             dry_run,
             file_id=file_id,
             review_id=review_id,
+            house_dir=house_dir,
         )
     if not dry_run:
         raise RuntimeError(

@@ -2450,3 +2450,173 @@ def test_metadata_completion_resumes_exact_pair_after_primary_crash(tmp_path):
         ).fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def test_metadata_completion_closes_a_title_that_left_the_library(tmp_path):
+    import sqlite3
+
+    state_db = _make_db(tmp_path, "떠난 작품 1-20화.txt")
+
+    def public_lookup(_title, platforms, *, timeout):
+        values = {
+            "series": _identified_stat("series", remote_title="떠난 작품", download_count=10),
+            "kakao": platform_catalog.PlatformStat("kakao", "not_found"),
+            "novelpia": platform_catalog.PlatformStat("novelpia", "not_found"),
+        }
+        return [values[platform] for platform in platforms]
+
+    def metadata_lookup(_title, platforms, *, timeout):
+        return [_identified_stat("series", remote_title="떠난 작품", download_count=10, genre="현판")]
+
+    def failpoint(phase):
+        if phase == "primary_committed":
+            raise RuntimeError("simulated crash after primary commit")
+
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        platform_catalog.refresh_catalog(
+            str(state_db), limit=None, delay_seconds=0, lookup=public_lookup,
+            metadata_lookup=metadata_lookup, _test_failpoint=failpoint)
+    raw = sqlite3.connect(str(state_db))
+    try:   # the book was quarantined before the queue resumed
+        raw.execute("UPDATE files SET active = 0, source = 'quarantine'")
+        raw.commit()
+    finally:
+        raw.close()
+    resumed = platform_catalog.refresh_catalog(
+        str(state_db), limit=None, delay_seconds=0, lookup=public_lookup, metadata_lookup=metadata_lookup)
+    assert resumed["metadata_completion"]["review_pairs"] == 0
+    conn = decision_store.connect_state_db_readonly(state_db)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM settings WHERE key LIKE ?",
+                            (f"{platform_catalog.METADATA_COMPLETION_PREFIX}%",)).fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_authenticated_novelpia_search_receives_the_local_author(tmp_path):
+    state_db = _make_db(tmp_path, "작가확인 작품 1-20화 [로컬작가].txt")
+    seen = []
+
+    def public_lookup(_title, platforms, *, timeout):
+        return [platform_catalog.PlatformStat(p, "not_found") for p in platforms]
+
+    class Recording:
+        def lookup(self, *_args, **_kwargs):
+            raise AssertionError("per-title lookup must not be used")
+
+        def lookup_batch(self, titles, *, authors=None, **_kwargs):
+            seen.append((list(titles), list(authors or [])))
+            return [platform_catalog.PlatformStat("novelpia", "not_found") for _ in titles]
+
+    client = Recording()
+    platform_catalog.refresh_catalog(
+        str(state_db), limit=None, delay_seconds=0, lookup=public_lookup,
+        authenticated_novelpia_lookup=client.lookup)
+    assert seen and seen[0][1] == ["로컬작가"]
+
+
+def test_remote_ids_and_urls_are_checked_before_use():
+    import pytest
+
+    with pytest.raises(ValueError, match="https"):
+        platform_catalog._validate_stat(platform_catalog.PlatformStat(
+            "kakao", "ok", remote_id="22", remote_title="합성작품",
+            remote_url="javascript:alert(1)", view_count=1,
+        ))
+
+    fetched = []
+
+    def fetch_text(url, timeout):
+        fetched.append(url)
+        return ""
+
+    stat = platform_catalog._lookup_novelpia_metadata_remote(
+        "합성작품", "../account/settings", fetch_text, timeout=1,
+    )
+    assert stat.status == "error"
+    assert fetched == []
+
+
+def test_platform_http_refuses_cross_site_redirects_and_bounds_reads():
+    import http.client
+    import io
+    from urllib.request import Request
+
+    import pytest
+
+    handler = platform_catalog._SameSiteRedirect()
+    request = Request("https://novelpia.com/novel/1")
+    for target in ("https://attacker.example/steal", "http://novelpia.com/novel/1"):
+        with pytest.raises(OSError, match="refused redirect"):
+            handler.redirect_request(request, io.BytesIO(), 302, "Found", {}, target)
+    assert handler.redirect_request(
+        request, io.BytesIO(), 302, "Found", {}, "https://www.novelpia.com/novel/1"
+    ) is not None
+
+    class Broken:
+        headers = None
+
+        def read(self, size=-1):
+            raise http.client.IncompleteRead(b"partial")
+
+    with pytest.raises(OSError, match="incomplete"):
+        platform_catalog._read_response_text(Broken())
+
+
+def test_an_empty_novelpia_tag_response_keeps_the_stored_genre(tmp_path):
+    state_db = _make_db(tmp_path, "합성작품 1-20화.txt")
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        platform_catalog.sync_catalog_titles(conn)
+        key = conn.execute("SELECT title_key FROM catalog_titles").fetchone()[0]
+        platform_catalog.record_platform_stats(
+            conn, key, [_identified_stat("novelpia", view_count=10, genre="판타지", tags=("판타지",))],
+        )
+        platform_catalog.record_platform_metadata_results(
+            conn, key, [_identified_stat("novelpia", genre="", tags=())],
+            now=datetime(2026, 9, 24, tzinfo=timezone.utc),
+        )
+        assert conn.execute(
+            "SELECT genre FROM catalog_platform_stats WHERE title_key = ? AND platform = 'novelpia'",
+            (key,),
+        ).fetchone()[0] == "판타지"
+    finally:
+        conn.close()
+
+
+def test_a_failed_signed_in_chunk_keeps_the_public_metric_updates(tmp_path):
+    import pytest
+
+    state_db = _make_db(tmp_path, "성인 합성작품 1-20화.txt")
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        platform_catalog.sync_catalog_titles(conn)
+        key = conn.execute("SELECT title_key FROM catalog_titles").fetchone()[0]
+        platform_catalog.record_platform_stats(conn, key, [
+            _identified_stat("kakao", view_count=100, rating=8.0),
+            _identified_stat("novelpia", view_count=200, recommend_count=20),
+        ])
+    finally:
+        conn.close()
+
+    def lookup(_title, platforms, *, timeout):
+        return [
+            _identified_stat("kakao", remote_title="성인 합성작품", view_count=150, rating=8.3),
+            platform_catalog.PlatformStat("novelpia", "not_found"),
+        ]
+
+    def authenticated(title, *, timeout):
+        raise platform_catalog.NovelpiaAuthenticationError("synthetic sign-in outage")
+
+    with pytest.raises(platform_catalog.NovelpiaAuthenticationError, match="sign-in outage"):
+        platform_catalog.refresh_existing_metrics(
+            str(state_db), delay_seconds=0, lookup=lookup,
+            authenticated_novelpia_lookup=authenticated,
+        )
+    conn = decision_store.connect_state_db_readonly(state_db)
+    try:
+        assert conn.execute(
+            "SELECT view_count FROM catalog_platform_stats WHERE platform = 'kakao'"
+        ).fetchone()[0] == 150
+    finally:
+        conn.close()

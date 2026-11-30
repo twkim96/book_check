@@ -17,7 +17,7 @@ from normalizer import analyze_name, extract_volume_number
 _ROLE = re.compile(
     r"(?<![\w가-힣])(?P<role>외전|外|본편|after|extra)"
     r"(?P<numbers>\s*\d+(?:\s*[,~-]\s*\d+)*)?"
-    r"(?=$|[\[\](){}〔〕│|★@.,]|\s*(?:$|[\[\](){}〔〕│|★@.,]))",
+    r"(?=$|[\[\](){}〔〕│|★@.,+/&·]|\s*(?:$|[\[\](){}〔〕│|★@.,+/&·]))",
     re.IGNORECASE,
 )
 _GENERIC_PARENTS = {

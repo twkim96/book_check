@@ -4,7 +4,11 @@
 
 SQLite가 stable file ID, 작품/판본/대표, 사람 decision, review, fingerprint/pair, actual run과 operation 이력의 원본이다. 파일명 마커·과거 TXT 로그·Chrome index는 decision 원본이 아니다. schema DDL은 `backend/state_schema.py`, 연결·validation·transaction은 `backend/state_repository.py`가 소유한다.
 
-현재 서버/UI 세대는 1.5.4, auditor 정책 세대는 1.5.5, schema는 20이다(코드 기준, 운영 DB 변환은 별도 승인). normalizer·fingerprint·pair·revalidation 정책은 독립 버전이며 각각 소스 상수가 기준이다. 제목 parser나 실행 방식만 바뀌면 본문 fingerprint를 무조건 다시 읽거나 새로 만들지 않는다. [변환·rollback](../operations/state-maintenance.md#schema-변환과-rollback)을 따른다.
+현재 서버/UI 세대는 1.5.4, auditor 정책 세대는 1.5.5, schema는 20이다(코드 기준, 운영 DB 변환은 별도 승인).
+
+`validate_schema`는 필요한 열·인덱스·trigger를 손으로 적은 목록이 아니라 `SCHEMA_SQL`로 만든 기준 schema에서 얻는다. 모든 표의 열, 모든 인덱스(고유 pair 인덱스 포함), trigger·인덱스 정의 본문이 이 빌드와 같아야 한다. 이름만 같고 본문이 이전 schema인 guard도 거부한다. schema 20에서는 `settings.quarantine_pipeline_cutoff`가 있어야 하고 형식이 맞아야 한다. 새로 만든 DB는 `{0, 0}`으로 시작한다. 변환 원본(schema 19) 검증은 schema 20 파이프라인 객체와 버전에 묶인 fingerprint guard 본문만 제외한다.
+
+`transaction()`은 SIGINT·SIGTERM으로 중단돼도 rollback한다. 같은 프로세스에서 root lock 획득에 실패해도, 이미 lock을 쥔 쪽의 재진입 기록은 남는다. normalizer·fingerprint·pair·revalidation 정책은 독립 버전이며 각각 소스 상수가 기준이다. 제목 parser나 실행 방식만 바뀌면 본문 fingerprint를 무조건 다시 읽거나 새로 만들지 않는다. [변환·rollback](../operations/state-maintenance.md#schema-변환과-rollback)을 따른다.
 
 ## 불변 fingerprint payload
 
@@ -37,7 +41,12 @@ schema 20은 격리 정리 파이프라인 테이블(`quarantine_evidence`·`qua
 - active manifest·backup은 현재 소유권·단일-link·no-follow 경로·원 dev/inode/size/mtime을 확인한다. manifest의 `0600` 권한 검사는 유지하며, 명시 full-evidence 검증은 실제 SHA를 다시 계산한다. ctime만 바뀌었다는 이유로 별도 SHA 검증이나 기록 변경을 하지 않는다.
 - Scanner·auditor·filename 분석·본문 cache는 ctime을 재분석/조회 key로 사용하지 않는다. 기존 fingerprint 버전에 ctime이 포함되어 있어도 현재 정책·파일·크기/mtime·dev/inode가 맞으면 재사용한다. 사람 판정·대표·기존 fingerprint 연결은 ctime 때문에 해제하지 않는다.
 - 명시 quarantine restore의 과거 device drift 허용은 원 journal 경로·inode·size·mtime·SHA에 묶인다. 원 journal을 보존하며 새 목적지 분석/fingerprint는 정상 복원 경로에서 갱신한다.
+- 격리본의 보관 증거(custody)는 원 격리 journal의 목적지 증거다. 두 경우만 예외로 인정하며, 영구 삭제와 복원 미리보기가 같은 규칙(`decision_store.quarantine_custody_matches`)을 쓴다. 불변 operation은 고치지 않는다. 1) 복사 뒤 rollback된 복원이 다시 만든 격리 사본: 그 복원 journal의 source 증거로 확인한다. 2) 비활성 격리본의 device-only drift: inode·size·mtime·SHA가 같고, `files` 행이 같은 경로의 비활성 격리본이며, 격리 폴더와 temp root가 지금 같은 장치일 때만 인정한다. 이때 실행 journal과 unlink는 새로 확인한 증거로 고정한다. 활성 keep의 drift는 원버튼 재결합이 먼저다.
 - 원버튼의 APFS device-only mount 재결합은 별도 preflight다. mount 전체의 일관된 st_dev 변경만 backup 뒤 보정하며 inode/size/mtime 변경·누락·symlink·혼합 전환·다른 Doctor 오류는 중단한다. 실제 도서·불변 fingerprint·decision·operation 증거를 바꾸지 않는다.
+
+관리형 복사(`copy_no_clobber`)는 같은 폴더의 숨김 임시 이름(`.fc-partial-*.tmp`)에 쓰고 fsync와 SHA 확인을 마친 뒤에만 최종 이름을 준다. hard link가 없는 볼륨에서는 이름이 비었는지 확인한 뒤 rename한다. SIGINT·SIGTERM으로 중단되면 임시 파일도 지운다. SIGKILL·전원 단절 뒤에는 `.fc-partial-*.tmp`가 남을 수 있지만, 최종 이름에 잘린 도서가 남지는 않는다. 그런 파일은 미완료 operation이 없는 것을 Doctor로 확인한 뒤 지운다. targeted manifest는 symlink(또는 `..`)를 거치는 경로를 거부한다. actual run 준비는 중단돼도 run을 실패로 닫고 manifest를 정리한다. 승인을 claim하기 전에 활성화가 실패하면 그 일회성 승인은 `cancelled`가 되어 재시작 없이 다시 승인할 수 있다. Folderling의 최종 Doctor 자체가 실패해도 run을 실패로 닫는다. index 세대 검증은 symlink인 `file_index.json`·`file_list.json`·세대 manifest를 거부하고, `scanner.py` CLI는 생성·검증 실패 시 종료 코드 1이다.
+
+Doctor의 활성 파일 검사는 symlink를 따라가지 않는다. 파일이나 상위 폴더가 symlink이면 `unsafe_file_path`, link가 여러 개이거나 다른 사용자 소유면 `unsafe_file_link`다. 관리형 이동·삭제는 원래 단일 link만 받는다. `legacy_unowned_quarantine`은 모든 격리 action(exact·human·user)을 본다.
 
 새 manifest는 공백 없는 JSON으로 기록하되 inventory·생성 후 SHA/identity·파일/부모 fsync를 유지한다. 기존 manifest의 bytes·SHA는 다시 쓰지 않는다. 새 mtime만으로 최신판을 고르지 않는다.
 
@@ -57,4 +66,4 @@ Scanner CLI·UI도 house/temp root lock에 참여한다. extension 폴더가 없
 
 `backend/decision_store.py`의 `prepare_actual_run`, `assert_manifest_source`, receipt/Doctor와 `backend/fingerprint_payloads.py`, `backend/scanner.py`의 `validate_index_generation`, `backend/file_analysis_repository.py`의 `reconcile_file_metadata`와 `backend/mutation_io.py`의 `FileEvidence`, `evidence_matches`, `inspect_verified_destination`가 주요 검색 지점이다.
 
-관련 회귀: `public_tests/test_fingerprint_payloads_1_5_0.py`, `test_fingerprint_payload_migration_1_5_1.py`, `test_fingerprint_payload_safety_1_5_2.py`, `test_index_snapshot.py`, `test_actual_run_validation_1_4_7.py`, `test_mount_device_rebind_1_4_17.py`, `test_manifest_ctime_refresh.py`, `test_copy_ctime_refresh.py`, `test_actual_file_ctime_refresh.py`, `test_queue_reference_ctime_refresh.py`, `test_library_management.py`.
+관련 회귀: `public_tests/test_backend_safety.py`(transaction 중단, schema 정의 drift, Doctor symlink·hardlink, manifest symlink, URI 문자, WAL 복구, CLI preflight), `test_mutation_io_platform_1_4_15.py`(lock 재진입, 중단된 복사), `test_fingerprint_payloads_1_5_0.py`, `test_fingerprint_payload_migration_1_5_1.py`, `test_fingerprint_payload_safety_1_5_2.py`, `test_index_snapshot.py`, `test_actual_run_validation_1_4_7.py`, `test_mount_device_rebind_1_4_17.py`, `test_manifest_ctime_refresh.py`, `test_copy_ctime_refresh.py`, `test_actual_file_ctime_refresh.py`, `test_queue_reference_ctime_refresh.py`, `test_library_management.py`.

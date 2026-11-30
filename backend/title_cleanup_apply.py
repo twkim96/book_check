@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sqlite3
 import sys
 import unicodedata
@@ -19,6 +20,7 @@ from mutation_io import mutation_lock_for_roots
 from project_paths import FILE_INDEX, HOUSE_DIR, STATE_DB, TEMP_DIR
 from title_cleanup_candidates import audit_candidates, write_json_report
 from title_cleanup_mutations import requeue_unassigned_title_file
+from state_repository import sqlite_file_uri
 
 
 def _materialized_filename(candidate_name: str) -> str:
@@ -36,6 +38,11 @@ def _under_root(path: Path, root: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+def _destination_key(path: Path) -> str:
+    """Batch collision key: APFS treats case and NFC/NFD variants as one name."""
+    return unicodedata.normalize("NFC", str(path)).casefold()
 
 
 def _transport_collision_dir(temp_dir: Path, counter: int) -> Path:
@@ -75,7 +82,7 @@ def build_requeue_plan(
     if report["protected_diff_count"]:
         raise RuntimeError("FOUND-ZERO-DIFF failed; refusing title cleanup plan")
 
-    conn = sqlite3.connect(f"file:{state_db.as_posix()}?mode=ro", uri=True)
+    conn = sqlite3.connect(sqlite_file_uri(state_db, "mode=ro"), uri=True)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA query_only = ON")
@@ -143,14 +150,17 @@ def build_requeue_plan(
         destination = temp_dir / filename if filename else temp_dir
         transport_subdir = None
         if filename:
-            owner = destination_owners.get(str(destination))
+            owner = destination_owners.get(_destination_key(destination))
             if owner is not None and owner != candidate["file_id"]:
                 counter = 1
                 while True:
                     collision_dir = _transport_collision_dir(temp_dir, counter)
                     transport_destination = collision_dir / filename
+                    holder_usable = not os.path.lexists(collision_dir) or (
+                        collision_dir.is_dir() and not collision_dir.is_symlink())
                     if (
-                        str(transport_destination) not in destination_owners
+                        holder_usable
+                        and _destination_key(transport_destination) not in destination_owners
                         and not transport_destination.exists()
                         and not transport_destination.is_symlink()
                     ):
@@ -158,7 +168,7 @@ def build_requeue_plan(
                         transport_subdir = collision_dir.name
                         break
                     counter += 1
-            destination_owners[str(destination)] = candidate["file_id"]
+            destination_owners[_destination_key(destination)] = candidate["file_id"]
             if destination.exists() or destination.is_symlink():
                 blocked.append("temp_destination_exists")
         items.append({

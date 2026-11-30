@@ -94,6 +94,11 @@ def _merged_ranges(ranges):
     return tuple((start, end) for start, end in merged)
 
 
+def _ranges_cover(outer, inner):
+    """Every inner range lies inside one outer range."""
+    return all(any(start <= a and b <= end for start, end in outer) for a, b in inner)
+
+
 def _dedup_primary_span(spans):
     primary = select_main_episode_span(spans)
     if primary is not None:
@@ -129,7 +134,7 @@ def episode_profile(name: str, *, span_ambiguous: bool = False) -> EpisodeProfil
     side_ranges = _merged_ranges(
         (span.start, span.end)
         for span in spans
-        if span.role == "side" and span.end >= span.start
+        if span.role == "side" and span.end >= span.start and span is not primary
     )
     side_count = sum(end - start + 1 for start, end in side_ranges)
     primary_count = primary.end - primary.start + 1
@@ -280,13 +285,13 @@ def _special_coordinate_profiles(left_name: str, right_name: str):
         return None
     if left_season is not None:
         right = episode_profile(right_name, span_ambiguous=False)
-        if right is not None and _loose_core_compatible(
+        if right is not None and right.unit == "화" and right.primary_start == 1 and _loose_core_compatible(
             left_season[0], _loose_upgrade_core(right_name)
         ):
             return "season_total_contained", left_season[1], right
     if right_season is not None:
         left = episode_profile(left_name, span_ambiguous=False)
-        if left is not None and _loose_core_compatible(
+        if left is not None and left.unit == "화" and left.primary_start == 1 and _loose_core_compatible(
             _loose_upgrade_core(left_name), right_season[0]
         ):
             return "season_total_contained", left, right_season[1]
@@ -356,6 +361,10 @@ def classify_dedup_coordinate_relation(
     special = _special_coordinate_profiles(left_name, right_name)
     if special is not None:
         mode, left, right = special
+        if mode == "season_total_contained" and (left_span_ambiguous or right_span_ambiguous):
+            # The season profile is read from the name alone; an ambiguous
+            # declared span must not be turned into a directed relation.
+            return None
         if left.total_count == right.total_count:
             return DedupCoordinateRelation(mode, None, left, right)
         preferred = "left" if left.total_count > right.total_count else "right"
@@ -364,6 +373,13 @@ def classify_dedup_coordinate_relation(
     left = episode_profile(left_name, span_ambiguous=left_span_ambiguous)
     right = episode_profile(right_name, span_ambiguous=right_span_ambiguous)
     if left is None or right is None:
+        return None
+    from volume_policy import coordinate_fields_from_name
+
+    left_part = coordinate_fields_from_name(left_name).get("part_num")
+    right_part = coordinate_fields_from_name(right_name).get("part_num")
+    if left_part is not None and right_part is not None and left_part != right_part:
+        # 1부 vs 2부: different parts, whatever the episode numbers say.
         return None
 
     if left.unit != right.unit:
@@ -374,6 +390,9 @@ def classify_dedup_coordinate_relation(
         return DedupCoordinateRelation("cross_unit_edition", None, left, right)
 
     if left.primary_start != right.primary_start:
+        return None
+    if left.primary_role != right.primary_role:
+        # A side-story-only file is not a subset of a main-story range.
         return None
 
     same_primary = (
@@ -391,6 +410,9 @@ def classify_dedup_coordinate_relation(
 
     if same_primary:
         preferred = "left" if left.total_count > right.total_count else "right"
+        wider, narrower = (left, right) if preferred == "left" else (right, left)
+        if not _ranges_cover(wider.side_ranges, narrower.side_ranges):
+            return None
         return DedupCoordinateRelation(
             "contained_coordinates", preferred, left, right
         )
@@ -400,6 +422,10 @@ def classify_dedup_coordinate_relation(
     )
     total_preferred = "left" if left.total_count > right.total_count else "right"
     if primary_preferred != total_preferred:
+        return None
+    wider, narrower = (left, right) if primary_preferred == "left" else (right, left)
+    if not _ranges_cover(wider.side_ranges, narrower.side_ranges):
+        # The narrower file declares side stories the wider one does not.
         return None
     return DedupCoordinateRelation(
         "contained_coordinates", primary_preferred, left, right

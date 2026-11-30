@@ -81,13 +81,14 @@ def coordinate_fields_from_name(name: str) -> dict:
         " ",
         stem,
     )
-    numeric_matches = re.findall(r"(?<![\d.])(\d+(?:\.\d+)?)\s*권", masked)
+    numeric_matches = re.findall(r"(?<![\d.])(\d+(?:\.\d+)?)\s*권(?:(?![가-힣])|(?=[완합외까]))", masked)
     volume_rational = canonical_rational(numeric_matches[0]) if len(numeric_matches) == 1 else None
     inferred_bare_volume = False
     if (
         volume_rational is None
         and part_rational is None
-        and bare_volume is not None
+        and isinstance(bare_volume, int)
+        and not info["is_side_story"]
         and Path(filename).suffix.lower() in {".epub", ".pdf"}
         and info.get("author")
         and not info.get("complete")
@@ -121,7 +122,7 @@ def coordinate_fields_from_name(name: str) -> dict:
     elif info["is_side_story"]:
         symbol, sort_key = canonical_symbol("외전")
         numbered_side_story = re.search(
-            r"(?:외전|후일담)\s*(\d+)\s*$", stem
+            r"(?:외전|후일담)\s*(\d+)\s*(?:\([^()]+\)|\[[^\[\]]+\])?\s*$", stem
         )
         if numbered_side_story is not None:
             side_number = int(numbered_side_story.group(1))

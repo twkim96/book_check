@@ -14,6 +14,7 @@ import folderling
 import review_actions
 from mutation_io import ensure_directory_nofollow, mutation_lock_for_roots
 from project_paths import PROJECT_ROOT, STATE_DB
+from state_repository import sqlite_file_uri
 
 
 DEFAULT_STATE_DB = STATE_DB
@@ -51,7 +52,7 @@ def _backup_unmigrated_db(db_path, output):
 
 
 def _schema_version(db_path):
-    connection = sqlite3.connect(f"file:{Path(db_path).resolve().as_posix()}?mode=ro", uri=True)
+    connection = sqlite3.connect(sqlite_file_uri(Path(db_path).resolve(), "mode=ro"), uri=True)
     try:
         return connection.execute("PRAGMA user_version").fetchone()[0]
     finally:
@@ -138,6 +139,7 @@ def run(
                 + guidance
             )
         approval_started = False
+        workflow_started = False
         try:
             # The verified backup below performs its own full integrity check,
             # followed by the preflight full Doctor before authorization. This
@@ -222,6 +224,7 @@ def run(
             process_kwargs = {"state_db_path": str(state_db)}
             if event_callback is not None:
                 process_kwargs["event_callback"] = event_callback
+            workflow_started = True
             result = folderling._process_items_with_lock_held(
                 src_dir,
                 dst_dir,
@@ -237,13 +240,16 @@ def run(
             )
             return result
         except BaseException as exc:
-            folderling.emit_folderling_event(
-                event_callback,
-                "preflight_failed",
-                status="failed",
-                error=str(exc),
-                error_type=type(exc).__name__,
-            )
+            # A failure inside the workflow reports its own stage; labelling
+            # it preflight_failed would move the progress back to validation.
+            if not workflow_started:
+                folderling.emit_folderling_event(
+                    event_callback,
+                    "preflight_failed",
+                    status="failed",
+                    error=str(exc),
+                    error_type=type(exc).__name__,
+                )
             if approval_started:
                 if isinstance(exc, KeyboardInterrupt):
                     reason = "Folderling interrupted by SIGINT/KeyboardInterrupt"

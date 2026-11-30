@@ -2,7 +2,7 @@
 """Compatibility entry point for the read-only 1.2.7 title audit."""
 
 from pathlib import Path
-import importlib.util
+import importlib
 import runpy
 import sys
 
@@ -14,9 +14,6 @@ IMPLEMENTATION = BACKEND / "title_cleanup_candidates.py"
 if __name__ == "__main__":
     runpy.run_path(str(IMPLEMENTATION), run_name="__main__")
 else:
-    spec = importlib.util.spec_from_file_location(__name__, IMPLEMENTATION)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"cannot load backend entry point: {IMPLEMENTATION}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[__name__] = module
-    spec.loader.exec_module(module)
+    # Alias the one top-level backend module instead of loading a second copy:
+    # its process-local locks and registries must stay single.
+    sys.modules[__name__] = importlib.import_module(IMPLEMENTATION.stem)

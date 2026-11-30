@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import codecs
+import errno
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import threading
 import unicodedata
+import uuid
 import zipfile
 import xml.etree.ElementTree as ElementTree
 from collections import defaultdict
@@ -135,11 +137,14 @@ def _db_path(conn) -> Path:
 
 
 def _lock_roots(conn, run_id=None):
+    row = None
     if run_id:
         row = conn.execute(
             "SELECT house_root, temp_root FROM actual_runs WHERE run_id = ?", (run_id,)
         ).fetchone()
-    else:
+    if row is None:
+        # No run id, or a synthetic one (CLI purge-<uuid>): lock the roots
+        # every managed writer of this DB uses, not a DB-path-only lock.
         row = conn.execute(
             """
             SELECT house_root, temp_root FROM actual_runs
@@ -181,6 +186,24 @@ def _open_lock_file(lock_path):
     return fd
 
 
+def _release_lock(key, fd, acquired):
+    """Release one lock attempt.
+
+    A failed attempt (another thread or process holds the lock) must not
+    remove the holder's registry entry, or the holder loses reentrancy and
+    its own nested acquisitions collide with its flock mid-command.
+    """
+    with _LOCK_REGISTRY_GUARD:
+        held = _LOCK_REGISTRY.get(key)
+        if held is not None and held["fd"] == fd and held["pid"] == os.getpid():
+            _LOCK_REGISTRY.pop(key, None)
+    try:
+        if acquired:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def mutation_lock(conn, owner: str, *, run_id=None):
     """Acquire the one non-blocking lock shared by every DB for the same roots."""
@@ -207,9 +230,11 @@ def mutation_lock(conn, owner: str, *, run_id=None):
                 reentrant["depth"] -= 1
         return
     fd = _open_lock_file(lock_path)
+    acquired = False
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
         except BlockingIOError as exc:
             os.lseek(fd, 0, os.SEEK_SET)
             holder = os.read(fd, 4096).decode("utf-8", "replace")
@@ -229,12 +254,7 @@ def mutation_lock(conn, owner: str, *, run_id=None):
             }
         yield lock_path
     finally:
-        with _LOCK_REGISTRY_GUARD:
-            _LOCK_REGISTRY.pop(key, None)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        _release_lock(key, fd, acquired)
 
 
 @contextmanager
@@ -264,9 +284,11 @@ def mutation_lock_for_roots(house_root, temp_root, owner):
                 reentrant["depth"] -= 1
         return
     fd = _open_lock_file(lock_path)
+    acquired = False
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
         except BlockingIOError as exc:
             raise MutationLockBusy(f"mutation lock is busy: {lock_path}") from exc
         payload = json.dumps(
@@ -282,12 +304,7 @@ def mutation_lock_for_roots(house_root, temp_root, owner):
             }
         yield lock_path
     finally:
-        with _LOCK_REGISTRY_GUARD:
-            _LOCK_REGISTRY.pop(key, None)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        _release_lock(key, fd, acquired)
 
 
 def assert_mutation_lock_held(conn, *, run_id=None):
@@ -1631,15 +1648,50 @@ def atomic_publish_regular_file(source, destination):
     return source_evidence
 
 
+PARTIAL_COPY_PREFIX = ".fc-partial-"
+_LINK_UNSUPPORTED_ERRNOS = frozenset(
+    getattr(errno, name) for name in ("EPERM", "ENOTSUP", "EOPNOTSUPP", "EMLINK", "EXDEV")
+    if hasattr(errno, name)
+)
+
+
+def _publish_no_clobber(parent_fd, temporary_leaf, destination_leaf):
+    """Give a verified temporary file its final name without overwriting.
+
+    A hard link fails with FileExistsError when the name is taken. Volumes
+    without hard links fall back to a rename after an existence check; the
+    caller holds the roots mutation lock, which excludes managed writers.
+    """
+    try:
+        os.link(temporary_leaf, destination_leaf, src_dir_fd=parent_fd,
+                dst_dir_fd=parent_fd, follow_symlinks=False)
+    except OSError as exc:
+        if isinstance(exc, FileExistsError) or exc.errno not in _LINK_UNSUPPORTED_ERRNOS:
+            raise
+        try:
+            os.stat(destination_leaf, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            os.rename(temporary_leaf, destination_leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            return
+        raise FileExistsError(errno.EEXIST, "destination exists", destination_leaf) from exc
+    os.unlink(temporary_leaf, dir_fd=parent_fd)
+
+
 def copy_no_clobber(source, destination, *, expected: FileEvidence | None = None):
-    """Exclusively copy and verify a destination while leaving source intact."""
+    """Exclusively copy and verify a destination while leaving source intact.
+
+    Bytes are written to a hidden temporary name beside the destination and
+    published only after fsync and SHA verification, so an interrupted copy
+    never leaves a truncated file under the final (scannable) name.
+    """
     source = Path(source)
     destination = Path(destination)
     source_parent_fd, source_fd, source_leaf = _open_regular_nofollow(source)
     parent_fd = None
     destination_fd = None
-    created = False
-    created_identity = None
+    temporary_leaf = None
+    temporary_identity = None
+    published = False
     try:
         source_stat = os.fstat(source_fd)
         if not stat.S_ISREG(source_stat.st_mode):
@@ -1661,14 +1713,20 @@ def copy_no_clobber(source, destination, *, expected: FileEvidence | None = None
                 )
 
         assert_parent_path()
+        try:
+            os.stat(destination_leaf, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError(errno.EEXIST, "destination exists", str(destination))
+        temporary_leaf = f"{PARTIAL_COPY_PREFIX}{uuid.uuid4().hex}.tmp"
         destination_fd = os.open(
-            destination_leaf,
+            temporary_leaf,
             os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
             stat.S_IMODE(source_stat.st_mode),
             dir_fd=parent_fd,
         )
-        created = True
-        created_identity = os.fstat(destination_fd)
+        temporary_identity = os.fstat(destination_fd)
         while True:
             chunk = os.read(source_fd, 1024 * 1024)
             if not chunk:
@@ -1679,23 +1737,29 @@ def copy_no_clobber(source, destination, *, expected: FileEvidence | None = None
                 view = view[written:]
         os.fsync(destination_fd)
         os.utime(
-            destination_leaf,
+            temporary_leaf,
             ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns),
             dir_fd=parent_fd,
             follow_symlinks=False,
         )
+        if _hash_fd(destination_fd) != source_evidence.sha256:
+            raise RuntimeError(f"destination verification failed: {destination}")
+
+        assert_parent_path()
+        _publish_no_clobber(parent_fd, temporary_leaf, destination_leaf)
+        published = True
+        temporary_leaf = None
+        os.fsync(parent_fd)
         destination_stat = os.fstat(destination_fd)
         destination_evidence = _identity(destination_stat, _hash_fd(destination_fd))
         if destination_evidence.sha256 != source_evidence.sha256:
             raise RuntimeError(f"destination verification failed: {destination}")
-
-        assert_parent_path()
         current_destination = os.stat(
             destination_leaf, dir_fd=parent_fd, follow_symlinks=False
         )
         if (current_destination.st_dev, current_destination.st_ino) != (
             destination_evidence.dev, destination_evidence.ino,
-        ):
+        ) or current_destination.st_nlink != 1:
             raise SourceIdentityChanged(f"destination pathname identity changed: {destination}")
         current_source = os.stat(source_leaf, dir_fd=source_parent_fd, follow_symlinks=False)
         if (current_source.st_dev, current_source.st_ino, current_source.st_size, current_source.st_mtime_ns) != (
@@ -1705,22 +1769,23 @@ def copy_no_clobber(source, destination, *, expected: FileEvidence | None = None
         os.close(destination_fd)
         destination_fd = None
         return CopiedFile(source, destination, source_evidence, destination_evidence)
-    except Exception:
+    except BaseException:
+        # Also on KeyboardInterrupt/SystemExit: never leave our bytes behind.
         if destination_fd is not None:
             os.close(destination_fd)
-        if created and created_identity is not None:
-            try:
-                if parent_fd is None:
-                    raise FileNotFoundError(destination)
-                current = os.stat(
-                    destination_leaf, dir_fd=parent_fd, follow_symlinks=False
-                )
-                if (current.st_dev, current.st_ino) == (
-                    created_identity.st_dev, created_identity.st_ino
-                ):
-                    os.unlink(destination_leaf, dir_fd=parent_fd)
-            except FileNotFoundError:
-                pass
+        if parent_fd is not None and temporary_identity is not None:
+            leaves = [temporary_leaf] if temporary_leaf else []
+            if published:
+                leaves.append(destination_leaf)
+            for leaf in leaves:
+                try:
+                    current = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+                    if (current.st_dev, current.st_ino) == (
+                        temporary_identity.st_dev, temporary_identity.st_ino
+                    ):
+                        os.unlink(leaf, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
         raise
     finally:
         if parent_fd is not None:
@@ -1816,6 +1881,7 @@ def unlink_owned(path, *, expected: FileEvidence):
         raise SourceIdentityChanged(f"unlink pathname identity changed: {path}")
     try:
         os.unlink(leaf, dir_fd=parent_fd)
+        os.fsync(parent_fd)
     finally:
         os.close(parent_fd)
 

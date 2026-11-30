@@ -26,15 +26,17 @@
 
 사용자 승인 격리는 자동 동일성 판단과 별개이며 preview·backup·manifest·copy-verify-consume journal을 거친다. 대체 대표는 활성 managed 파일로 제한하며 적격 대표가 없으면 variant/work 퇴역 영향을 표시한다. fingerprint 없는 파일은 backup 이후 필요한 증거를 준비한다. 복원은 distinct 관계와 현재 증거를 확인하고 계획한 빈 목적지에만 적용한다. ctime을 제외한 identity와 device 차이 검증은 [상태 계약](state-and-index.md#identity와-ctime-보정)을 따른다.
 
-영구 삭제에는 선택 수량·용량과 별도 실행 확인이 필요하며 자동 날짜 삭제는 제공하지 않는다. [검토·삭제 운영](../operations/review.md)이 조건과 CLI 절차의 원본이다.
+영구 삭제에는 선택 수량·용량과 별도 실행 확인이 필요하며 자동 날짜 삭제는 제공하지 않는다. 확인용 plan SHA는 항목별 격리 파일의 경로·identity·SHA와 안전을 증명하는 keep 경로·identity·SHA를 묶는다. 보호 파일은 차단하고, 실행 직전 파일이 계획과 다르면 중단하며, 삭제 뒤 Doctor 이슈가 있으면 job을 `needs_review`로 남긴다.
+
+복원 목적지는 symlink를 풀기 전 경로로 점유를 확인한다(끊어진 링크 포함, 상위 폴더 symlink 차단). 비활성 행이 그 경로를 아직 소유하면 `destination_path_registered`로 막는다. 교체 미리보기에서 reference를 읽지 못하면 예외가 아니라 차단 사유다. 사람 관계 저장은 같은 쌍의 열린 auditor review가 있으면 그 review에 결정한다. [검토·삭제 운영](../operations/review.md)이 조건과 CLI 절차의 원본이다.
 
 ## 파일·폴더와 작품 관리
 
 일반 이름·위치 정리는 현재 분석 core/readable/query/작가/좌표가 동일할 때 기존 file ID와 관계를 유지한다. 공식 제목 확인으로 검색 제목만 교정하는 경우와 core가 바뀌는 경우는 [제목 교정](titles-and-series.md#제목-교정과-재입고)의 조건을 따른다.
 
-관리 폴더를 생성하거나 현재 폴더를 `primary/edition/auxiliary`로 등록할 수 있다. 폴더 이동·전체 격리는 DB 도서·JPG/ZIP 등 부속 파일·빈 하위 폴더를 group으로 묶는다. symlink·root 밖 목적지·기존 목적지·stale·다른 작품 혼재를 차단하고 자동 suffix나 덮어쓰기를 하지 않는다. 전체 격리는 `user_approved_folder_discard` 아래에 보존한다. 중간 DB 실패는 group 복구로 되돌린다.
+관리 폴더를 생성하거나 현재 폴더를 `primary/edition/auxiliary`로 등록할 수 있다. 폴더 이동·전체 격리는 DB 도서·JPG/ZIP 등 부속 파일·빈 하위 폴더를 group으로 묶는다. symlink·root 밖 목적지·기존 목적지·stale·다른 작품 혼재를 차단하고 자동 suffix나 덮어쓰기를 하지 않는다. 전체 격리는 `user_approved_folder_discard` 아래에 보존한다. 관리 폴더 생성·등록은 활성 작품에만 허용하고, 어떤 상태로든 등록된 경로(퇴역 폴더 포함)로 등록·이동하지 않는다. 기존 폴더 등록은 실행 직전 도서·하위 폴더를 계획과 actual manifest로 다시 대조한다. 사용자 승인 격리 미리보기는 같은 variant의 모든 활성 멤버(큐·temp 포함)를 세고, 지문 없는 파일도 identity를 계획 SHA에 넣는다. 활성 alias가 경로로 쓰는 폴더는 격리를 막는다(퇴역하면 Doctor `alias_route_invalid`가 모든 관리 변경을 막기 때문). 격리 직전 lock 안에서 도서마다 SHA를 계산해 journal과 2단계 근거에 남기고, 자식 operation을 group에 연결한다. 중간 DB 실패는 group 복구로 되돌린다. 폴더 이동 group이 `failed`·`stale`로 닫히면 자식 journal도 함께 닫힌다.
 
-작품 merge는 bytes 이동 없이 variant·폴더·alias를 이전하고 source work를 retired 이력으로 보존한다. primary가 충돌하면 유지 work의 primary를 남기고 source는 edition으로 바꾼다. split은 선택 variant와 폴더가 양방향으로 맞아야 하며 같은 폴더에 미선택 variant가 남으면 먼저 물리 폴더를 나눠야 한다. 현재 관계에 모순된 과거 active decision은 삭제하지 않고 퇴역시키며 preview SHA에 퇴역 목록을 포함한다.
+작품 merge는 bytes 이동 없이 variant·폴더·alias를 이전하고 source work를 retired 이력으로 보존한다. primary가 충돌하면 유지 work의 primary를 남기고 source는 edition으로 바꾼다. split은 선택 variant와 폴더가 양방향으로 맞아야 하며 같은 폴더에 미선택 variant가 남으면 먼저 물리 폴더를 나눠야 한다. 제목 교정 일괄 실행은 계획 확인 시점의 변경 목록만 보내고, 실행 오류는 확인 창 안에 표시한다. 재확인이 실패하면 이전 미리보기·계획을 지워 실행할 수 없게 한다. 현재 관계에 모순된 과거 active decision은 삭제하지 않고 퇴역시키며 preview SHA에 퇴역 목록을 포함한다. 병합·분리 미리보기는 퇴역할 판단의 수와 ID·판정·판본 쌍을 보여준다.
 
 활성 alias는 한 이름이 한 work만 가리킨다. 교체는 현재 alias ID를 명시하고 이력을 남긴다. Folderling은 정확히 일치한 사람 alias 목적지를 자동 분권 추정보다 우선하되 서로 다른 work alias가 동시에 맞으면 `route_conflict`다. 신규 파일별 variant/대표를 만들며 파일명 충돌은 자동 우회하지 않는다.
 
@@ -42,7 +44,7 @@ UI는 숫자 ID 직접 입력 대신 작품 검색·폴더 추천을 사용한�
 
 ## Job 대기와 전체 진행도
 
-같은 서버의 변경 job은 하나의 worker가 직렬 실행한다. UI 관리 작업은 preview의 intent/plan을 대기열에 넣고 실행 시 현재 상태를 다시 확인한다. 같은 활성 intent는 중복 등록하지 않는다. stale 계획은 자동 실행하지 않고 `needs_review`로 남긴다. queued만 취소할 수 있다. 서비스 원버튼은 다른 실행이 있을 때 기존 exclusive 차단을 유지한다.
+같은 서버의 변경 job은 하나의 worker가 직렬 실행한다. HTTP에서 바로 쓰는 일반 도서 검토(`/api/general-books/review·recheck`)는 실행 중인 job이 있거나 root lock이 잡혀 있으면 `job_active`(409)로 거부한다. 관리 변경 뒤 index 갱신은 root lock 안에서 하며, 프로젝트 표준 index일 때 확장용 사본도 갱신한다. 갱신이 실패하거나 사후 Doctor 이슈가 있으면 job은 `needs_review`다. 서버 종료 시 실행 중인 job만 마치고 대기 job은 시작하지 않으며(다음 기동 때 interrupted), 그 뒤에 WAL 감시와 읽기 연결을 닫는다. Folderling 준비 상태는 검토 처리함(`review_actions/house·delete`) 파일도 대상으로 센다. UI 관리 작업은 preview의 intent/plan을 대기열에 넣고 실행 시 현재 상태를 다시 확인한다. 같은 활성 intent는 중복 등록하지 않는다. stale 계획은 자동 실행하지 않고 `needs_review`로 남긴다(`… is blocked:`·`changed after confirmation/approval/preview` 재확인 실패 포함). 플랫폼 서비스가 조회 오류(`error`)를 남기면 성공 대신 `needs_review`다. job 상태 기록은 fsync하고, 로그·이벤트를 쓰지 못해도 종료 상태는 기록한다. queued만 취소할 수 있다. 서비스 원버튼은 다른 실행이 있을 때 기존 exclusive 차단을 유지한다.
 
 상태·JSONL event·raw log는 서버 재시작 뒤에도 남는다. interrupted Folderling과 actual-run 연결은 [입고 사양](intake.md#완료실패중단)의 증거를 따른다. 대기열 UI의 실제 인수는 [TODO](../TODO.md#실제-환경-인수)에 남는다.
 

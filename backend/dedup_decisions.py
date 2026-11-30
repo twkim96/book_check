@@ -160,7 +160,7 @@ def run(args):
             preview["dry_run"] = not args.run
             if args.run:
                 preview["decision_id"] = _run_locked(
-                    args, "decide", lambda: decision_store.apply_decision(
+                    args, "decide", lambda: _preflighted(conn, "decide") and decision_store.apply_decision(
                         conn,
                         review_id=args.review_id,
                         candidate_file_id=args.candidate_id,
@@ -179,13 +179,27 @@ def run(args):
             )
             payload["dry_run"] = not args.run
             if args.run:
-                payload.update(_run_locked(
-                    args,
-                    "discard",
-                    lambda: decision_store.quarantine_decided_review(
-                        conn, args.review_id
-                    ),
-                ))
+                def discard():
+                    # Same managed path as the web quarantine: Doctor, a fresh
+                    # backup, a one-time actual run and a manifest of both files.
+                    backup = decision_store.managed_cli_preflight(conn, "human_quarantine")
+                    payload["backup"] = str(backup)
+                    decision_store.issue_actual_run_token(
+                        conn, str(backup), house_dir=args.house, temp_dir=args.temp)
+                    run_id, manifest = decision_store.prepare_actual_run(
+                        args.state_db, args.house, args.temp,
+                        manifest_paths=[payload["discard_path"], payload["keep_path"]],
+                    )
+                    payload.update(run_id=run_id, manifest_path=str(manifest))
+                    try:
+                        result = decision_store.quarantine_decided_review(conn, args.review_id, run_id=run_id)
+                    except BaseException as exc:
+                        decision_store.finish_actual_run(conn, run_id, success=False, error=str(exc))
+                        raise
+                    decision_store.finish_actual_run(conn, run_id, success=True)
+                    return result
+
+                payload.update(_run_locked(args, "discard", discard))
             _print_json(payload)
             return 0
 
@@ -194,7 +208,7 @@ def run(args):
             if args.run:
                 payload["review_id"] = _run_locked(
                     args, "cancel",
-                    lambda: decision_store.cancel_decision(conn, args.decision_id),
+                    lambda: _preflighted(conn, "cancel") and decision_store.cancel_decision(conn, args.decision_id),
                 )
             _print_json(payload)
             return 0
@@ -206,7 +220,7 @@ def run(args):
             }
             if args.run:
                 payload["new_decision_id"] = _run_locked(
-                    args, "correct", lambda: decision_store.correct_decision(
+                    args, "correct", lambda: _preflighted(conn, "correct") and decision_store.correct_decision(
                         conn,
                         decision_id=args.decision_id,
                         verdict=args.verdict,
@@ -237,7 +251,7 @@ def run(args):
             if args.run:
                 _run_locked(
                     args, "protect",
-                    lambda: decision_store.set_file_protected(conn, args.file_id, value),
+                    lambda: _preflighted(conn, "protect") and decision_store.set_file_protected(conn, args.file_id, value),
                 )
             _print_json({
                 "action": "protect",
@@ -251,7 +265,7 @@ def run(args):
             if args.run:
                 _run_locked(
                     args, "representative",
-                    lambda: decision_store.replace_representative(
+                    lambda: _preflighted(conn, "representative") and decision_store.replace_representative(
                         conn, args.variant_id, args.file_id
                     ),
                 )
@@ -265,6 +279,12 @@ def run(args):
         raise RuntimeError(f"unsupported command: {args.command}")
     finally:
         conn.close()
+
+
+def _preflighted(conn, action: str) -> bool:
+    """Doctor and a fresh backup before a relationship write, like the web path."""
+    decision_store.managed_cli_preflight(conn, action)
+    return True
 
 
 def main(argv=None):

@@ -307,10 +307,19 @@ def test_ordered_quarantine_has_a_readonly_catalog_category(tmp_path):
     quarantined.parent.mkdir(parents=True)
     quarantined.write_text("복구 가능", encoding="utf-8")
 
+    # Current contract (library UI): the state DB is required (fail closed)
+    # and automatic final-quarantine folders are "resolved", so they are
+    # listed for audience="all", not in the default human inbox.
+    state_db = tmp_path / "state.sqlite3"
+    decision_store.initialize_state_db(state_db).close()
+    assert library_catalog.review_queue_listing(
+        state_db, temp, category="ordered_body_duplicates",
+    )["total_visible"] == 0
     listing = library_catalog.review_queue_listing(
-        tmp_path / "unused.sqlite3",
+        state_db,
         temp,
         category="ordered_body_duplicates",
+        audience="all",
     )
 
     assert listing["total_visible"] == 1
@@ -712,3 +721,89 @@ def test_unchanged_ordered_pair_reuses_pair_cache_without_body_reads(tmp_path):
     assert second.results[0]["classification"] == "ordered_body_match"
     assert second.stats["pair_cache_hits"] == 1
     assert second.stats["actual_read_bytes"] == 0
+
+
+
+def test_identical_sibling_volume_text_is_not_strong_quarantined(tmp_path):
+    body = _lines()
+    house, temp, state_db, index, existing = _prepare_managed_reference(
+        tmp_path, "합성형제 1권.txt", body
+    )
+    incoming = temp / "합성형제 2권.txt"
+    # Same normalized text, different bytes: a strong (not raw-exact) match.
+    incoming.write_bytes(body.replace("\n", "\r\n").encode("utf-8"))
+
+    summary = _run(house, temp, state_db, index)
+
+    assert incoming.is_file(), "an explicit sibling volume is never auto-quarantined"
+    assert summary.get("strong_equivalent_quarantine_count", 0) == 0
+    assert existing.is_file()
+
+
+def test_normalized_equal_text_stays_a_strong_match(tmp_path):
+    body = _lines()
+    house, temp, state_db, index, existing = _prepare_managed_reference(
+        tmp_path, "합성동일 1-150화.txt", body
+    )
+    incoming = temp / "합성동일 1-150화 완.txt"
+    incoming.write_bytes(body.replace("\n", "\r\n").encode("utf-8"))
+
+    summary = _run(house, temp, state_db, index)
+
+    # The strong path keeps the established managed representative.
+    assert summary["ordered_body_quarantine_count"] == 0
+    assert existing.read_text(encoding="utf-8") == body
+    assert not incoming.exists()
+
+
+def test_coordinate_relations_respect_parts_side_stories_and_units():
+    unrelated = [
+        ("작품 1부 1권.txt", "작품 2부 1권.txt"),
+        ("작품 1부 1-100 완.txt", "작품 2부 1-150 완.txt"),
+        ("작품 외전 1-10화.txt", "작품 1-100화.txt"),
+        ("작품 1-100화 외전 1-10화.txt", "작품 1-100화 외전 11-25화.txt"),
+        ("작품 1-100화 외전 1-10화.txt", "작품 1-120화.txt"),
+        ("작품 1115 시즌4 완.txt", "작품 1-1200권.txt"),
+    ]
+    for left, right in unrelated:
+        assert classify_dedup_coordinate_relation(left, right) is None, (left, right)
+    nested = classify_dedup_coordinate_relation("작품 1-100화 외전 1-10화.txt", "작품 1-150화 외전 1-20화.txt")
+    assert (nested.mode, nested.preferred_side) == ("contained_coordinates", "right")
+
+
+def test_a_copy_missing_a_middle_chapter_never_displaces_the_house_copy(tmp_path):
+    base = _lines()
+    tail = "".join(f"{n:05d} 추가 회차 고유 본문 문장입니다.\n" for n in range(5_000, 6_500))
+    lines = base.splitlines(keepends=True)
+    incoming_body = "".join(lines[:2_000] + lines[2_120:]) + tail
+    house, temp, state_db, index, existing = _prepare_managed_reference(
+        tmp_path, "합성누락 1-100화.txt", base
+    )
+    conn = decision_store.connect_state_db(state_db)
+    try:   # a plain, unmanaged house copy
+        with decision_store.transaction(conn):
+            conn.execute("DELETE FROM representatives")
+            conn.execute("UPDATE files SET variant_id = NULL, assignment_state = 'unassigned', assignment_origin = NULL, protected = 0")
+    finally:
+        conn.close()
+    incoming = temp / "합성누락 1-150화.txt"
+    incoming.write_text(incoming_body, encoding="utf-8")
+
+    summary = _run(house, temp, state_db, index)
+
+    assert existing.read_text(encoding="utf-8") == base, "the complete house copy stays"
+    assert not (house / incoming.name).exists(), "the copy missing a chapter is not adopted"
+
+
+def test_text_readers_never_read_through_a_symlink(tmp_path):
+    from text_preview import read_text_edges
+
+    target = tmp_path / "outside 1-3.txt"
+    target.write_text("본문\n" * 2000, encoding="utf-8")
+    link = tmp_path / "temp link 1-3.txt"
+    link.symlink_to(target)
+    # The link itself is tiny: a size cap checked on it would let the target through.
+    analysis = analyze_text_file(link, budget=ReadBudget(max_bytes=10_000_000), max_file_bytes=100)
+    assert analysis.error == "not_regular" and analysis.read_bytes == 0
+    edges = read_text_edges(link)
+    assert edges.front == "" and edges.read_bytes == 0

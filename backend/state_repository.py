@@ -7,11 +7,14 @@ journals, recovery decisions, and Doctor policy remain together in
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import sqlite3
 import time
 import unicodedata
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 from fingerprint_payloads import (
@@ -310,7 +313,7 @@ def connect_state_db_readonly(
         else:
             try:
                 conn = sqlite3.connect(
-                    f"file:{db_path.as_posix()}?mode=ro",
+                    sqlite_file_uri(db_path, "mode=ro"),
                     uri=True,
                     timeout=DEFAULT_BUSY_TIMEOUT_MS / 1000,
                 )
@@ -918,6 +921,68 @@ def assert_fingerprint_payload_migration_complete(conn: sqlite3.Connection) -> N
         )
 
 
+def sqlite_file_uri(path, query):
+    """SQLite URI for a path; '?', '#' and '%' in names must not cut it."""
+    from urllib.parse import quote
+
+    return f"file:{quote(Path(path).as_posix(), safe='/')}?{query}"
+
+
+def _normalized_sql(sql):
+    text = re.sub(r"\s+", " ", sql or "").strip()
+    return re.sub(r"\bIF NOT EXISTS\b ", "", text, flags=re.IGNORECASE)
+
+
+@lru_cache(maxsize=1)
+def _canonical_schema():
+    """Columns, indexes and trigger bodies of a freshly created schema.
+
+    Derived from SCHEMA_SQL itself so validation cannot drift from the DDL
+    as tables gain columns (a hand-written list silently missed schema-20
+    tables, ownership columns and the unique pair indexes).
+    """
+    memory = sqlite3.connect(":memory:")
+    try:
+        memory.executescript(SCHEMA_SQL)
+        tables = {
+            row[0]: frozenset(column[1] for column in memory.execute(f"PRAGMA table_info({row[0]})"))
+            for row in memory.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        }
+        indexes = {
+            row[0]: _normalized_sql(row[1]) for row in memory.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL"
+            )
+        }
+        triggers = {
+            row[0]: _normalized_sql(row[1]) for row in memory.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+            )
+        }
+    finally:
+        memory.close()
+    return tables, indexes, triggers
+
+
+def _quarantine_pipeline_cutoff_problem(conn):
+    row = conn.execute(
+        "SELECT value FROM settings WHERE key = 'quarantine_pipeline_cutoff'"
+    ).fetchone()
+    if row is None:
+        return "settings.quarantine_pipeline_cutoff is missing"
+    try:
+        value = json.loads(row[0])
+    except (TypeError, ValueError):
+        return "settings.quarantine_pipeline_cutoff is not JSON"
+    if not isinstance(value, dict) or not all(
+        isinstance(value.get(key), int) and not isinstance(value.get(key), bool) and value[key] >= 0
+        for key in ("decision_id", "operation_id")
+    ):
+        return "settings.quarantine_pipeline_cutoff is malformed"
+    return None
+
+
 def validate_schema(
     conn: sqlite3.Connection,
     *,
@@ -999,6 +1064,13 @@ def validate_schema(
             "anchor_payload_state", "anchor_payload_hash",
         },
     }
+    canonical_tables, canonical_indexes, canonical_triggers = _canonical_schema()
+    for table, columns in canonical_tables.items():
+        if table in pipeline_tables:
+            continue
+        if table not in tables:
+            raise RuntimeError(f"schema tables missing: {[table]}")
+        required_columns[table] = set(required_columns.get(table, set())) | set(columns)
     for table, expected in required_columns.items():
         actual = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
         missing_columns = expected - actual
@@ -1022,6 +1094,7 @@ def validate_schema(
         "catalog_platform_tags_tag",
         "fingerprint_anchor_refs_payload_hash",
         *QUARANTINE_PIPELINE_INDEXES,
+        *canonical_indexes,
     }
     missing_indexes = (required_indexes - pipeline_indexes) - indexes
     if missing_indexes:
@@ -1051,9 +1124,29 @@ def validate_schema(
         "fingerprint_anchor_refs_expected_hash",
         *QUARANTINE_PIPELINE_TRIGGERS,
     }
+    required_triggers |= set(canonical_triggers)
     missing_triggers = (required_triggers - pipeline_triggers) - triggers
     if missing_triggers:
         raise RuntimeError(f"schema triggers missing: {sorted(missing_triggers)}")
+    # Same names are not enough: an old guard body (e.g. a schema-19
+    # fingerprint guard without the pipeline gate) must not pass as 20.
+    stored = {
+        row[0]: _normalized_sql(row[1]) for row in conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type IN ('trigger', 'index') AND sql IS NOT NULL"
+        )
+    }
+    version_bound = {"fingerprints_insert_storage_guard"}
+    for name, sql in (*canonical_triggers.items(), *canonical_indexes.items()):
+        if name in pipeline_triggers or name in pipeline_indexes:
+            continue
+        if previous_schema and name in version_bound:
+            continue
+        if stored.get(name) != sql:
+            raise RuntimeError(f"schema object definition differs from this build: {name}")
+    if not previous_schema:
+        problem = _quarantine_pipeline_cutoff_problem(conn)
+        if problem:
+            raise RuntimeError(problem)
 
     analysis_columns = {
         row[1] for row in conn.execute("PRAGMA table_info(file_analysis)")
@@ -1084,13 +1177,15 @@ def transaction(conn: sqlite3.Connection, *, immediate: bool = True):
     try:
         assert_fingerprint_payload_migration_complete(conn)
         yield conn
-    except Exception:
+    except BaseException:
+        # KeyboardInterrupt/SystemExit (SIGINT, SIGTERM handler) must not
+        # leave a half-written BEGIN IMMEDIATE open on a shared connection.
         conn.rollback()
         raise
     else:
         try:
             conn.commit()
-        except Exception:
+        except BaseException:
             # Deferred foreign keys are checked at commit time.  A failed
             # commit otherwise leaves the invalid transaction open.
             conn.rollback()

@@ -17,8 +17,8 @@ from mutation_io import (
     FileEvidence,
     ensure_directory_nofollow,
     evidence_matches,
+    inspect_verified_destination,  # noqa: F401  (patched by tests)
     inspect_regular_file,
-    inspect_verified_destination,
     mutation_lock,
     mutation_lock_for_roots,
     unlink_owned,
@@ -231,20 +231,40 @@ def apply_relationship(
                         "actor": "local_user", "source": "library_ui",
                         "plan_sha256": plan["plan_sha256"],
                     }, ensure_ascii=False, sort_keys=True)
-                    review_id = conn.execute(
+                    left_fp, right_fp = left["current_fingerprint_id"], right["current_fingerprint_id"]
+                    # An auditor review may already be open for this pair:
+                    # decide on it (one open review per pair is enforced).
+                    open_review = conn.execute(
                         """
-                        INSERT INTO review_items(
-                            candidate_file_id, reference_file_id,
-                            left_fingerprint_id, right_fingerprint_id,
-                            classification, state, evidence_json
-                        ) VALUES (?, ?, ?, ?, 'user_pair_review', 'pending', ?)
+                        SELECT review_id, candidate_file_id, reference_file_id FROM review_items
+                        WHERE state IN ('pending', 'deferred')
+                          AND ((candidate_file_id = ? AND reference_file_id = ?
+                                AND left_fingerprint_id = ? AND right_fingerprint_id = ?)
+                            OR (candidate_file_id = ? AND reference_file_id = ?
+                                AND left_fingerprint_id = ? AND right_fingerprint_id = ?))
+                        ORDER BY review_id LIMIT 1
                         """,
-                        (left_file_id, right_file_id, left["current_fingerprint_id"],
-                         right["current_fingerprint_id"], evidence),
-                    ).lastrowid
+                        (left_file_id, right_file_id, left_fp, right_fp,
+                         right_file_id, left_file_id, right_fp, left_fp),
+                    ).fetchone()
+                    if open_review is not None:
+                        review_id = open_review["review_id"]
+                        candidate_id, reference_id = open_review["candidate_file_id"], open_review["reference_file_id"]
+                    else:
+                        review_id = conn.execute(
+                            """
+                            INSERT INTO review_items(
+                                candidate_file_id, reference_file_id,
+                                left_fingerprint_id, right_fingerprint_id,
+                                classification, state, evidence_json
+                            ) VALUES (?, ?, ?, ?, 'user_pair_review', 'pending', ?)
+                            """,
+                            (left_file_id, right_file_id, left_fp, right_fp, evidence),
+                        ).lastrowid
+                        candidate_id, reference_id = left_file_id, right_file_id
                     decision_id = decision_store.apply_decision(
-                        conn, review_id=review_id, candidate_file_id=left_file_id,
-                        reference_file_id=right_file_id, verdict=verdict,
+                        conn, review_id=review_id, candidate_file_id=candidate_id,
+                        reference_file_id=reference_id, verdict=verdict,
                         variant_kind=variant_kind, note=note.strip() or None,
                     )
             with decision_store.transaction(conn):
@@ -314,9 +334,10 @@ def quarantine_preview(
         retired_variant = False
         retired_work = False
         if source["representative"] and source["variant_id"] is not None:
+            # Every active member counts (a queue/temp member too): otherwise
+            # the preview passes and user_quarantine fails mid-run.
             remaining_variant_files = conn.execute(
-                "SELECT COUNT(*) FROM files WHERE variant_id = ? AND active = 1 "
-                "AND source = 'house' AND file_id != ?",
+                "SELECT COUNT(*) FROM files WHERE variant_id = ? AND active = 1 AND file_id != ?",
                 (source["variant_id"], source_file_id),
             ).fetchone()[0]
             candidates = conn.execute(
@@ -354,6 +375,10 @@ def quarantine_preview(
             "keep_fingerprint_id": keep["current_fingerprint_id"] if keep else None,
             "replacement_file_id": replacement["file_id"] if replacement else None,
             "destination_root": str(destination_root),
+            # Bind identity too: a file without a fingerprint is otherwise
+            # pinned only by its path.
+            "source_identity": [source[k] for k in ("dev", "ino", "size", "mtime_ns")],
+            "keep_identity": [keep[k] for k in ("dev", "ino", "size", "mtime_ns")] if keep else None,
         }
         preparation_ids = {
             row["file_id"] for row in (source, keep, replacement)
@@ -446,11 +471,35 @@ def apply_quarantine(
         except Exception as exc:
             index = {"index_updated": False, "house_index_synced": False,
                      "warning": f"격리는 완료됐지만 index 갱신에 실패했습니다: {exc}"}
-        return {**result, "run_id": run_id, "manifest_path": manifest_path,
+        return _after_mutation(state_db, {**result, "run_id": run_id, "manifest_path": manifest_path,
                 "backup_path": str(backup), "impact": {
                     "retired_variant": plan["retired_variant"], "retired_work": plan["retired_work"],
                     "replacement_representative": plan["replacement_representative"],
-                }, **index}
+                }, **index})
+
+
+def _after_mutation(state_db: Path, result: dict) -> dict:
+    """Post-change Doctor and index outcome for a finished managed change.
+
+    The change already committed; a Doctor issue or a failed index refresh
+    is reported (job ``needs_review``) instead of a green "succeeded".
+    """
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        issues = decision_store.doctor_issues(conn)
+    finally:
+        conn.close()
+    result["doctor_issue_count"] = len(issues)
+    problems = []
+    if issues:
+        problems.append(f"doctor:{issues[0]['kind']}")
+    if result.get("index_updated") is False or result.get("house_index_synced") is False \
+            or result.get("extension_index_synced") is False:
+        problems.append("index_refresh_failed")
+    if problems:
+        result["_job_state"] = "needs_review"
+        result["_job_message"] = "작업은 반영됐지만 확인 필요: " + ", ".join(problems)
+    return result
 
 
 def _quarantine_origin(conn, operation_id: int):
@@ -492,7 +541,9 @@ def _restore_preview(
         verified_source = None
         source_identity_refreshed = False
         house_root = Path(house_dir).resolve()
+        lexical_destination = None
         if destination_rel is None:
+            lexical_destination = Path(origin["source_path"])
             destination = Path(origin["source_path"]).resolve()
             try:
                 destination.relative_to(house_root)
@@ -509,11 +560,30 @@ def _restore_preview(
                 blockers.append("invalid_explicit_destination")
                 destination = house_root
             else:
+                lexical_destination = house_root / relative
                 destination = (house_root / relative).resolve()
                 try:
                     destination.relative_to(house_root)
                 except ValueError:
                     blockers.append("explicit_destination_outside_house")
+        if lexical_destination is not None:
+            from mutation_io import canonical_absolute_path
+
+            lexical = canonical_absolute_path(lexical_destination)
+            if os.path.islink(lexical):
+                # Also a dangling link: resolve() named its missing target,
+                # which the existence check below would call free.
+                blockers.append("original_destination_occupied")
+            elif lexical.parent.resolve() != lexical.parent:
+                # A symlinked folder on the way could lead outside the house.
+                blockers.append("destination_path_traverses_symlink")
+        if conn.execute(
+            "SELECT 1 FROM files WHERE canonical_path = ? AND file_id <> ? LIMIT 1",
+            (decision_store.canonicalize_path(destination), origin["file_id"]),
+        ).fetchone():
+            # An inactive (purged/retired) row still owns this path; moving
+            # the bytes first would end in a UNIQUE failure after fs_done.
+            blockers.append("destination_path_registered")
         if not quarantine_path.is_file() or quarantine_path.is_symlink():
             blockers.append("quarantine_bytes_missing")
         elif (quarantine_path.stat().st_nlink != 1
@@ -531,26 +601,13 @@ def _restore_preview(
                 evidence.mtime_ns, evidence.sha256,
             )
             if expected[:2] + expected[3:] != actual[:2] + actual[3:]:
-                # An explicitly requested restore may encounter an APFS device
-                # rebind or metadata ctime drift in an inactive quarantine.
-                # Keep inode/size/mtime and the original owned bytes strict;
-                # the new plan and run pin the freshly verified identity.
-                if (
+                # Same custody rule as purge (decision_store): a rolled-back
+                # restore's re-created copy or a device-only remount drift.
+                # The new plan and run pin the freshly verified identity.
+                source_identity_refreshed = (
                     origin["file_path"] == str(quarantine_path)
-                    and actual[1] == expected[1]
-                    and actual[3:] == expected[3:]
-                    and evidence.dev == quarantine_path.parent.stat().st_dev
-                    and all(value is not None for value in expected)
-                ):
-                    try:
-                        checked = inspect_verified_destination(
-                            quarantine_path, FileEvidence(
-                                evidence.dev, *expected[1:]
-                            ),
-                        )
-                        source_identity_refreshed = evidence_matches(checked, evidence)
-                    except (OSError, RuntimeError):
-                        source_identity_refreshed = False
+                    and decision_store.quarantine_custody_matches(conn, origin["operation_id"], evidence)
+                )
                 if not source_identity_refreshed:
                     blockers.append("quarantine_identity_stale")
             verified_source = {
@@ -633,9 +690,15 @@ def preferred_copy_preview(
     if not plan.get("verified_source") or plan["verified_source"]["sha256"] != source_sha256:
         plan["blocked_reasons"].append("audited_source_SHA_changed")
     if plan.get("reference"):
-        current = inspect_regular_file(plan["reference"]["canonical_path"])
-        if current.sha256 != reference_sha256:
-            plan["blocked_reasons"].append("audited_reference_SHA_changed")
+        try:
+            current = inspect_regular_file(plan["reference"]["canonical_path"])
+        except (OSError, RuntimeError):
+            # Missing, replaced by a symlink, or multiply linked: a blocker,
+            # not an exception that aborts a whole batch plan.
+            plan["blocked_reasons"].append("audited_reference_unreadable")
+        else:
+            if current.sha256 != reference_sha256:
+                plan["blocked_reasons"].append("audited_reference_SHA_changed")
     plan.update(kind="audited_preferred_copy_restore", source_sha256=source_sha256,
                 reference_sha256=reference_sha256, evidence_sha256=evidence_sha256)
     plan["apply_available"] = not plan["blocked_reasons"]
@@ -871,8 +934,8 @@ def apply_restore(
         except Exception as exc:
             index = {"index_updated": False, "house_index_synced": False,
                      "warning": f"복원은 완료됐지만 index 갱신에 실패했습니다: {exc}"}
-        return {**result, "run_id": run_id, "manifest_path": manifest_path,
-                "backup_path": str(backup), **index}
+        return _after_mutation(state_db, {**result, "run_id": run_id, "manifest_path": manifest_path,
+                "backup_path": str(backup), **index})
 
 
 def apply_preferred_copy(
@@ -951,10 +1014,10 @@ def apply_preferred_copy(
         except Exception as exc:
             index = {"index_updated": False, "house_index_synced": False,
                      "warning": f"교체는 완료됐지만 index 갱신에 실패했습니다: {exc}"}
-        return {"restore_operation_id": adopted["operation_id"], "adopted_path": adopted["dest_path"],
+        return _after_mutation(state_db, {"restore_operation_id": adopted["operation_id"], "adopted_path": adopted["dest_path"],
                 "displaced_operation_id": displaced["operation_id"],
                 "displaced_path": displaced["dest_path"], "run_id": run_id,
-                "manifest_path": manifest_path, "backup_path": str(backup), **index}
+                "manifest_path": manifest_path, "backup_path": str(backup), **index})
 
 
 def complete_preferred_copy(
@@ -1025,8 +1088,8 @@ def complete_preferred_copy(
         except Exception as exc:
             index = {"index_updated": False, "house_index_synced": False,
                      "warning": f"교체 마무리는 완료됐지만 index 갱신에 실패했습니다: {exc}"}
-        return {"displaced_operation_id": result["operation_id"], "displaced_path": result["dest_path"],
-                "run_id": run_id, "manifest_path": manifest_path, "backup_path": str(backup), **index}
+        return _after_mutation(state_db, {"displaced_operation_id": result["operation_id"], "displaced_path": result["dest_path"],
+                "run_id": run_id, "manifest_path": manifest_path, "backup_path": str(backup), **index})
 
 
 def purge_preview(state_db: Path, *, operation_ids: Sequence[int]) -> dict:
@@ -1071,15 +1134,20 @@ def purge_preview(state_db: Path, *, operation_ids: Sequence[int]) -> dict:
                 item_blockers.append("already_purged")
             if row["file_active"] or row["file_source"] != "quarantine":
                 item_blockers.append("file_not_quarantined")
+            if row["protected"]:
+                item_blockers.append("protected")
+            evidence = keep_evidence = validated_keep_path = None
+            size = 0
             if not path.is_file() or path.is_symlink():
                 item_blockers.append("quarantine_bytes_missing")
-                size = 0
             else:
-                evidence = inspect_regular_file(path)
-                size = evidence.size
                 try:
+                    evidence = inspect_regular_file(path)
+                    size = evidence.size
                     _, _, validated_keep_path = _validate_purge_candidate(conn, row)
-                except RuntimeError as exc:
+                    if validated_keep_path is not None:
+                        keep_evidence = inspect_regular_file(validated_keep_path)
+                except (OSError, RuntimeError) as exc:
                     item_blockers.append(f"safety_revalidation_failed:{exc}")
             blockers.extend(f"{row['operation_id']}:{value}" for value in item_blockers)
             total_size += size
@@ -1090,15 +1158,31 @@ def purge_preview(state_db: Path, *, operation_ids: Sequence[int]) -> dict:
                               if not item_blockers and validated_keep_path is not None
                               else row["keep_path"]
                           ),
-                          "age_days": max(0, int((datetime.now().timestamp() - path.stat().st_mtime) // 86400)) if path.is_file() else None,
+                          "age_days": (max(0, int((datetime.now().timestamp() - evidence.mtime_ns / 1e9) // 86400))
+                                       if evidence is not None else None),
+                          "evidence": _evidence_fields(evidence),
+                          "keep_evidence": _evidence_fields(keep_evidence),
                           "blocked_reasons": item_blockers})
-        payload = {"operation_ids": selected, "items": [(item["operation_id"], item["size"]) for item in items]}
+        # The confirmation binds what will be deleted and what proves it safe:
+        # each quarantine file's identity/bytes and the keep that survives.
+        payload = {"operation_ids": selected, "items": [
+            (item["operation_id"], item["file_id"], item["path"], item["evidence"],
+             item["keep_path"], item["keep_evidence"])
+            for item in items
+        ]}
         return {"version": "1.3.2", "kind": "quarantine_purge", "item_count": len(items),
                 "total_size": total_size, "items": items,
                 "blocked_reasons": blockers, "apply_available": not blockers,
                 "plan_sha256": _hash(payload), "irreversible": True, "readonly": True}
     finally:
         conn.close()
+
+
+def _evidence_fields(evidence):
+    if evidence is None:
+        return None
+    return {"dev": evidence.dev, "ino": evidence.ino, "size": evidence.size,
+            "mtime_ns": evidence.mtime_ns, "sha256": evidence.sha256}
 
 
 def apply_purge(
@@ -1144,6 +1228,8 @@ def apply_purge(
                         parent = _quarantine_origin(conn, item["operation_id"])
                         path = Path(item["path"])
                         evidence = inspect_regular_file(path)
+                        if _evidence_fields(evidence) != item["evidence"]:
+                            raise RuntimeError(f"purge target changed after confirmation: {path.name}")
                         decision_store.assert_actual_run_path(actual_run, path, "temp_root")
                         decision_store.assert_manifest_source(actual_run, path, "temp_root", evidence)
                         if item.get("keep_path"):
@@ -1176,6 +1262,7 @@ def apply_purge(
                         if progress:
                             progress(index, plan["item_count"], item["name"])
                 decision_store.finish_actual_run(conn, run_id, success=True)
+                post_issues = decision_store.doctor_issues(conn)
             finally:
                 conn.close()
         except BaseException as exc:
@@ -1185,5 +1272,11 @@ def apply_purge(
             finally:
                 conn.close()
             raise
-        return {"run_id": run_id, "manifest_path": manifest_path, "backup_path": str(backup),
-                "purged": purged, "purged_count": len(purged), "released_bytes": sum(item["size"] for item in purged)}
+        result = {"run_id": run_id, "manifest_path": manifest_path, "backup_path": str(backup),
+                  "purged": purged, "purged_count": len(purged), "released_bytes": sum(item["size"] for item in purged),
+                  "doctor_issue_count": len(post_issues)}
+        if post_issues:
+            # The bytes are gone either way; the job reports it for review.
+            result["_job_state"] = "needs_review"
+            result["doctor_first_issue"] = post_issues[0]["kind"]
+        return result

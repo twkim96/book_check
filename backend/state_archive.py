@@ -29,6 +29,7 @@ from mutation_io import (
     unlink_owned,
 )
 from project_paths import STATE_DB
+from state_repository import sqlite_file_uri
 
 
 ARCHIVE_VERSION = "1.4.10"
@@ -208,7 +209,7 @@ def _archive_lock(state_dir: Path):
 
 
 def _connect_readonly(state_db: Path):
-    uri = f"file:{state_db.resolve().as_posix()}?mode=ro"
+    uri = sqlite_file_uri(state_db.resolve(), "mode=ro")
     connection = sqlite3.connect(uri, uri=True)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
@@ -256,6 +257,12 @@ def _referenced_backup_paths(connection) -> set[str]:
 
 def _maintenance_blockers(connection) -> list[str]:
     blockers = []
+    from state_repository import pending_migration_gate
+
+    gate = pending_migration_gate(connection)
+    if gate is not None:
+        # A schema migration owns the backups directory until it reports.
+        blockers.append(f"migration_gate:{gate[0]}")
     open_runs = connection.execute(
         "SELECT COUNT(*) FROM actual_runs WHERE state IN ('approved', 'active')"
     ).fetchone()[0]
@@ -379,7 +386,7 @@ def build_backup_archive_plan(
         "kind": "state_backup_archive_plan",
         "archive_version": ARCHIVE_VERSION,
         "generated_at": _utc_now(),
-        "state_db": str(state_db),
+        "state_db": _canonical(state_db),
         "backup_dir": _canonical(backup_dir),
         "keep_latest_unreferenced": keep_latest_unreferenced,
         "blockers": sorted(blockers),
@@ -397,7 +404,7 @@ def build_backup_archive_plan(
 
 
 def _sqlite_integrity(path: Path) -> None:
-    uri = f"file:{path.resolve().as_posix()}?mode=ro&immutable=1"
+    uri = sqlite_file_uri(path.resolve(), "mode=ro&immutable=1")
     connection = sqlite3.connect(uri, uri=True)
     try:
         result = connection.execute("PRAGMA integrity_check").fetchone()[0]
@@ -500,30 +507,29 @@ def _inspect_gzip_archive(
         raw_size = 0
         duplicate = os.dup(descriptor)
         try:
-            with os.fdopen(duplicate, "rb") as raw_stream:
-                try:
-                    with gzip.GzipFile(fileobj=raw_stream, mode="rb") as compressed:
-                        for chunk in iter(lambda: compressed.read(CHUNK_SIZE), b""):
-                            raw_size += len(chunk)
-                            if (
-                                expected_raw_size is not None
-                                and raw_size > expected_raw_size
-                            ):
-                                raise RuntimeError(
-                                    f"cold archive expands beyond expected size: {archive_path}"
-                                )
-                            raw_digest.update(chunk)
-                except (OSError, EOFError) as exc:
-                    raise RuntimeError(
-                        f"cold archive cannot be decompressed: {archive_path}: {exc}"
-                    ) from exc
-        finally:
-            # fdopen owns ``duplicate`` after successful construction.  This
-            # branch only matters if construction itself failed.
+            raw_stream = os.fdopen(duplicate, "rb")
+        except BaseException:
+            os.close(duplicate)
+            raise
+        # fdopen owns ``duplicate`` from here; closing it again could close an
+        # unrelated descriptor that reused the number.
+        with raw_stream:
             try:
-                os.close(duplicate)
-            except OSError:
-                pass
+                with gzip.GzipFile(fileobj=raw_stream, mode="rb") as compressed:
+                    for chunk in iter(lambda: compressed.read(CHUNK_SIZE), b""):
+                        raw_size += len(chunk)
+                        if (
+                            expected_raw_size is not None
+                            and raw_size > expected_raw_size
+                        ):
+                            raise RuntimeError(
+                                f"cold archive expands beyond expected size: {archive_path}"
+                            )
+                        raw_digest.update(chunk)
+            except (OSError, EOFError) as exc:
+                raise RuntimeError(
+                    f"cold archive cannot be decompressed: {archive_path}: {exc}"
+                ) from exc
         after = os.fstat(descriptor)
         before_identity = (
             before.st_dev, before.st_ino, 0,
@@ -774,8 +780,9 @@ def archive_backup_path(state_db, item) -> dict:
     source = Path(_canonical(item["source_path"]))
     archive_path = Path(_canonical(item["archive_path"]))
     metadata_path = Path(_canonical(item["metadata_path"]))
-    expected_backup_root = state_db.parent / "backups"
-    expected_archive_root = state_db.parent / "cold_archive" / "backups"
+    # Compare like with like: _canonical() is NFC, a resolved path is not.
+    expected_backup_root = Path(_canonical(state_db.parent / "backups"))
+    expected_archive_root = Path(_canonical(state_db.parent / "cold_archive" / "backups"))
     if (
         source.parent != expected_backup_root
         or archive_path.parent != expected_archive_root
@@ -1023,14 +1030,21 @@ def apply_backup_archive_plan(
 def restore_archived_backup(state_db, metadata_path, *, confirm_raw_sha256):
     """Restore a verified hot SQLite copy without deleting the cold object."""
     state_db = Path(state_db).expanduser().resolve()
+    # Same lock as archive apply and backup pruning: a restored copy must
+    # not race an archive pass that consumes it.
+    with _archive_lock(state_db.parent):
+        return _restore_archived_backup(state_db, metadata_path, confirm_raw_sha256=confirm_raw_sha256)
+
+
+def _restore_archived_backup(state_db, metadata_path, *, confirm_raw_sha256):
     metadata_path = Path(_canonical(metadata_path))
     metadata = _load_metadata(metadata_path)
     if metadata.get("state_db") != str(state_db):
         raise RuntimeError("archive metadata state DB mismatch")
     source = Path(_canonical(metadata["source_path"]))
     archive_path = Path(_canonical(metadata["archive_path"]))
-    expected_backup_root = state_db.parent / "backups"
-    expected_archive_root = state_db.parent / "cold_archive" / "backups"
+    expected_backup_root = Path(_canonical(state_db.parent / "backups"))
+    expected_archive_root = Path(_canonical(state_db.parent / "cold_archive" / "backups"))
     if (
         not state_db.is_file()
         or metadata_path.parent != expected_archive_root

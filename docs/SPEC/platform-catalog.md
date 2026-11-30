@@ -8,7 +8,7 @@
 
 ## Remote identity와 쓰기 경계
 
-검색에는 회차·완결·작가를 제거한 전체 readable 제목과 부제목을 사용한다. 사이트 presentation suffix·공백·표시 구두점만 제한 정규화하고 `+`, `&`, `#`, apostrophe 같은 identity 기호를 보존한다. 전체 제목 equality를 공격적인 core 추출만으로 거부하지 않는다. exact title 후보가 여러 개거나 제공된 author evidence가 충돌하면 자동 선택하지 않는다.
+검색에는 회차·완결·작가를 제거한 전체 readable 제목과 부제목을 사용한다. 사이트 presentation suffix·공백·표시 구두점만 제한 정규화하고 `+`, `&`, `#`, apostrophe 같은 identity 기호를 보존한다. 전체 제목 equality를 공격적인 core 추출만으로 거부하지 않는다. exact title 후보가 여러 개거나 제공된 author evidence가 충돌하면 자동 선택하지 않는다. URL 경로에 넣는 원격 ID는 영숫자·`_`·`-`만 허용하고, 저장하는 `remote_url`은 https만 받는다(화면 링크도 https만 연다). 플랫폼 HTTP는 같은 사이트의 https로만 redirect를 따르고 응답 크기를 8 MiB로 제한하며 전송 중단은 일시 오류로 다룬다. 빈 태그 응답은 저장된 장르를 지우지 않는다. 공개 페이지에 placeholder 표지만 있는 노벨피아 작품은 메타데이터 보완 때 로그인 조회로 표지를 다시 찾는다. 기존 인기 상향갱신 중 로그인 묶음이 실패해도 이미 읽은 시리즈·카카오 값은 저장한다.
 
 현재 `ok`에는 `remote_id`와 `remote_title` 증거가 필요하다. Series/Kakao 저장 ID는 상세 direct 조회만 사용한다. timeout/403/5xx/parser 실패·판매중지는 다른 ID라는 증거가 아니므로 search fallback이나 ID 자동 교체를 하지 않는다. 실제 제목 mismatch는 `identity_conflict`, 판매중지 상세는 `direct_unavailable`이다. 기존 성공 identity·인기·metadata를 보존한다. 다른 platform writer 결과도 current remote ID와 맞아야 쓴다.
 
@@ -26,7 +26,7 @@ optional metadata나 refresh 실패는 성공 status·ID·metric·cover·genre/t
 
 카카오페이지와 노벨피아의 같은 상품에서 태그를 받으면 기존 순서 뒤에 새 태그를 추가한다. 기존 태그가 빠진 응답은 빈 목록이라도 기존 값을 보존한다. 응답의 태그 목록, 빠진 태그, 작품·상품 ID, 확인 시각은 DB 옆의 `<DB 파일명>.tag-removal-candidates.jsonl`에 추가한다. 기록은 수집 당시의 관찰이므로 후처리에서 현재 상품 ID와 전체 원본 목록을 대조해야 한다. 반복 관찰이 기록될 수 있으며 자동 삭제는 하지 않는다. 시리즈 앱 태그는 웹 갱신 대상에서 제외된다.
 
-신규 수집 뒤 보완은 그 job에서 실제 조회한 title/platform pair만 대상이다. network write 전에 `settings` durable completion queue를 남기고 primary 결과와 queue state를 같은 transaction에서 갱신한다. 다음 update는 중단 queue부터 reconcile/resume한다. 미완료·판단 필요 pair는 service readiness와 `needs_review`에 반영한다. 이 재개 기능과 metadata 전용 backoff/attempt 정책의 미완료 설계를 구분한다. [TODO](../TODO.md#보류된-설계와-계측) 참고.
+신규 수집 뒤 보완은 그 job에서 실제 조회한 title/platform pair만 대상이다. network write 전에 `settings` durable completion queue를 남기고 primary 결과와 queue state를 같은 transaction에서 갱신한다. 다음 update는 중단 queue부터 reconcile/resume한다. 미완료·판단 필요 pair는 service readiness와 `needs_review`에 반영한다. 활성 house 파일의 제목에서 사라진 pair는 `retired`(`title_not_in_library`)로 닫아 완료로 센다. 이 재개 기능과 metadata 전용 backoff/attempt 정책의 미완료 설계를 구분한다. [TODO](../TODO.md#보류된-설계와-계측) 참고.
 
 ## 실패 재검사와 인기값 갱신
 
@@ -34,7 +34,7 @@ optional metadata나 refresh 실패는 성공 status·ID·metric·cover·genre/t
 
 `refresh-existing`은 대표 인기값이 있는 현재 `ok`를 대상으로 한다. Series 다운로드, Kakao 조회, NovelPia 조회/추천이 증가하면 count는 max로 저장한다. 채택 시 새 평점이 있으면 반영한다. 같은 상품에서 받은 태그는 인기값 변화와 별도로 위 정책을 적용한다. read/compare/write는 writer transaction에 묶여 경쟁 갱신도 큰 값으로 수렴한다.
 
-인증 NovelPia 보완은 [계정·성인모드 검증](../integrations/platforms.md#인증-novelpia)을 따른다. 한 platform의 실패가 다른 성공 결과 저장을 막지 않는다. API catalog와 Sheet projection은 하나의 read transaction에서 files·stats·tags를 읽는다. 현재 top 목록에는 `ok` metric만 표시한다.
+인증 NovelPia 보완도 공개 검색처럼 로컬 작가를 전달해 다른 작가의 동명 작품을 거부한다. 인증 NovelPia 보완은 [계정·성인모드 검증](../integrations/platforms.md#인증-novelpia)을 따른다. 한 platform의 실패가 다른 성공 결과 저장을 막지 않는다. API catalog와 Sheet projection은 하나의 read transaction에서 files·stats·tags를 읽는다. 현재 top 목록에는 `ok` metric만 표시한다.
 
 ## 일반도서 메타데이터
 
@@ -44,7 +44,7 @@ optional metadata나 refresh 실패는 성공 status·ID·metric·cover·genre/t
 
 일반도서 수집·판본 확인·표지 제공은 파일 식별자·크기·수정 시각으로 읽기 대상을 검증한다. 파일의 메타데이터 변경 시각인 `ctime`은 이 읽기 검사의 차단 조건에 포함하지 않는다.
 
-EPUB에서 저자·번역자·출판사·ISBN·표지 등 확인 가능한 정보를 먼저 읽는다. 알라딘과 YES24는 공개 상품 검색과 구조화 상세 정보를 사용한다. 서점 상품 자동 연결은 유효한 로컬 ISBN과 전자책 판형이 일치하고 제목·저자 근거가 맞을 때만 한다. ISBN으로 판본을 확정할 수 없는 후보는 서비스 상세의 **일반 도서 정보 검토**에서 제목·저자·출처·표지를 비교하고 직접 선택한다. 현재 파일과 수집 결과가 바뀌면 다시 목록을 확인한다. EPUB 자체 표지가 있으면 우선하며, 표지 파일은 요청 시 해당 EPUB에서 읽는다. 수집 결과는 카탈로그 작품 상세의 파일별 일반도서 정보에 표시한다.
+EPUB에서 저자·번역자·출판사·ISBN·표지 등 확인 가능한 정보를 먼저 읽는다. 알라딘과 YES24는 공개 상품 검색과 구조화 상세 정보를 사용한다. ISBN은 978/979 ISBN-13과 ISBN-10의 체크섬을 확인하고 ISBN-10은 ISBN-13으로 바꿔 비교한다. 서점 상품 자동 연결은 유효한 로컬 ISBN과 전자책 판형이 일치하고 제목·저자 근거가 맞을 때만 한다. ISBN으로 판본을 확정할 수 없는 후보는 서비스 상세의 **일반 도서 정보 검토**에서 제목·저자·출처·표지를 비교하고 직접 선택한다. 현재 파일과 수집 결과가 바뀌면 다시 목록을 확인한다. EPUB 자체 표지가 있으면 우선하며, 표지 파일은 요청 시 해당 EPUB에서 읽는다. 수집 결과는 카탈로그 작품 상세의 파일별 일반도서 정보에 표시한다.
 
 `FILE_CHECK_DATA4LIBRARY_API_KEY`가 설정된 경우 로컬 ISBN으로 [도서관 정보나루](https://www.data4library.kr/apiUtilization)의 한국십진분류를 보완한다. 서점 분류와 정보나루 분류는 출처별 값을 보존한다.
 

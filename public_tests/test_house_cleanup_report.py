@@ -632,3 +632,15 @@ def test_house_cleanup_terminal_failure_keeps_intent(
         )
     finally:
         conn.close()
+
+
+def test_a_non_library_run_never_writes_the_project_or_extension_index(tmp_path):
+    import resolve_house_review_batch
+    import run_house_cleanup_once
+
+    state_db = tmp_path / ".state" / "dedup.sqlite3"
+    for module in (run_house_cleanup_once, resolve_house_review_batch):
+        file_list, file_index, project = module._index_targets(tmp_path / "house", state_db)
+        assert project is False
+        assert file_index == state_db.parent / "file_index.json"
+        assert file_list.parent == state_db.parent

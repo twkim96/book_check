@@ -628,12 +628,16 @@ def managed_folder_preview(
     conn = decision_store.connect_state_db_readonly(state_db)
     try:
         work = conn.execute(
-            "SELECT work_bucket_id, display_title FROM works WHERE work_bucket_id = ?",
+            "SELECT work_bucket_id, display_title, status FROM works WHERE work_bucket_id = ?",
             (int(work_bucket_id),),
         ).fetchone()
         if work is None:
             raise KeyError(work_bucket_id)
         blockers: list[str] = []
+        if work["status"] != "active":
+            # An active folder on a retired work is a Doctor issue
+            # (retired_work_has_active_relations) that blocks every change.
+            blockers.append("work_not_active")
         if destination.exists() or destination.is_symlink():
             blockers.append("destination_occupied")
         existing = conn.execute(
@@ -1140,6 +1144,10 @@ def managed_folder_relocate_preview(
             blockers.append("no_changes")
         elif destination.exists() or destination.is_symlink():
             blockers.append("destination_occupied")
+        elif conn.execute(
+            "SELECT 1 FROM work_folders WHERE canonical_path = ? LIMIT 1", (str(destination),)
+        ).fetchone():
+            blockers.append("folder_path_already_registered")
         try:
             target.relative_to(source)
         except ValueError:
@@ -1201,18 +1209,26 @@ def managed_folder_adopt_preview(
     conn = decision_store.connect_state_db_readonly(state_db)
     try:
         work = conn.execute(
-            "SELECT work_bucket_id, display_title FROM works WHERE work_bucket_id = ?",
+            "SELECT work_bucket_id, display_title, status FROM works WHERE work_bucket_id = ?",
             (int(work_bucket_id),),
         ).fetchone()
         if work is None:
             raise KeyError(work_bucket_id)
         blockers: list[str] = []
+        if work["status"] != "active":
+            # An active folder on a retired work is a Doctor issue
+            # (retired_work_has_active_relations) that blocks every change.
+            blockers.append("work_not_active")
         existing = conn.execute(
-            "SELECT folder_id FROM work_folders WHERE canonical_path = ? AND state = 'active'",
+            "SELECT folder_id, state FROM work_folders WHERE canonical_path = ?",
             (str(folder),),
         ).fetchone()
-        if existing:
+        if existing and existing["state"] == "active":
             blockers.append("folder_already_managed")
+        elif existing:
+            # canonical_path is unique across states: a retired row would
+            # fail the insert after the plan was confirmed.
+            blockers.append("folder_path_already_registered")
         if role == "primary" and conn.execute(
             "SELECT 1 FROM work_folders WHERE work_bucket_id = ? "
             "AND role = 'primary' AND state = 'active' LIMIT 1",
@@ -1323,7 +1339,13 @@ def apply_managed_folder_adopt(
         try:
             conn = decision_store.connect_state_db(state_db)
             try:
-                decision_store.assert_active_actual_run(conn, run_id)
+                actual_run = decision_store.assert_active_actual_run(conn, run_id)
+                # Same check as relocation/quarantine: the folder's books and
+                # directories still match the plan and the actual manifest.
+                _assert_folder_plan_sources_current(
+                    conn, actual_run, {**plan, "source_path": plan["folder_path"]},
+                    require_fingerprint=False,
+                )
                 identity = _directory_identity(Path(plan["folder_path"]))
                 group_id = None
                 folder_id = None
@@ -1446,6 +1468,7 @@ def recover_managed_folder_group(conn, group_id: int) -> str:
         else:
             target_state = "stale" if group["state"] == "planned" else "failed"
             with decision_store.transaction(conn):
+                _close_relocate_items(conn, group, target_state)
                 decision_store.transition_operation_group(
                     conn, group_id, target_state,
                     error="folder recovery path identity mismatch",
@@ -1479,10 +1502,25 @@ def recover_managed_folder_group(conn, group_id: int) -> str:
             decision_store.transition_operation_group(conn, group_id, "committed")
         return "committed"
     with decision_store.transaction(conn):
+        _close_relocate_items(conn, group, "failed")
         decision_store.transition_operation_group(
             conn, group_id, "failed", error="folder db_done recovery state mismatch"
         )
     return "failed"
+
+
+def _close_relocate_items(conn, group, state):
+    """Close the group's item journals with it.
+
+    Item journals have no recovery of their own; left open they would keep
+    Doctor at unfinished_operation forever once the group is closed.
+    """
+    conn.execute(
+        "UPDATE operations SET state = ?, error = COALESCE(error, 'closed with its folder group'), "
+        "updated_at = CURRENT_TIMESTAMP "
+        "WHERE run_id = ? AND action = ? AND state IN ('planned','fs_done','db_done')",
+        (state, group["run_id"], MANAGED_FOLDER_ITEM_ACTION),
+    )
 
 
 def _recover_managed_folder_create_group(conn, group_id: int) -> str:
@@ -1581,7 +1619,46 @@ def recover_operation_group(conn, group_id: int) -> str:
         return target
     if group["action"] == FOLDER_QUARANTINE_ACTION:
         return recover_folder_quarantine_group(conn, group_id)
+    if group["action"] in CONTAINER_GROUP_ACTIONS:
+        return _recover_container_group(conn, group_id)
     raise ValueError(f"unsupported operation group action: {group['action']}")
+
+
+# Groups that only bracket independently journaled file operations (plus,
+# for some, a DB phase committed at db_done). Their children recover on
+# their own; the group closes from the children's outcome.
+CONTAINER_GROUP_ACTIONS = frozenset({
+    "manual_house_cleanup_restore",
+    "volume_false_series_restore",
+    "quarantine_cleanup_1_4_4_revalidation",
+})
+
+
+def _recover_container_group(conn, group_id: int) -> str:
+    group = _group_row(conn, group_id)
+    if group["state"] not in {"planned", "fs_done", "db_done"}:
+        return group["state"]
+    children = conn.execute(
+        "SELECT operation_id, state FROM operations WHERE operation_group_id = ? ORDER BY operation_id",
+        (int(group_id),),
+    ).fetchall()
+    states = {}
+    for child in children:
+        state = child["state"]
+        if state in {"planned", "fs_done", "db_done"}:
+            state = decision_store.recover_interrupted_operation(conn, child["operation_id"])
+        states[child["operation_id"]] = state
+    with decision_store.transaction(conn):
+        if group["state"] == "db_done" and all(s == "committed" for s in states.values()):
+            # The group's DB phase was already committed with db_done.
+            decision_store.transition_operation_group(conn, group_id, "committed")
+            return "committed"
+        summary = ",".join(f"{op}:{s}" for op, s in states.items()) or "none"
+        decision_store.transition_operation_group(
+            conn, group_id, "failed",
+            error=f"interrupted {group['action']} at {group['state']}; operations recovered individually ({summary})",
+        )
+    return "failed"
 
 
 def folder_quarantine_preview(
@@ -1636,6 +1713,22 @@ def folder_quarantine_preview(
             """,
             (_descendant_pattern(source),),
         )})
+        if len(work_ids) > 1:
+            # Several works' books in one folder: quarantining it as a unit
+            # would discard another work's files (library UI contract).
+            blockers.append("folder_mixes_works")
+        if conn.execute(
+            """
+            SELECT 1 FROM work_aliases a JOIN work_folders wf ON wf.folder_id = a.preferred_folder_id
+            WHERE a.active = 1 AND wf.state = 'active'
+              AND (wf.canonical_path = ? OR wf.canonical_path LIKE ? ESCAPE '\\')
+            LIMIT 1
+            """,
+            (str(source), _descendant_pattern(source)),
+        ).fetchone():
+            # Retiring a folder an active alias routes to leaves Doctor with
+            # alias_route_invalid, which blocks every later managed change.
+            blockers.append("folder_referenced_by_active_alias")
         related_folders: list[dict] = []
         if work_ids:
             placeholders = ",".join("?" for _ in work_ids)
@@ -1788,6 +1881,19 @@ def _quarantine_folder(conn, *, plan: Mapping[str, object], run_id: str, manifes
         {"items": plan["items"], "directories": plan["directories"]},
         ensure_ascii=False, sort_keys=True, separators=(",", ":"),
     )
+    # The folder moves by one rename, so no per-file copy hashes the books.
+    # Hash them here: the journal's source SHA becomes the immutable
+    # quarantine evidence of each book.
+    source_sha256 = {}
+    for item in plan["items"]:
+        if not item["registered"]:
+            continue
+        evidence = inspect_regular_file(item["source_path"])
+        if (evidence.dev, evidence.ino, evidence.size, evidence.mtime_ns) != (
+            item["dev"], item["ino"], item["size"], item["mtime_ns"]
+        ):
+            raise RuntimeError(f"folder contents changed after confirmation: {item['relative_path']}")
+        source_sha256[item["file_id"]] = evidence.sha256
     operation_ids: list[int] = []
     with decision_store.transaction(conn):
         group_id = decision_store.create_operation_group(
@@ -1812,6 +1918,8 @@ def _quarantine_folder(conn, *, plan: Mapping[str, object], run_id: str, manifes
                 expected_fingerprint_id=item["fingerprint_id"],
                 source_dev=item["dev"], source_ino=item["ino"],
                 source_ctime_ns=item["ctime_ns"],
+                source_sha256=source_sha256[item["file_id"]],
+                operation_group_id=group_id,
             ))
     recovered_after_error = None
     try:

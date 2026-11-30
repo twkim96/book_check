@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
-import { analyzeTitle } from "./normalizer.js";
+import { analyzeTitle, computeCoverage } from "./normalizer.js";
 
 const manifest = JSON.parse(fs.readFileSync(new URL("./manifest.json", import.meta.url), "utf8"));
 const rules = JSON.parse(fs.readFileSync(new URL("./rules.json", import.meta.url), "utf8"));
@@ -387,5 +387,11 @@ const kakaoResponse = await new Promise((resolve) => {
 assert.equal(kakaoSearchCategory, "11");
 assert.equal(kakaoResponse.result.status, "ok");
 assert.equal(kakaoResponse.result.metrics[0].value, "1,000");
+
+// Mixed owned units: an owned 10권 answers a 10권 query even beside a 1-300화 TXT.
+assert.equal(computeCoverage(
+  [{ matchType: "exact", effectiveMax: 300, unit: "화" }, { matchType: "exact", effectiveMax: 10, unit: "권" }],
+  { effectiveMax: 10, unit: "권" },
+).reason, "covered");
 
 console.log(`context search check ok: sites=${supportedSites.length} shortcut=Command+Shift+L`);

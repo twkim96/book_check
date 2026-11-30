@@ -25,11 +25,19 @@ def recovery_directory(state_db: Path) -> Path:
     return state_db.parent / "wal-recovery"
 
 
-def _file_identity(path: Path) -> tuple[int, int] | None:
+# A transient stat failure (permissions, a remount in progress) is neither
+# "same file" nor "gone": the check is skipped for that tick.
+_UNKNOWN = object()
+RETRY_DELAYS = (5.0, 30.0, 120.0, 600.0)
+
+
+def _file_identity(path: Path):
     try:
         info = path.lstat()
     except FileNotFoundError:
         return None
+    except OSError:
+        return _UNKNOWN
     return (info.st_dev, info.st_ino) if stat.S_ISREG(info.st_mode) else None
 
 
@@ -45,36 +53,58 @@ class WalRecovery:
         self.wal_identity = _file_identity(self.wal) if keeper is not None else None
         self.lock = threading.Lock()
         self.incident = None
+        self.failures = 0
+        self.retry_at = 0.0
 
     def status(self) -> dict | None:
-        if self.wal_identity is None:
+        # The main file is watched even when the server started without a
+        # WAL file; only the WAL check needs a WAL identity.
+        if self.main_identity is None or self.main_identity is _UNKNOWN:
             return None
         with self.lock:
             if self.incident is None:
-                if _file_identity(self.state_db) != self.main_identity:
+                main = _file_identity(self.state_db)
+                wal = _file_identity(self.wal) if self.wal_identity is not None else self.wal_identity
+                if main is _UNKNOWN or wal is _UNKNOWN:
+                    return None
+                if main != self.main_identity:
                     self.incident = {"code": "database_path_changed", "backup": "unavailable"}
-                elif _file_identity(self.wal) != self.wal_identity:
+                elif self.wal_identity is not None and wal != self.wal_identity:
                     self.incident = {"code": "wal_disconnected", "backup": "pending"}
                 if self.incident:
                     logger.error("SQLite storage incident: %s", self.incident["code"])
             return dict(self.incident) if self.incident else None
 
+    def _retryable(self, incident) -> bool:
+        if incident["backup"] == "pending":
+            return True
+        # A failed snapshot (e.g. a CLI briefly holding the DB) is retried
+        # with backoff instead of staying failed for the server's lifetime.
+        return (incident["backup"] == "failed" and self.failures <= len(RETRY_DELAYS)
+                and time.monotonic() >= self.retry_at)
+
     def save_if_idle(self) -> None:
         incident = self.status()
-        if not incident or incident["backup"] != "pending" or self.store.active_records():
+        if not incident or not self._retryable(incident) or self.store.active_records():
             return
         try:
             with mutation_lock_for_roots(self.house_dir, self.temp_dir, "library-wal-rescue"):
                 with self.lock:
-                    if self.incident["backup"] != "pending" or self.store.active_records():
+                    if not self._retryable(self.incident) or self.store.active_records():
                         return
                     self.incident["backup"] = "saving"
                 self._save()
         except MutationLockBusy:
             return
-        except Exception:
+        except Exception as exc:
             with self.lock:
+                self.failures += 1
+                delay = RETRY_DELAYS[min(self.failures, len(RETRY_DELAYS)) - 1]
+                self.retry_at = time.monotonic() + delay
                 self.incident["backup"] = "failed"
+                self.incident["attempts"] = self.failures
+                self.incident["last_error"] = str(exc)[:200]
+                self.incident["will_retry"] = self.failures <= len(RETRY_DELAYS)
             logger.exception("Could not save the SQLite WAL recovery snapshot")
 
     def _save(self) -> None:

@@ -172,9 +172,18 @@ def test_queue_device_only_drift_is_an_execution_note_not_a_block(tmp_path):
     unhashed = _items(quarantine_review.queue_report(state_db, hash_files=False))[ops["exact"]]
 
     assert hashed["category"] == "auto_clear"
-    assert hashed["execution_notes"] == ["discard_device_drift"]
+    # The managed purge/restore custody check accepts an inactive
+    # quarantine's device-only drift; only an active keep must be rebound.
+    assert hashed["execution_notes"] == []
     # Without a SHA proof a device change cannot be told from replacement.
     assert unhashed["category"] == "blocked"
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with decision_store.transaction(conn):
+            conn.execute("UPDATE files SET dev = dev + 2 WHERE file_id = ?", (ids["keep"],))
+    finally:
+        conn.close()
+    assert _items(quarantine_review.queue_report(state_db))[ops["exact"]]["execution_notes"] == ["keep_device_drift"]
 
 
 def test_recorded_bidirectional_copy_selection_auto_clears_and_holds_stay(tmp_path):
@@ -330,3 +339,34 @@ def test_packet_for_a_moved_lineage_compares_against_the_current_keep(tmp_path):
     assert result["reading"]["keep"]["path"] == paths["new_keep"]
     assert result["reading"]["gap_source"] in ("computed", None)
     assert result["computed_evidence"]["computed_on_sha256"]["keep"] == _sha(paths["new_keep"])
+
+
+def test_commit_evidence_keeps_the_pinned_reverse_proof():
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+
+    import dedup_mutations
+
+    @dataclass
+    class Coverage:
+        coverage_ppm: int
+        max_unmatched_chars: int
+        source_chars: int
+        target_chars: int
+
+    copy = {
+        "version": "copy-selection-v2", "action": "prefer_left", "preferred_side": "right",
+        "left_to_right": {"coverage_ppm": 990_000, "max_unmatched_chars": 10, "source_chars": 20_000},
+        # The fragment estimate in reverse is weak ...
+        "right_to_left": {"coverage_ppm": 500_000, "max_unmatched_chars": 9_000, "source_chars": 20_000},
+    }
+    proof = SimpleNamespace(
+        copy_selection=copy, coverage=Coverage(990_000, 10, 20_000, 20_000),
+        source_normalized_sha256="a" * 64, target_normalized_sha256="b" * 64,
+    )
+    # ... but the pinned reverse ordered-body proof the gate checked is strong.
+    reverse = SimpleNamespace(coverage=Coverage(985_000, 20, 20_000, 20_000))
+    summary = dedup_mutations._ordered_body_commit_evidence(
+        proof, reverse, classification="near_identical", coordinate_mode="same_coordinates",
+    )
+    assert summary["reverse_coverage"]["coverage_ppm"] == 985_000

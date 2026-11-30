@@ -1241,6 +1241,9 @@ def _without_changed_inputs(candidates, results, changed):
     return safe_candidates, safe_results
 
 
+REVIEW_ANNOTATION_KEYS = ("ai_review_assessment",)
+
+
 class PersistentAuditCache:
     def __init__(
         self, state_db_path, entries, configuration_hash,
@@ -2046,6 +2049,7 @@ class PersistentAuditCache:
                         candidate_file_id=left_file,
                         reference_file_id=right_file,
                         classification="decode_lossy",
+                        unqueued_only=True,
                     )
                 )
             return
@@ -2149,22 +2153,29 @@ class PersistentAuditCache:
             # the strong review row even though the current auditor report has
             # already proved equivalence.  Preserve the review identity/state
             # but refresh its current classification and evidence.
+            try:
+                previous_evidence = json.loads(existing["evidence_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                previous_evidence = {}
+            if not isinstance(previous_evidence, dict):
+                previous_evidence = {}
+            merged_evidence = dict(result.evidence)
+            # Review-level notes are not auditor output: an AI assessment is
+            # bound to the files' raw SHAs (checked when read), and the
+            # schema-20 backfill migrates it. A refresh must keep it.
+            for key in REVIEW_ANNOTATION_KEYS:
+                if key in previous_evidence:
+                    merged_evidence[key] = previous_evidence[key]
             if existing["classification"] == result.classification:
-                try:
-                    previous_evidence = json.loads(
-                        existing["evidence_json"] or "{}"
-                    )
-                except (TypeError, json.JSONDecodeError):
-                    previous_evidence = {}
                 proof_marker = previous_evidence.get(
                     "current_proof_not_sufficient"
                 )
                 if isinstance(proof_marker, dict):
-                    merged_evidence = dict(result.evidence)
                     merged_evidence["current_proof_not_sufficient"] = proof_marker
-                    evidence_json = json.dumps(
-                        merged_evidence, ensure_ascii=False, sort_keys=True
-                    )
+            if merged_evidence != result.evidence:
+                evidence_json = json.dumps(
+                    merged_evidence, ensure_ascii=False, sort_keys=True
+                )
             if (
                 existing["classification"] != result.classification
                 or (existing["evidence_json"] or "") != evidence_json
@@ -2208,6 +2219,8 @@ class PersistentAuditCache:
             candidate_file_id=candidate_file,
             reference_file_id=reference_file,
             classification=result.classification,
+            # A queued review closes only with its file's disposition.
+            unqueued_only=True,
         )
         self.conn.execute(
             """
@@ -3117,7 +3130,9 @@ def _apply_ordered_body_classification(
             stop_reasons.append("body_budget_exhausted")
             continue
         except (OSError, UnicodeError, TextAnalysisError, NormalizationDeferred) as exc:
-            result.evidence["ordered_body_checked"] = True
+            # Not a completed check: a graph-limit deferral or a read/identity
+            # failure must be retried by a later run, not cached as checked.
+            result.evidence["ordered_body_checked"] = False
             result.evidence["ordered_body_reason"] = f"read_failed:{type(exc).__name__}"
             continue
 
@@ -3146,6 +3161,11 @@ def _apply_ordered_body_classification(
                 result.classification = "ordered_body_review"
                 result.evidence["ordered_body_auto_disposition"] = "awaiting_AI_copy_or_merge_review"
                 continue
+        if result.classification == "text_equivalent":
+            # Already a strong identity: it must keep going through the
+            # strong component path (multi-representative check, exact keep
+            # choice), not the ordered-body path. The proof above is evidence.
+            continue
         if ordered_body_coverage_sufficient(proof):
             # A same-coordinate pair has an explicit, equal episode range;
             # under the library policy the shorter body is the discard side.
@@ -3652,11 +3672,18 @@ def analyze_candidates(
     by_pair = {candidate.pair_id: candidate for candidate in candidates}
     for result in ordered_results:
         candidate = by_pair[result.pair_id]
-        if ("global_content_signatures" in candidate.reasons
+        # Only a pair found by content signatures alone (no title reason) is a
+        # title-independent candidate; a body proven "different" or
+        # boilerplate-only, or explicit sibling volumes, are never promoted
+        # into a review (duplicate policy: recall is candidate-only).
+        if (set(candidate.reasons) == {"global_content_signatures"}
                 and _ordered_body_relation(candidate) is None
                 and result.classification not in {"raw_exact", "text_equivalent", "epub_equivalent", "marker_recheck"}):
             result.evidence["title_independent_candidate_only"] = True
-            if result.classification not in {"body_budget_exhausted", "stale", "decode_lossy", "deep_check_deferred"}:
+            if (result.classification not in {
+                    "body_budget_exhausted", "stale", "decode_lossy", "deep_check_deferred",
+                    "different", "boilerplate_only"}
+                    and not _different_explicit_volumes(candidate.left, candidate.right)):
                 result.classification = "longer_unresolved"
     if any(result.classification == "deep_check_deferred" for result in ordered_results):
         stop_reasons.append("deep_check_deferred")

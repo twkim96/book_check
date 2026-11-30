@@ -633,3 +633,18 @@ def test_sheet_writer_failure_does_not_delete_existing_target_tabs():
         request.get("deleteSheet", {}).get("sheetId") in {1, 2}
         for request in client.batch_calls[0]
     )
+
+
+def test_sheet_export_refuses_when_an_active_file_lacks_analysis(tmp_path):
+    import sqlite3
+
+    state_db = _sheet_db(tmp_path)
+    raw = sqlite3.connect(str(state_db))
+    try:
+        file_id = raw.execute("SELECT file_id FROM files WHERE active = 1 AND source = 'house' LIMIT 1").fetchone()[0]
+        raw.execute("DELETE FROM file_analysis WHERE file_id = ?", (file_id,))
+        raw.commit()
+    finally:
+        raw.close()
+    with pytest.raises(RuntimeError, match="requires current analysis"):
+        platform_sheet_export.build_sheet_snapshot(state_db)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import decision_store
@@ -24,7 +25,8 @@ def requeue_user_title_file(conn, *, file_id: str, destination, run_id: str) -> 
     workflow can preserve their variant relationship explicitly.
     """
 
-    destination = Path(destination).resolve()
+    # No resolve(): a symlinked component must reach the no-follow check below.
+    destination = Path(os.path.abspath(os.fspath(destination)))
     with mutation_lock(conn, f"{ACTION}:{run_id}", run_id=run_id):
         actual_run = decision_store.assert_active_actual_run(conn, run_id)
         source = _file_state(conn, file_id)
@@ -101,6 +103,11 @@ def requeue_user_title_file(conn, *, file_id: str, destination, run_id: str) -> 
                 WHERE file_id = ?
                 """,
                 (retired_path, file_id),
+            )
+            # The retired identity's open reviews close with it; the file
+            # comes back as a new intake identity with a fresh duplicate check.
+            decision_store.supersede_open_reviews_for_file(
+                conn, file_id, reason="user_title_requeue"
             )
             decision_store.transition_operation(conn, operation_id, "db_done")
         with decision_store.transaction(conn):

@@ -180,7 +180,7 @@ function requestSearch(query) {
     chrome.runtime.sendMessage(
       { action: "searchFile", query: key, limit: TOOLTIP_RESULT_LIMIT },
       (response) => {
-        if (chrome.runtime.lastError) {
+        if (chrome.runtime.lastError || !response || response.error) {
           searchCache.delete(key);
           resolve(null);
           return;

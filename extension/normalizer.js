@@ -54,12 +54,22 @@ export const PREFIX_NOISE_WORDS = [
   "꾸롶",
 ];
 
+// Python urllib.parse.unquote와 같은 동작: 연속한 %XX 바이트를 UTF-8로 풀고
+// 잘못된 바이트는 U+FFFD로 바꾼다. 뒤에 hex 두 자리가 없는 %는 그대로 둔다.
+// decodeURIComponent처럼 잘못된 시퀀스 하나 때문에 전체 해독을 포기하지 않는다.
+const _PERCENT_RUN_RE = /(?:%[0-9A-Fa-f]{2})+/g;
+const _UTF8_DECODER = new TextDecoder("utf-8");
+
 export function safeDecode(value) {
-  try {
-    return decodeURIComponent(value);
-  } catch (e) {
-    return value;
-  }
+  const text = String(value ?? "");
+  if (!text.includes("%")) return text;
+  return text.replace(_PERCENT_RUN_RE, (run) => {
+    const bytes = new Uint8Array(run.length / 3);
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = parseInt(run.slice(i * 3 + 1, i * 3 + 3), 16);
+    }
+    return _UTF8_DECODER.decode(bytes);
+  });
 }
 
 export function normalizeNfc(value) {
@@ -161,7 +171,11 @@ export function applyTitleCleanupRules(value) {
   let candidate = normalizeNfc(value);
   candidate = candidate.replace(/%25(28|29|40|5b|5d)/gi, "%$1");
   candidate = candidate.split("＠").join("@");
-  candidate = candidate.replace(/_dup_\d+(?=\.[^.]+$)/i, "");
+  // Python _strip_internal_dup: 지원 확장자를 뗀 base의 끝에서만 제거한다.
+  {
+    const [base, ext] = splitSupportedExtension(candidate);
+    candidate = base.replace(/_dup_\d+$/i, "") + ext;
+  }
   candidate = candidate.replace(/^NWN\s+/, "");
   candidate = candidate.replace(
     /^\s*(?:19\s*[\)）]|[\(（]\s*19\s*[\)）]|[\[［]\s*19\s*[\]］])\s*/,
@@ -629,7 +643,8 @@ export function extractVolumeNumber(value) {
   const complexPart = /\d+\s*[~\-,]\s*\d+\s*부/.test(base) ||
     /\d+\s*부\s*[~\-,]?\s*\d+\s*부/.test(base);
   const partWorks = base.match(/(?<!\d)(\d+)\s*부작/);
-  const partMatches = [...base.matchAll(/(?<![\d~\-,])(\d+)\s*부(?!작)/g)];
+  // Python과 같다: `Lv2부터`·`16.6부대`는 좌표가 아니고, 붙여 쓰는 메타는 `완`·`외`뿐이다.
+  const partMatches = [...base.matchAll(/(?<![\d.~\-,])(\d+)\s*부(?:(?![가-힣])|(?=[완외]))/g)];
   let part = null;
   if (!complexPart && partWorks) part = parseInt(partWorks[1], 10);
   else if (!complexPart && partMatches.length === 1) part = parseInt(partMatches[0][1], 10);
@@ -637,7 +652,7 @@ export function extractVolumeNumber(value) {
   const number = "\\d+(?:\\.\\d+)?";
   let masked = base.replace(new RegExp(`${number}\\s*권\\s*[~\\-]\\s*${number}\\s*권`, "g"), " ");
   masked = masked.replace(new RegExp(`${number}\\s*[~\\-]\\s*${number}\\s*권`, "g"), " ");
-  const volumeMatch = masked.match(new RegExp(`(?<![\\d.])(${number})\\s*권`));
+  const volumeMatch = masked.match(new RegExp(`(?<![\\d.])(${number})\\s*권(?:(?![가-힣])|(?=[완합외까]))`));
   let volume = null;
   if (volumeMatch) {
     const raw = volumeMatch[1];
@@ -674,8 +689,14 @@ export function computeCoverage(results, query) {
     return { coverage: "outdated", reason: "loose_match", ownedMaxNumber: 0, queryMaxNumber, ownedUnit: null, queryUnit };
   }
 
-  let rep = strong[0];
-  for (const r of strong) {
+  // Compare like with like: when a strong match has the query's unit, the
+  // representative comes from those (a 300화 TXT must not hide an owned 10권).
+  const sameUnit = queryUnit !== "미상"
+    ? strong.filter((r) => (r.unit || "미상") === queryUnit)
+    : [];
+  const pool = sameUnit.length ? sameUnit : strong;
+  let rep = pool[0];
+  for (const r of pool) {
     if ((r.effectiveMax || 0) > (rep.effectiveMax || 0)) rep = r;
   }
   const ownedMaxNumber = rep.effectiveMax || 0;

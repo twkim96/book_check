@@ -31,6 +31,7 @@ from state_repository import (
     _migrate_anchor_payload_schema_connection,
     _migrate_quarantine_pipeline_schema_connection,
 )
+from state_repository import sqlite_file_uri
 
 
 TARGET_VERSION = "1.5.2"
@@ -217,9 +218,13 @@ def _journal_path(state_db: Path) -> Path:
     )
 
 
-def _artifact_paths(state_db: Path, migration_id: str) -> tuple[Path, Path]:
+def _artifact_paths(state_db: Path, migration_id: str, epoch: int = 1) -> tuple[Path, Path]:
+    # One rollback backup per writer epoch. A later epoch never reuses or
+    # deletes an earlier one: the DB may have been restored from it, and for
+    # schema 17 it is the only copy of the legacy anchor evidence.
+    suffix = "" if epoch == 1 else f"_e{epoch}"
     backup = state_db.parent / "backups" / (
-        f"before_fingerprint_payload_v19_{migration_id}.sqlite3"
+        f"before_fingerprint_payload_v19_{migration_id}{suffix}.sqlite3"
     )
     report = state_db.parent / "reports" / (
         f"fingerprint_payload_migration_1_5_2_{migration_id}.json"
@@ -243,7 +248,10 @@ def _validate_journal_identity(journal: dict, state_db: Path) -> None:
         r"[0-9a-f]{32}", migration_id
     ):
         raise RuntimeError("migration journal ID is invalid")
-    backup, report = _artifact_paths(state_db, migration_id)
+    epoch = journal.get("writer_epoch", 1)
+    if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 1:
+        raise RuntimeError("migration journal writer epoch is invalid")
+    backup, report = _artifact_paths(state_db, migration_id, epoch)
     if journal.get("backup_path") != str(backup):
         raise RuntimeError("migration journal backup path is invalid")
     if journal.get("backup_partial_path") != str(backup) + ".partial":
@@ -430,7 +438,7 @@ def build_plan(
         if legacy_anchor_backup is not None
         else None
     )
-    conn = sqlite3.connect(str(state_db), timeout=5)
+    conn = sqlite3.connect(sqlite_file_uri(state_db, "mode=ro"), uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON")
     try:
@@ -486,12 +494,16 @@ def _create_verified_backup(
         )
 
     source = sqlite3.connect(
-        f"file:{state_db.as_posix()}?mode=ro", uri=True, timeout=5
+        sqlite_file_uri(state_db, "mode=ro"), uri=True, timeout=5
     )
     destination = sqlite3.connect(str(partial_path))
     try:
         source.backup(destination)
         destination.commit()
+        # A WAL-mode source would leave a WAL-mode copy; the rollback backup
+        # must be one self-contained file.
+        if destination.execute("PRAGMA journal_mode = DELETE").fetchone()[0] != "delete":
+            raise RuntimeError("migration backup is not self-contained")
     finally:
         destination.close()
         source.close()
@@ -504,13 +516,13 @@ def _create_verified_backup(
     return final_path, _sha256(final_path)
 
 
-def _discard_precommit_backup(journal: dict) -> None:
+def _discard_partial_backup(journal: dict) -> None:
+    """Remove only an unfinished ``.partial`` copy; finished backups are kept."""
     parent = Path(journal["backup_path"]).parent
     parent.mkdir(parents=True, exist_ok=True)
-    for key in ("backup_partial_path", "backup_path"):
-        path = Path(journal[key])
+    for suffix in ("", "-wal", "-shm", "-journal"):
         try:
-            path.unlink()
+            Path(journal["backup_partial_path"] + suffix).unlink()
         except FileNotFoundError:
             continue
     _fsync_directory(parent)
@@ -520,6 +532,8 @@ def _legacy_expectations(path: Path) -> tuple[dict[int, str | None], dict]:
     path = path.expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(path)
+    # A legacy evidence copy may be a WAL-mode file without its -shm, which
+    # mode=ro cannot open; query_only still forbids writes.
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON")
@@ -1001,7 +1015,17 @@ def apply_migration(
                         raise RuntimeError(
                             "migration journal source schema differs from current DB"
                         )
+                    # The previous writer lock was released. A fingerprint-only
+                    # digest cannot prove rollback-backup identity, so take a
+                    # fresh full snapshot under a new epoch name and keep every
+                    # finished earlier backup (the DB may be restored from it).
+                    _discard_partial_backup(journal)
                     journal = dict(journal)
+                    previous = list(journal.get("previous_backups") or [])
+                    if Path(journal["backup_path"]).is_file():
+                        previous.append({"path": journal["backup_path"],
+                                         "sha256": journal.get("backup_sha256"),
+                                         "epoch": int(journal.get("writer_epoch", 1))})
                     for key in (
                         "backup_sha256",
                         "legacy_anchor_evidence",
@@ -1009,20 +1033,17 @@ def apply_migration(
                         "verified",
                     ):
                         journal.pop(key, None)
-                    journal["plan"] = plan
-                    journal["writer_epoch"] = int(
-                        journal.get("writer_epoch", 1)
-                    ) + 1
+                    epoch = int(journal.get("writer_epoch", 1)) + 1
+                    backup_path, _report = _artifact_paths(state_db, journal["migration_id"], epoch)
+                    journal.update(plan=plan, writer_epoch=epoch, previous_backups=previous,
+                                   backup_path=str(backup_path),
+                                   backup_partial_path=str(backup_path) + ".partial")
                     journal = _write_journal(
                         journal_path,
                         journal,
                         "preparing",
                         resumed_precommit=True,
                     )
-                    # The previous writer lock was released.  A fingerprint-only
-                    # digest cannot prove rollback-backup identity, so always take
-                    # a fresh full snapshot in this new epoch.
-                    _discard_precommit_backup(journal)
 
                 backup, backup_sha256 = _create_verified_backup(
                     state_db,
@@ -1092,7 +1113,12 @@ def apply_migration(
                     backup_sha256=backup_sha256,
                     evidence_info=evidence_info,
                 )
+                # Structure of the converted DB, before it becomes durable.
+                decision_store.validate_schema(
+                    lock_conn, check_integrity=False, allow_active_migration_gate=True
+                )
                 lock_conn.commit()
+                _migration_failpoint("after_commit")
                 current_version = decision_store.SCHEMA_VERSION
                 journal = _write_journal(
                     journal_path,

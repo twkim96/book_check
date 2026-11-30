@@ -2,7 +2,7 @@
 
 ## 접근 경계와 응답
 
-`backend/library_server.py`는 localhost/127.0.0.1/::1에만 바인딩한다. `/api/`는 loopback Host를 요구하며 Origin이 있으면 http/https·loopback·같은 host:port를 확인한다. 다른 Origin/Host는 403이다. 별도 원격 로그인·공유/권한 API를 제공한다고 가정하지 않는다.
+`backend/library_server.py`는 localhost/127.0.0.1/::1에만 바인딩한다. `/api/`와 `/health`는 loopback Host를 요구하며(userinfo `@`가 섞인 Host는 거부) Origin이 있으면 http/https·loopback·같은 host:port를 확인한다. Origin이 없는 변경 요청도 브라우저가 `Sec-Fetch-Site`로 다른 사이트라고 알리면 거부한다. 다른 Origin/Host는 403이다. 별도 원격 로그인·공유/권한 API를 제공한다고 가정하지 않는다.
 
 일반 응답은 `ok`와 `data`, 실패는 `error.code/message`다. preview의 blockers·item_count·plan_sha256과 현재 identity가 실행 계약이다. apply는 `confirm_count`·`confirm_plan_sha256` 등 해당 route의 승인 값을 받으며 변경 job을 HTTP 202로 반환한다. 프런트의 `src/api.ts`, `types.ts`와 서버 route가 필드 원본이고 내부 schema 전체를 API로 노출하지 않는다.
 
@@ -19,7 +19,7 @@
 | POST `/api/review/volumes/{preview,apply}` | 시리즈 구성·이동 계획 |
 | POST `/api/management/relationships/{preview,apply}` | 현재 fingerprint의 사람 관계 |
 | POST `/api/management/quarantine/...`, `/files/relocate/...`, `/folders/...`, `/works/...` | management prefix 아래 격리·복원·purge·폴더·work 계획/변경 |
-| GET `/api/jobs`, `/api/jobs/<id>/{log,events}` | persistent job·bounded 로그/event 조회 |
+| GET `/api/jobs`, `/api/jobs/<id>/{log,events}` | persistent job·bounded 로그/event 조회 (화면 로그는 runtime 로그 폴더 안의 마지막 2 MiB와 `truncated`; 전체는 download) |
 | POST `/api/jobs/<id>/cancel` | queued 작업만 취소 |
 | GET `/api/reports/dedup`, `/api/reports/dedup/<name>[/download]` | 구조화·legacy 보고서와 export |
 | GET/PUT/DELETE `/api/settings/appearance` | 테마 조회·저장·초기화 |

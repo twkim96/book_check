@@ -209,3 +209,38 @@ def test_dedup_report_rejects_non_report_names_and_missing_json(tmp_path):
         read_dedup_report(temp, "../success.log")
     with pytest.raises(FileNotFoundError):
         dedup_report_path(temp, old.name, structured=True)
+
+
+def test_a_sorted_key_report_with_large_early_records_still_has_a_summary(tmp_path):
+    root = tmp_path / "dedup_logs"
+    root.mkdir()
+    path = root / "dedup_20260721_153000_654321.json"
+    payload = _payload(exact_count=4)
+    # Old writers sorted keys: blocked_strong_relations precedes kind/summary.
+    payload["blocked_strong_relations"] = [{"reason": "x" * 1024}] * 300
+    path.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+
+    listing = dedup_report_listing(tmp_path, limit=1)
+
+    assert "정확 중복 quarantine 4개" in listing["items"][0]["summary"]
+
+
+def test_text_view_lists_exact_records_and_automatic_quarantines():
+    from dedup_report_format import render_dedup_report_text
+
+    payload = _payload(exact_count=1, suspect_group_count=1)
+    payload["exact_records"] = [{
+        "action": "exact_quarantine",
+        "entry": {"name": "중복 작품 1-3.txt", "path": "/h/중복 작품 1-3.txt", "size": 10},
+        "keep": {"name": "중복 작품 1-3.txt", "path": "/h/ㅈ/중복 작품 1-3.txt", "size": 10},
+    }]
+    keep = {"name": "본문 작품 1-10.txt", "path": "/h/본문 작품 1-10.txt", "size": 20}
+    copy = {"name": "본문 작품 1-10 사본.txt", "path": "/t/본문 작품 1-10 사본.txt", "size": 19}
+    payload["suspect_groups"] = [{"core_title": "본문작품", "keep": keep, "entries": [keep, copy]}]
+    payload["suspect_move_records"] = [{"status": "ordered_duplicate", "entry": copy}]
+
+    text = render_dedup_report_text(payload)
+
+    assert "[1단계] 정확 중복" in text and "[quarantine]" in text
+    assert "[본문 95% 동일 → 자동 격리]" in text
+    assert "[검토 후보]" not in text

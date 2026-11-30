@@ -98,6 +98,18 @@ def assess_copy_pair(left, right):
         return evidence
     sequences = (left, right); texts = tuple("".join(s.lines) for s in sequences)
     offsets = tuple(_offsets(s) for s in sequences)
+    # Gap text is searched with separators and chapter headings removed
+    # (_content), so the haystack must be filtered the same way; otherwise one
+    # divider line inside a repeated block hides the repeat.
+    def _kept(line):
+        return not _NOISE.fullmatch(line) and not _is_chapter(line)
+    content_texts = tuple(_content(s.lines) for s in sequences)
+    content_offsets = []
+    for s_ in sequences:
+        running = [0]
+        for line in s_.lines:
+            running.append(running[-1] + (len(line) if _kept(line) else 0))
+        content_offsets.append(running)
     counts = tuple(Counter(s.lines) for s in sequences)
     # Three independently unique matched lines at each flank prevent a single
     # common ending/heading or advertising line from proving a narrative hole.
@@ -189,9 +201,10 @@ def assess_copy_pair(left, right):
                 search_budget -= cost
                 # Exact whole-passage searches, not a first probe or a gap-size
                 # threshold, identify displaced/duplicated material.
-                self_text = texts[side]
-                repeated = self_text.find(text, 0, lo) >= 0 or self_text.find(text, hi) >= 0
-                reordered = texts[1-side].find(text) >= 0
+                self_text = content_texts[side]
+                clo, chi = content_offsets[side][a], content_offsets[side][b]
+                repeated = self_text.find(text, 0, clo) >= 0 or self_text.find(text, chi) >= 0
+                reordered = content_texts[1-side].find(text) >= 0
                 if reordered:
                     kind = "repeat_or_reorder"; redundant[side] += lengths[side]
                 else:
@@ -244,6 +257,24 @@ def assess_copy_pair(left, right):
         # diagnostics never turn one altered character into a dual-copy rule.
         evidence.setdefault("reason", "existing copy-selection policy")
     return evidence
+
+
+# Gap kinds where the side holds material (>= MATERIAL_GAP_CHARS or a whole
+# chapter) found nowhere in the other copy. Discarding that side loses text;
+# small local revisions and exact repeats/reorders are not in this set.
+UNIQUE_MATERIAL_KINDS = frozenset({
+    "unique_or_revised", "tail_extension_candidate",
+    "anchored_missing_passage_candidate", "self_repeat_without_surviving_copy",
+    "search_deferred",
+})
+
+
+def unique_material_sides(evidence):
+    """Sides ('left'/'right') that hold unique material text."""
+    if not isinstance(evidence, dict):
+        return set()
+    return {gap.get("side") for gap in evidence.get("gaps") or ()
+            if isinstance(gap, dict) and gap.get("kind") in UNIQUE_MATERIAL_KINDS}
 
 
 def needs_copy_review(evidence):

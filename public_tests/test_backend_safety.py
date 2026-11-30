@@ -1,5 +1,7 @@
 import json
+import pytest
 import os
+from pathlib import Path
 
 import decision_store
 import deduplicator
@@ -111,6 +113,27 @@ def test_title_internal_numbers_are_not_mistaken_for_metadata_cut_points():
     assert analyze_name("환마전 1부완.txt")["core_title"] == "환마전"
     assert analyze_name("헝거게임 3부작 完.txt")["core_title"] == "헝거게임"
     assert analyze_name("안갯길에 사는 사람들2권합완.txt")["core_title"] == "안갯길에사는사람들"
+
+
+def test_words_after_a_unit_are_not_series_coordinates():
+    from normalizer import extract_volume_number
+    from volume_policy import coordinate_fields_from_name
+
+    # 단위 뒤에 낱말이 이어지면 부·권 좌표가 아니다.
+    assert extract_volume_number("Lv2부터 시작하는 작품 01권.epub") == (None, 1)
+    assert extract_volume_number("작품 1968부터 1-250 완.txt") is None
+    assert extract_volume_number("작품 16.6부대 1-10.txt") is None
+    assert extract_volume_number("3권력자.epub") is None
+    # 붙여 쓰는 메타는 계속 좌표다.
+    assert extract_volume_number("작품 1부완.txt") == (1, None)
+    assert extract_volume_number("작품 2권합완.txt") == (None, 2)
+
+    # 소수 권 뒤의 정수 권은 파싱을 중단시키지 않는다.
+    coordinate_fields_from_name("작품명 04.5권 05권 (작가).epub")
+    # 작가 표기가 붙은 번호 외전은 본편 권이 아니다.
+    side = coordinate_fields_from_name("작품명 외전 1 (작가).epub")
+    assert (side["coordinate_kind"], side["coordinate_symbol"], side["coordinate_raw"]) == (
+        "symbol", "side_story", "외전 1")
 
 
 def test_single_character_noise_tag_does_not_hide_real_trailing_author():
@@ -332,3 +355,245 @@ def test_doctor_ignores_unassigned_ctime_only_but_rejects_inode_replacement(tmp_
         )
     finally:
         conn.close()
+
+
+def test_an_interrupted_transaction_is_rolled_back(tmp_path):
+    import pytest
+
+    conn = decision_store.initialize_state_db(tmp_path / "state.sqlite3")
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            with decision_store.transaction(conn):
+                conn.execute("INSERT INTO settings(key, value) VALUES ('interrupted', '1')")
+                raise KeyboardInterrupt
+        assert not conn.in_transaction
+        assert conn.execute("SELECT COUNT(*) FROM settings WHERE key = 'interrupted'").fetchone()[0] == 0
+        with decision_store.transaction(conn):   # the connection is usable again
+            conn.execute("INSERT INTO settings(key, value) VALUES ('after', '1')")
+    finally:
+        conn.close()
+
+
+
+def test_schema_validation_catches_drift_a_name_check_misses(tmp_path):
+    import sqlite3
+
+    import pytest
+
+    import state_schema
+
+    def fresh(name):
+        conn = decision_store.initialize_state_db(tmp_path / name)
+        decision_store.validate_schema(conn)
+        return conn
+
+    conn = fresh("guard.sqlite3")
+    try:   # a schema-19 guard body under the schema-20 name
+        conn.execute("DROP TRIGGER fingerprints_insert_storage_guard")
+        conn.executescript(state_schema.ANCHOR_PAYLOAD_STRICT_SCHEMA_SQL.replace(
+            "'fingerprint_payload_migration_gate', 'quarantine_pipeline_migration_gate'",
+            "'fingerprint_payload_migration_gate'"))
+        with pytest.raises(RuntimeError, match="definition differs.*fingerprints_insert_storage_guard"):
+            decision_store.validate_schema(conn)
+    finally:
+        conn.close()
+
+    conn = fresh("index.sqlite3")
+    try:
+        conn.execute("DROP INDEX decisions_one_active_pair")
+        with pytest.raises(RuntimeError, match="decisions_one_active_pair"):
+            decision_store.validate_schema(conn)
+    finally:
+        conn.close()
+
+    conn = fresh("cutoff.sqlite3")
+    try:
+        conn.execute("UPDATE settings SET value = '{\"decision_id\": \"x\"}' WHERE key = 'quarantine_pipeline_cutoff'")
+        conn.commit()
+        with pytest.raises(RuntimeError, match="cutoff is malformed"):
+            decision_store.validate_schema(conn)
+        conn.execute("DELETE FROM settings WHERE key = 'quarantine_pipeline_cutoff'")
+        conn.commit()
+        with pytest.raises(RuntimeError, match="cutoff is missing"):
+            decision_store.validate_schema(conn)
+    finally:
+        conn.close()
+
+    path = tmp_path / "column.sqlite3"
+    decision_store.initialize_state_db(path).close()
+    raw = sqlite3.connect(str(path))
+    try:   # an evidence table missing a later column
+        raw.execute("ALTER TABLE quarantine_evidence DROP COLUMN copy_selection_status")
+        raw.commit()
+    except sqlite3.OperationalError:
+        pytest.skip("this SQLite cannot drop a column")
+    finally:
+        raw.close()
+    conn = decision_store.connect_state_db(path)
+    try:
+        with pytest.raises(RuntimeError, match="copy_selection_status"):
+            decision_store.validate_schema(conn)
+    finally:
+        conn.close()
+
+
+def test_doctor_flags_symlinked_and_multiply_linked_files(tmp_path):
+    house = tmp_path / "house"
+    outside = tmp_path / "outside"
+    house.mkdir()
+    outside.mkdir()
+    linked = house / "링크 도서.txt"
+    hard = house / "하드링크 도서.txt"
+    linked.write_text("본문", encoding="utf-8")
+    hard.write_text("다른 본문", encoding="utf-8")
+    conn = decision_store.initialize_state_db(tmp_path / "state.sqlite3")
+    try:
+        for path in (linked, hard):
+            with decision_store.transaction(conn):
+                decision_store.reconcile_file_metadata(conn, path, source="house")
+        assert decision_store.doctor_issues(conn) == []
+        # Move the bytes out and leave a symlink with the same identity.
+        target = outside / linked.name
+        os.rename(linked, target)
+        os.symlink(target, linked)
+        os.link(hard, outside / "extra-link.txt")
+        kinds = {issue["kind"] for issue in decision_store.doctor_issues(conn)}
+        assert {"unsafe_file_path", "unsafe_file_link"} <= kinds
+    finally:
+        conn.close()
+
+
+def test_targeted_manifest_rejects_a_symlinked_path(tmp_path):
+    import pytest
+
+    house, temp = tmp_path / "house", tmp_path / "temp"
+    house.mkdir()
+    temp.mkdir()
+    real = house / "진짜.txt"
+    real.write_text("본문", encoding="utf-8")
+    alias = house / "별칭.txt"
+    os.symlink(real, alias)
+    state_db = tmp_path / "state.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        backup = decision_store.backup_state_db(conn, tmp_path / "backup.sqlite3")
+        decision_store.issue_actual_run_token(conn, str(backup), house_dir=house, temp_dir=temp)
+    finally:
+        conn.close()
+    with pytest.raises(RuntimeError, match="traverses a symlink"):
+        decision_store.prepare_actual_run(state_db, house, temp, manifest_paths=[alias])
+
+
+
+def test_state_paths_with_uri_characters_open_read_only(tmp_path):
+    folder = tmp_path / "a#b?c%d"
+    state_db = folder / "state.sqlite3"
+    decision_store.initialize_state_db(state_db).close()
+    conn = decision_store.connect_state_db_readonly(state_db)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == decision_store.SCHEMA_VERSION
+    finally:
+        conn.close()
+
+
+def test_wal_recovery_watches_the_main_file_and_retries_a_failed_snapshot(tmp_path, monkeypatch):
+    import sqlite3
+
+    import library_wal_recovery
+
+    state_db = tmp_path / "state.sqlite3"
+    decision_store.initialize_state_db(state_db).close()
+    plain = sqlite3.connect(str(state_db))
+    plain.execute("PRAGMA journal_mode = DELETE")
+    plain.close()
+    assert not Path(str(state_db) + "-wal").exists()
+
+    class Store:
+        def active_records(self):
+            return []
+
+    keeper = sqlite3.connect(str(state_db))
+    try:
+        recovery = library_wal_recovery.WalRecovery(state_db, keeper, Store(), tmp_path, tmp_path)
+        assert recovery.wal_identity is None and recovery.status() is None
+        replacement = tmp_path / "other.sqlite3"
+        replacement.write_bytes(state_db.read_bytes())
+        os.replace(replacement, state_db)
+        # Started without a WAL file, a swapped main file is still seen.
+        assert recovery.status()["code"] == "database_path_changed"
+
+        recovery.incident = {"code": "wal_disconnected", "backup": "pending"}
+        attempts = []
+
+        def flaky_save():
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise RuntimeError("database is locked")
+            recovery.incident = {**recovery.incident, "backup": "ready"}
+
+        monkeypatch.setattr(recovery, "_save", flaky_save)
+        recovery.save_if_idle()
+        assert recovery.incident["backup"] == "failed" and recovery.incident["will_retry"]
+        recovery.save_if_idle()          # still backing off
+        assert len(attempts) == 1
+        recovery.retry_at = 0.0
+        recovery.save_if_idle()
+        assert len(attempts) == 2 and recovery.incident["backup"] == "ready"
+    finally:
+        keeper.close()
+
+
+
+def test_cli_queue_moves_require_a_clean_doctor_and_leave_a_backup(tmp_path):
+    import pytest
+
+    house = tmp_path / "house"
+    house.mkdir()
+    book = house / "도서.txt"
+    book.write_text("본문", encoding="utf-8")
+    state_db = tmp_path / ".state" / "dedup.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        with decision_store.transaction(conn):
+            decision_store.reconcile_file_metadata(conn, book, source="house")
+        backup = decision_store.managed_cli_preflight(conn, "queue_restore")
+        assert backup.parent == state_db.parent / "backups" and backup.is_file()
+        book.unlink()
+        with pytest.raises(RuntimeError, match="doctor issues must be zero before queue_restore"):
+            decision_store.managed_cli_preflight(conn, "queue_restore")
+    finally:
+        conn.close()
+
+
+def test_a_new_file_at_an_inactive_rows_path_gets_a_new_identity(tmp_path):
+    house = tmp_path / "house"
+    house.mkdir()
+    book = house / "같은 이름.txt"
+    book.write_text("예전 파일", encoding="utf-8")
+    conn = decision_store.initialize_state_db(tmp_path / "state.sqlite3")
+    try:
+        with decision_store.transaction(conn):
+            old = decision_store.reconcile_file_metadata(conn, book, source="house")
+            conn.execute("UPDATE files SET active = 0, protected = 1 WHERE file_id = ?", (old["file_id"],))
+        book.write_text("전혀 다른 새 파일", encoding="utf-8")
+        with decision_store.transaction(conn):
+            new = decision_store.reconcile_file_metadata(conn, book, source="house")
+        assert new["file_id"] != old["file_id"]
+        retired = conn.execute("SELECT canonical_path, active, protected FROM files WHERE file_id = ?",
+                               (old["file_id"],)).fetchone()
+        assert retired["active"] == 0 and retired["protected"] == 1
+        assert retired["canonical_path"] != decision_store.canonicalize_path(book)
+    finally:
+        conn.close()
+
+
+def test_decoded_separators_never_split_a_filename():
+    from normalizer import normalize_filename
+
+    for raw in ("작품%2F부제.txt", "..%2Fㄴ%2F작품.txt", "작품%5C부제.txt", "작품%00.txt"):
+        name = normalize_filename(raw)
+        assert "/" not in name and "\\" not in name and "\x00" not in name, (raw, name)
+    assert normalize_filename("100% 완.txt") == "100% 완.txt"
+    assert normalize_filename("작품%20제목.txt") == "작품 제목.txt"
+    with pytest.raises(ValueError, match="unsafe intake filename"):
+        folderling.move_to_house("/x/a.txt", "/x", "/x/_최근", "ㄴ/작품.txt", None, "temp")

@@ -111,6 +111,8 @@ def _is_loopback_host(value: str | None) -> bool:
 
 
 def _request_host_name(value: str) -> str | None:
+    if "@" in str(value or ""):
+        return None   # ``evil@127.0.0.1`` is not a loopback Host
     try:
         return urlsplit(f"//{value}").hostname
     except ValueError:
@@ -119,13 +121,20 @@ DEFAULT_FRONTEND_DIST = PROJECT_ROOT / "library_frontend" / "dist"
 DEFAULT_RUNTIME_DIR = STATE_DB.parent / "library-server"
 SUPPORTED_EXTENSIONS = frozenset({".txt", ".epub", ".pdf"})
 
+_JOB_LOG_VIEW_BYTES = 2 * 1024 * 1024
+
 _RECONFIRMATION_MARKERS = (
     "confirmation is stale",
     "confirmation count mismatch",
     "confirmation is stale or incomplete",
     "plan sha-256 mismatch",
     "plan is not runnable",
-    "plan is blocked",
+    # "<x> plan is blocked:", "work merge is blocked:", "folder quarantine is
+    # blocked:" ... all re-check a confirmed plan before any file moves.
+    " is blocked",
+    "changed after confirmation",
+    "changed after approval",
+    "changed after preview",
     "fingerprint changed",
     "source revision",
 )
@@ -1057,7 +1066,9 @@ def create_app(
 
     @app.before_request
     def local_api_guard():
-        if not request.path.startswith("/api/"):
+        is_api = request.path.startswith("/api/")
+        # /health reports local paths and DB errors: same loopback boundary.
+        if not is_api and request.path != "/health":
             return None
         host_name = _request_host_name(request.host)
         if not _is_loopback_host(host_name):
@@ -1083,6 +1094,20 @@ def create_app(
                         "message": "다른 Origin에서는 도서 관리 API를 호출할 수 없습니다.",
                     },
                 }), 403
+        elif request.method not in {"GET", "HEAD", "OPTIONS"} and request.headers.get(
+            "Sec-Fetch-Site", "same-origin"
+        ) not in {"same-origin", "none"}:
+            # A browser request without Origin is still refused when the
+            # browser says it came from another site.
+            return jsonify({
+                "ok": False,
+                "error": {
+                    "code": "origin_rejected",
+                    "message": "다른 Origin에서는 도서 관리 API를 호출할 수 없습니다.",
+                },
+            }), 403
+        if not is_api:
+            return None
         # The job store is separate from SQLite and remains available to drain
         # or inspect work while requests against the database are suspended.
         if request.path != "/api/jobs" and not request.path.startswith("/api/jobs/"):
@@ -1748,10 +1773,22 @@ def create_app(
         candidate_id = str(body.get("candidate_id") or "") if confirming else None
         if not file_id or not review_token or (confirming and not candidate_id):
             raise ValueError("검토 대상과 확인 값을 입력하세요.")
-        return jsonify({"ok": True, "data": general_book_metadata.apply_review(
-            config.state_db, config.house_dir, file_id=file_id,
-            review_token=review_token, candidate_id=candidate_id,
-        )})
+        # A direct write from the HTTP thread: serialize it with the job
+        # worker and any CLI writer (one writer per library roots).
+        from mutation_io import MutationLockBusy, mutation_lock_for_roots
+
+        active = store.active_records()
+        if active:
+            raise JobActiveError(str(active[0]["job_id"]))
+        try:
+            with mutation_lock_for_roots(config.house_dir, config.temp_dir, "general-book-review"):
+                data = general_book_metadata.apply_review(
+                    config.state_db, config.house_dir, file_id=file_id,
+                    review_token=review_token, candidate_id=candidate_id,
+                )
+        except MutationLockBusy as exc:
+            raise JobActiveError("root_lock") from exc
+        return jsonify({"ok": True, "data": data})
 
     @app.get("/api/general-books/<file_id>/cover")
     def general_book_cover(file_id):
@@ -1968,14 +2005,23 @@ def create_app(
     @app.get("/api/jobs/<job_id>/log")
     def job_log(job_id):
         record = runner.get(job_id)
-        path = Path(record["log_path"])
+        path = Path(record["log_path"]).resolve()
+        try:
+            path.relative_to(store.logs_dir)
+        except ValueError as exc:
+            raise ValueError("job log path is outside the runtime log directory") from exc
+        text, truncated = "", False
+        if path.is_file():
+            # The screen shows the tail; the full log stays on the download route.
+            with path.open("rb") as stream:
+                size = stream.seek(0, 2)
+                truncated = size > _JOB_LOG_VIEW_BYTES
+                stream.seek(max(0, size - _JOB_LOG_VIEW_BYTES))
+                text = stream.read().decode("utf-8", "replace")
         return jsonify(
             {
                 "ok": True,
-                "data": {
-                    "job_id": job_id,
-                    "text": path.read_text(encoding="utf-8") if path.is_file() else "",
-                },
+                "data": {"job_id": job_id, "text": text, "truncated": truncated},
             }
         )
 
@@ -2113,6 +2159,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 return 2
             serve(app, host=args.host, port=args.port, threads=8, channel_timeout=120)
     finally:
+        # First drain the job runner (queued jobs never start; the running
+        # one finishes) while the WAL monitor and read keeper still protect it.
+        app.extensions["library_job_runner"].shutdown(wait=True)
         stop_wal_monitor.set()
         monitor.join()
         keeper = app.extensions["library_state_db_readonly_keeper"]

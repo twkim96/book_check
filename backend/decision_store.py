@@ -11,11 +11,13 @@ import json
 import hashlib
 import os
 import sqlite3
+import fcntl
 import stat
 import unicodedata
 import uuid
 from collections import defaultdict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from datetime import datetime
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -76,6 +78,7 @@ from volume_policy import (
     coordinate_sort_token,
     coordinates_compatible,
 )
+from state_repository import sqlite_file_uri
 
 
 def initialize_state_db(
@@ -263,7 +266,7 @@ def verify_state_db_ready(
     if not db_path.is_file():
         return False, "state DB does not exist"
 
-    uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+    uri = sqlite_file_uri(db_path.resolve(), "mode=ro")
     try:
         prevalidated_run_id = _validated_receipt_run_id(
             preflight_receipt, db_path
@@ -370,7 +373,7 @@ def _verify_backup_evidence(
         raise RuntimeError(f"approved backup cannot be read: {backup_path}: {exc}") from exc
     if expected_sha256 is not None and actual_sha256 != expected_sha256:
         raise RuntimeError(f"approved backup SHA-256 mismatch: {backup_path}")
-    uri = f"file:{path.resolve().as_posix()}?mode=ro&immutable=1"
+    uri = sqlite_file_uri(path.resolve(), "mode=ro&immutable=1")
     try:
         backup = sqlite3.connect(uri, uri=True)
         try:
@@ -903,65 +906,100 @@ def _manifest_lookup_from_records(records):
     return lookup
 
 
-def prepare_actual_run(
-    path, house_dir, temp_dir, *, manifest_paths=None,
-    preflight_receipt=None, _test_failpoint=None,
-):
-    """Consume one approval before any filesystem mutation and record its manifest."""
-    _validated_receipt_run_id(
-        preflight_receipt,
-        path,
-        house_dir=house_dir,
-        temp_dir=temp_dir,
-    )
-    if preflight_receipt is None:
-        ready, reason = verify_state_db_ready(path)
-    else:
-        ready, reason = verify_state_db_ready(
-            path, preflight_receipt=preflight_receipt
-        )
-    if not ready:
-        raise RuntimeError(reason)
-    for label, root in (("house", house_dir), ("temp", temp_dir)):
-        symlink = _symlink_component(root)
-        if symlink is not None:
-            raise RuntimeError(f"approved {label} root contains symlink component: {symlink}")
-    expected_house = canonicalize_real_path(house_dir)
-    expected_temp = canonicalize_real_path(temp_dir)
-    claim_id = str(uuid.uuid4())
-    conn = connect_state_db(path)
+def _cancel_unclaimed_approval(path, reason: str) -> None:
+    """Cancel the pending one-time approval when activation never claimed it."""
+    try:
+        conn = connect_state_db(path)
+    except Exception:
+        return
     try:
         with transaction(conn):
             row = conn.execute(
                 """
-                SELECT ar.* FROM actual_runs AS ar
+                SELECT ar.run_id FROM actual_runs AS ar
                 JOIN settings AS s ON s.key = 'approved_run_id' AND s.value = ar.run_id
                 WHERE ar.state = 'approved' AND ar.activation_claim IS NULL
                 """
             ).fetchone()
             if row is None:
-                raise RuntimeError("approved one-time run record is missing or already claimed")
-            if row["house_root"] != expected_house or row["temp_root"] != expected_temp:
-                raise RuntimeError("approved actual run roots do not match this invocation")
-            _verify_backup_evidence(row["backup_path"], row["backup_sha256"])
-            run_id = row["run_id"]
-            manifest_leaf = _activation_manifest_leaf(run_id, claim_id)
-            claimed = conn.execute(
-                """
-                UPDATE actual_runs SET activation_claim = ?
-                WHERE run_id = ? AND state = 'approved' AND activation_claim IS NULL
-                """,
-                (claim_id, run_id),
-            )
-            if claimed.rowcount != 1:
-                raise RuntimeError("actual run approval claim lost")
+                return
             conn.execute(
                 "UPDATE settings SET value = '0', updated_at = CURRENT_TIMESTAMP "
                 "WHERE key = 'actual_mutation_enabled'"
             )
             conn.execute("DELETE FROM settings WHERE key = 'approved_run_id'")
+            transition_actual_run(conn, row["run_id"], "cancelled", error=reason[:500])
+    except Exception:
+        pass   # never mask the activation failure itself
     finally:
         conn.close()
+
+
+def prepare_actual_run(
+    path, house_dir, temp_dir, *, manifest_paths=None,
+    preflight_receipt=None, _test_failpoint=None,
+):
+    """Consume one approval before any filesystem mutation and record its manifest."""
+    try:
+        _validated_receipt_run_id(
+            preflight_receipt,
+            path,
+            house_dir=house_dir,
+            temp_dir=temp_dir,
+        )
+        if preflight_receipt is None:
+            ready, reason = verify_state_db_ready(path)
+        else:
+            ready, reason = verify_state_db_ready(
+                path, preflight_receipt=preflight_receipt
+            )
+        if not ready:
+            raise RuntimeError(reason)
+        for label, root in (("house", house_dir), ("temp", temp_dir)):
+            symlink = _symlink_component(root)
+            if symlink is not None:
+                raise RuntimeError(f"approved {label} root contains symlink component: {symlink}")
+        expected_house = canonicalize_real_path(house_dir)
+        expected_temp = canonicalize_real_path(temp_dir)
+        claim_id = str(uuid.uuid4())
+        conn = connect_state_db(path)
+        try:
+            with transaction(conn):
+                row = conn.execute(
+                    """
+                    SELECT ar.* FROM actual_runs AS ar
+                    JOIN settings AS s ON s.key = 'approved_run_id' AND s.value = ar.run_id
+                    WHERE ar.state = 'approved' AND ar.activation_claim IS NULL
+                    """
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError("approved one-time run record is missing or already claimed")
+                if row["house_root"] != expected_house or row["temp_root"] != expected_temp:
+                    raise RuntimeError("approved actual run roots do not match this invocation")
+                _verify_backup_evidence(row["backup_path"], row["backup_sha256"])
+                run_id = row["run_id"]
+                manifest_leaf = _activation_manifest_leaf(run_id, claim_id)
+                claimed = conn.execute(
+                    """
+                    UPDATE actual_runs SET activation_claim = ?
+                    WHERE run_id = ? AND state = 'approved' AND activation_claim IS NULL
+                    """,
+                    (claim_id, run_id),
+                )
+                if claimed.rowcount != 1:
+                    raise RuntimeError("actual run approval claim lost")
+                conn.execute(
+                    "UPDATE settings SET value = '0', updated_at = CURRENT_TIMESTAMP "
+                    "WHERE key = 'actual_mutation_enabled'"
+                )
+                conn.execute("DELETE FROM settings WHERE key = 'approved_run_id'")
+        finally:
+            conn.close()
+    except BaseException as exc:
+        # Nothing was claimed: the one-time approval would otherwise stay
+        # 'approved' and refuse every later approval until a restart/disable.
+        _cancel_unclaimed_approval(path, f"activation failed before claim: {exc}")
+        raise
     if _test_failpoint is not None:
         _test_failpoint("claim_committed")
 
@@ -975,8 +1013,14 @@ def prepare_actual_run(
         selected = None
         if manifest_paths is not None:
             selected = []
+            from mutation_io import canonical_absolute_path
             for value in manifest_paths:
-                item = Path(value).expanduser().resolve()
+                lexical = canonical_absolute_path(Path(value).expanduser())
+                item = lexical.resolve()
+                if item != lexical:
+                    # resolve() would hide a symlink (or ..) in the targeted
+                    # path; the manifest must name the managed pathname.
+                    raise RuntimeError(f"targeted manifest path traverses a symlink: {lexical}")
                 matched = None
                 for label, root_value in roots:
                     root = Path(root_value).resolve()
@@ -1150,7 +1194,8 @@ def prepare_actual_run(
                 os.close(manifest_fd)
         if _test_failpoint is not None:
             _test_failpoint("active_committed")
-    except Exception as exc:
+    except BaseException as exc:
+        # Also SIGINT/SIGTERM: fail the claimed run and remove its manifest.
         state_record_error = None
         try:
             conn = connect_state_db(path)
@@ -1998,35 +2043,106 @@ def prune_state_backups(
     candidates.sort(key=lambda item: (item[0], item[1].name), reverse=True)
     retained = {str(path.resolve()) for _, path in candidates[:keep_latest]} | protected
     removed: list[Path] = []
-    for _, path in candidates[keep_latest:]:
-        if str(path.resolve()) in retained:
-            continue
-        path.unlink()
-        removed.append(path)
+    doomed = [path for _, path in candidates[keep_latest:] if str(path.resolve()) not in retained]
+    if not doomed:
+        return removed
+    with _state_archive_lock_nowait(Path(backup_dir).parent) as locked:
+        if not locked:
+            # The archive tool is reading/consuming backups right now;
+            # retention is bounded again on the next backup.
+            return removed
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        directory_fd = os.open(backup_dir, flags)
+        try:
+            for path in doomed:
+                listed = path.lstat()
+                try:
+                    current = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
+                        or (current.st_dev, current.st_ino) != (listed.st_dev, listed.st_ino)):
+                    continue
+                os.unlink(path.name, dir_fd=directory_fd)
+                removed.append(path)
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
     return removed
 
 
+@contextmanager
+def _state_archive_lock_nowait(state_dir: Path):
+    """The state_archive lock, without waiting (yields whether it was taken)."""
+    lock_path = Path(state_dir) / ".state_archive.lock"
+    try:
+        descriptor = os.open(
+            lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600
+        )
+    except OSError:
+        yield False
+        return
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
 def backup_state_db(conn: sqlite3.Connection, backup_path: os.PathLike | str) -> Path:
+    """Write a verified, self-contained backup; the final name appears only
+    once the copy is complete (an interrupted backup leaves no truncated
+    file under a name that later approvals would trust)."""
     target = Path(backup_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
+    if os.path.lexists(target):
         raise FileExistsError(target)
-
-    destination = sqlite3.connect(str(target))
+    partial = target.with_name(f".{target.name}.partial-{uuid.uuid4().hex}")
+    sidecars = [Path(str(partial) + suffix) for suffix in ("-wal", "-shm", "-journal")]
+    destination = sqlite3.connect(str(partial))
     try:
         conn.backup(destination)
+        if destination.execute("PRAGMA journal_mode = DELETE").fetchone()[0] != "delete":
+            raise RuntimeError("backup is not a self-contained SQLite file")
         integrity = destination.execute("PRAGMA integrity_check").fetchone()[0]
         if integrity != "ok":
             raise RuntimeError(f"backup integrity_check failed: {integrity}")
-    except Exception:
         destination.close()
+        for sidecar in sidecars:   # stale once the copy is in DELETE mode
+            try:
+                sidecar.unlink()
+            except FileNotFoundError:
+                pass
+        with partial.open("rb") as stream:
+            os.fsync(stream.fileno())
         try:
-            target.unlink()
-        except FileNotFoundError:
-            pass
-        raise
-    else:
+            os.link(partial, target, follow_symlinks=False)
+        except OSError as exc:
+            if isinstance(exc, FileExistsError) or os.path.lexists(target):
+                raise FileExistsError(target) from exc
+            os.rename(partial, target)
+        else:
+            partial.unlink()
+        directory_fd = os.open(target.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except BaseException:
         destination.close()
+        for path in (partial, *sidecars):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        raise
     if _is_state_backup(target) and target.parent.name == "backups":
         prune_state_backups(conn, target.parent)
     return target
@@ -2365,7 +2481,7 @@ def _clone_fingerprint_for_recovered_file(conn, file_id, canonical_path, evidenc
     return fingerprint_id or None
 
 
-def _rollback_owned_destination(conn, row, destination, source, source_bucket):
+def _rollback_owned_destination(conn, row, destination, source, source_bucket, *, active=1):
     from mutation_io import copy_no_clobber, consume_copied_source
     copied = copy_no_clobber(
         destination, source, expected=_operation_evidence(row, "destination")
@@ -2395,12 +2511,12 @@ def _rollback_owned_destination(conn, row, destination, source, source_bucket):
         )
         conn.execute(
             """
-            UPDATE files SET canonical_path = ?, source = ?, active = 1,
+            UPDATE files SET canonical_path = ?, source = ?, active = ?,
                 dev = ?, ino = ?, ctime_ns = ?, size = ?, mtime_ns = ?,
                 current_fingerprint_id = ? WHERE file_id = ?
             """,
             (
-                str(source), source_bucket, destination_evidence.dev,
+                str(source), source_bucket, active, destination_evidence.dev,
                 destination_evidence.ino, destination_evidence.ctime_ns,
                 destination_evidence.size, destination_evidence.mtime_ns,
                 fingerprint_id, row["file_id"],
@@ -2410,14 +2526,14 @@ def _rollback_owned_destination(conn, row, destination, source, source_bucket):
     return destination_evidence
 
 
-def _finalize_existing_source_rollback(conn, row, source, source_bucket):
+def _finalize_existing_source_rollback(conn, row, source, source_bucket, *, active=1):
     from mutation_io import inspect_regular_file
     evidence = inspect_regular_file(source)
     expected = _operation_evidence(row, "source")
     if expected is None or evidence != expected:
         raise RuntimeError("rollback source ownership mismatch")
     file_row = conn.execute(
-        "SELECT canonical_path, source, dev, ino, ctime_ns, size, mtime_ns "
+        "SELECT canonical_path, source, active, dev, ino, ctime_ns, size, mtime_ns "
         "FROM files WHERE file_id = ?",
         (row["file_id"],),
     ).fetchone()
@@ -2440,17 +2556,100 @@ def _finalize_existing_source_rollback(conn, row, source, source_bucket):
             )
             conn.execute(
                 """
-                UPDATE files SET canonical_path = ?, source = ?, active = 1,
+                UPDATE files SET canonical_path = ?, source = ?, active = ?,
                     dev = ?, ino = ?, ctime_ns = ?, size = ?, mtime_ns = ?,
                     current_fingerprint_id = ? WHERE file_id = ?
                 """,
                 (
-                    str(source), source_bucket, evidence.dev, evidence.ino,
+                    str(source), source_bucket, active, evidence.dev, evidence.ino,
                     evidence.ctime_ns, evidence.size, evidence.mtime_ns,
                     fingerprint_id, row["file_id"],
                 ),
             )
+        elif file_row["active"] != active:
+            conn.execute("UPDATE files SET active = ? WHERE file_id = ?", (active, row["file_id"]))
         transition_operation(conn, row["operation_id"], "rolled_back")
+
+
+def quarantine_custody_matches(conn, operation_id, current) -> bool:
+    """Whether fresh evidence of a quarantine path is still the owned copy.
+
+    The quarantine journal pins the copy it created. Two later events keep
+    custody without rewriting that immutable row:
+    - a restore rolled back after its first copy re-created the quarantine
+      copy (new inode); its rollback recorded the new copy as its source;
+    - an APFS remount changed only st_dev of an inactive quarantine, which
+      the active-file rebind intentionally leaves alone.
+    Inode, size, mtime and SHA-256 stay strict in both cases.
+    """
+    op = conn.execute("SELECT * FROM operations WHERE operation_id = ?", (operation_id,)).fetchone()
+    if op is None or not op["quarantine_path"]:
+        return False
+    owned = [_operation_evidence(op, "destination")]
+    owned += [
+        _operation_evidence(child, "source") for child in conn.execute(
+            "SELECT * FROM operations WHERE parent_operation_id = ? AND action = 'user_quarantine_restore' "
+            "AND state = 'rolled_back' AND source_path = ? ORDER BY operation_id DESC",
+            (operation_id, op["quarantine_path"]),
+        )
+    ]
+    owned = [evidence for evidence in owned if evidence is not None]
+    from mutation_io import evidence_matches
+    if any(evidence_matches(current, evidence) for evidence in owned):
+        return True
+    if not any(
+        (current.ino, current.size, current.mtime_ns, current.sha256)
+        == (evidence.ino, evidence.size, evidence.mtime_ns, evidence.sha256)
+        for evidence in owned
+    ):
+        return False
+    return _device_only_drift_ok(conn, op, current)
+
+
+def _device_only_drift_ok(conn, op, current) -> bool:
+    path = Path(op["quarantine_path"])
+    file_row = conn.execute(
+        "SELECT canonical_path, source, active, ino, size, mtime_ns FROM files WHERE file_id = ?",
+        (op["file_id"],),
+    ).fetchone()
+    if (file_row is None or file_row["active"] != 0 or file_row["source"] != "quarantine"
+            or file_row["canonical_path"] != str(path)
+            or (file_row["ino"], file_row["size"], file_row["mtime_ns"])
+            != (current.ino, current.size, current.mtime_ns)):
+        return False
+    run = conn.execute("SELECT temp_root FROM actual_runs WHERE run_id = ?", (op["run_id"],)).fetchone()
+    try:
+        devices = {os.stat(path.parent, follow_symlinks=False).st_dev}
+        if run is not None:
+            temp_root = Path(run["temp_root"])
+            path.relative_to(temp_root)
+            devices.add(os.stat(temp_root, follow_symlinks=False).st_dev)
+    except (OSError, ValueError):
+        return False
+    # The whole quarantine lives on the one volume now mounted at the root.
+    return devices == {current.dev}
+
+
+def _pre_move_bucket(conn, row, source, actual_run):
+    """Bucket of a file whose move never reached db_done.
+
+    Until db_done the files row still names the source path and its
+    original bucket (house, temp or queue); a path test alone would turn
+    a queue file (temp_root/trash_bin) into a temp file.
+    """
+    file_row = conn.execute(
+        "SELECT canonical_path, source FROM files WHERE file_id = ?", (row["file_id"],)
+    ).fetchone()
+    if (file_row is not None and file_row["canonical_path"] == str(source)
+            and file_row["source"] in {"house", "temp", "queue"}):
+        return file_row["source"]
+    return "house" if str(source).startswith(actual_run["house_root"] + os.sep) else "temp"
+
+
+def _queue_restore_target(row, actual_run):
+    """queue_restore returns a house_review_move to the house, others to temp."""
+    destination = str(Path(row["dest_path"]))
+    return "house" if destination.startswith(actual_run["house_root"] + os.sep) else "temp"
 
 
 def _complete_legacy_title_path_house_ingest(
@@ -2661,19 +2860,13 @@ def _recover_interrupted_exact_operation(
                 transition_operation(conn, operation_id, "rolled_back")
             return "rolled_back"
         if not source_exists and quarantine_exists:
-            source_bucket = (
-                "house" if str(source).startswith(actual_run["house_root"] + os.sep)
-                else "temp"
-            )
+            source_bucket = _pre_move_bucket(conn, row, source, actual_run)
             _rollback_owned_destination(
                 conn, row, quarantine, source, source_bucket
             )
             return "rolled_back"
         if source_exists and not quarantine_exists:
-            source_bucket = (
-                "house" if str(source).startswith(actual_run["house_root"] + os.sep)
-                else "temp"
-            )
+            source_bucket = _pre_move_bucket(conn, row, source, actual_run)
             _finalize_existing_source_rollback(
                 conn, row, source, source_bucket
             )
@@ -2747,6 +2940,11 @@ def _recover_interrupted_queue_operation(conn: sqlite3.Connection, operation_id:
     elif row["action"] in {"volume_group_merge", "library_file_relocate"}:
         assert_actual_run_path(actual_run, source, "house_root")
         assert_actual_run_path(actual_run, destination, "house_root")
+    elif row["action"] == "queue_restore":
+        assert_actual_run_path(actual_run, source, "temp_root")
+        assert_actual_run_path(
+            actual_run, destination, f"{_queue_restore_target(row, actual_run)}_root"
+        )
     else:
         assert_actual_run_path(actual_run, source, "temp_root")
         assert_actual_run_path(actual_run, destination, "temp_root")
@@ -2858,7 +3056,7 @@ def _recover_interrupted_queue_operation(conn: sqlite3.Connection, operation_id:
             )
         return "failed"
     expected_source = {
-        "queue_restore": "temp",
+        "queue_restore": _queue_restore_target(row, actual_run),
         "house_ingest": "house",
         "user_queue_restore": "house",
         "user_queue_accept": "house",
@@ -2899,6 +3097,11 @@ def _recover_interrupted_purge_operation(conn: sqlite3.Connection, operation_id:
     if row["state"] not in {"planned", "fs_done", "db_done"}:
         return row["state"]
     path = Path(row["source_path"])
+    if conn.execute("SELECT 1 FROM actual_runs WHERE run_id = ?", (row["run_id"],)).fetchone():
+        # Web/pipeline purges run under a real actual run (CLI purges use a
+        # synthetic purge-<uuid> id): it must be closed and own the path.
+        actual_run = _actual_run_for_operation(conn, row["run_id"])
+        assert_actual_run_path(actual_run, path, "temp_root")
 
     if row["state"] == "planned":
         if path.exists() or path.is_symlink():
@@ -2917,6 +3120,10 @@ def _recover_interrupted_purge_operation(conn: sqlite3.Connection, operation_id:
 
     if row["state"] == "fs_done":
         if path.exists() or path.is_symlink():
+            if not _owned_operation_path(row, path, "source"):
+                with transaction(conn):
+                    transition_operation(conn, operation_id, "stale", error="purge source identity mismatch")
+                return "stale"
             with transaction(conn):
                 transition_operation(conn, operation_id, "rolled_back")
             return "rolled_back"
@@ -2936,7 +3143,8 @@ def _recover_interrupted_purge_operation(conn: sqlite3.Connection, operation_id:
         "SELECT purged_at FROM operations WHERE operation_id = ?",
         (row["parent_operation_id"],),
     ).fetchone()
-    if row["state"] == "db_done" and parent and parent["purged_at"] and not path.exists():
+    if (row["state"] == "db_done" and parent and parent["purged_at"]
+            and not path.exists() and not path.is_symlink()):
         with transaction(conn):
             transition_operation(conn, operation_id, "committed")
         return "committed"
@@ -2975,14 +3183,10 @@ def _recover_interrupted_quarantine_restore(conn: sqlite3.Connection, operation_
                 transition_operation(conn, operation_id, "rolled_back")
             return "rolled_back"
         if not source_exists and destination_exists:
-            _rollback_owned_destination(conn, row, destination, source, "quarantine")
-            with transaction(conn):
-                conn.execute("UPDATE files SET active = 0 WHERE file_id = ?", (row["file_id"],))
+            _rollback_owned_destination(conn, row, destination, source, "quarantine", active=0)
             return "rolled_back"
         if source_exists and not destination_exists:
-            _finalize_existing_source_rollback(conn, row, source, "quarantine")
-            with transaction(conn):
-                conn.execute("UPDATE files SET active = 0 WHERE file_id = ?", (row["file_id"],))
+            _finalize_existing_source_rollback(conn, row, source, "quarantine", active=0)
             return "rolled_back"
         with transaction(conn):
             transition_operation(conn, operation_id, "failed", error="both restore paths missing")
@@ -3136,7 +3340,8 @@ def doctor_issues(
     for row in conn.execute(
         """
         SELECT operation_id, quarantine_path FROM operations
-        WHERE action = 'exact_quarantine' AND state = 'committed'
+        WHERE action IN ('exact_quarantine', 'human_quarantine', 'user_quarantine')
+          AND state = 'committed'
           AND purged_at IS NULL AND destination_dev IS NULL
         """
     ):
@@ -3160,6 +3365,7 @@ def doctor_issues(
                 "error": row["error"],
             })
     if verify_files:
+        parent_links = {}
         for row in conn.execute(
             """
             SELECT file_id, canonical_path, size, mtime_ns, dev, ino, ctime_ns, assignment_state,
@@ -3168,10 +3374,22 @@ def doctor_issues(
             """
         ):
             path = Path(row["canonical_path"])
-            if not path.is_file():
+            try:
+                stat = os.stat(path, follow_symlinks=False)
+            except OSError:
+                stat = None
+            if (stat is not None and _S_ISLNK(stat.st_mode)) or _linked_parent(path.parent, parent_links):
+                # A managed file must be the pathname itself: a symlink (or a
+                # symlinked folder) can point outside the approved roots.
+                issues.append({"kind": "unsafe_file_path", "file_id": row["file_id"], "path": str(path)})
+                continue
+            if stat is None or not _S_ISREG(stat.st_mode):
                 issues.append({"kind": "missing_file", "file_id": row["file_id"], "path": str(path)})
                 continue
-            stat = path.stat()
+            if stat.st_nlink != 1 or (hasattr(os, "getuid") and stat.st_uid != os.getuid()):
+                # Managed moves and unlinks require one link owned by us.
+                issues.append({"kind": "unsafe_file_link", "file_id": row["file_id"], "path": str(path)})
+                continue
             if stat.st_size != row["size"] or stat.st_mtime_ns != row["mtime_ns"]:
                 issues.append({"kind": "stale_snapshot", "file_id": row["file_id"], "path": str(path)})
             identity_changed = row["dev"] is not None and (
@@ -3470,6 +3688,24 @@ def _restore_committed_queue_file(conn: sqlite3.Connection, file_id: str):
     }
 
 
+def managed_cli_preflight(conn: sqlite3.Connection, action: str) -> Path:
+    """Doctor and a fresh state backup before a CLI moves library files.
+
+    The queue restore and decided-review discard reuse the roots authorized
+    by their original actual run; this keeps the other two guarantees of a
+    managed mutation (a clean Doctor and a restorable DB snapshot) per
+    invocation. Call it under the roots mutation lock.
+    """
+    issues = doctor_issues(conn)
+    if issues:
+        raise RuntimeError(
+            f"doctor issues must be zero before {action}: {len(issues)} ({issues[0]['kind']})"
+        )
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    state_dir = Path(_connection_main_path(conn)).parent
+    return backup_state_db(conn, state_dir / "backups" / f"before_{action}_{stamp}.sqlite3")
+
+
 def _decided_same_content_pair(conn: sqlite3.Connection, review_id: int):
     row = conn.execute(
         """
@@ -3541,15 +3777,22 @@ def preview_decided_review_disposition(conn: sqlite3.Connection, review_id: int)
     }
 
 
-def quarantine_decided_review(conn: sqlite3.Connection, review_id: int):
+def quarantine_decided_review(conn: sqlite3.Connection, review_id: int, *, run_id: str | None = None):
+    """Quarantine the non-representative side of a decided same_content pair.
+
+    With ``run_id`` (the managed CLI path) the move runs under that fresh,
+    active actual run and its manifest; without it, under the closed run of
+    the original queue move (legacy behaviour).
+    """
     from mutation_io import mutation_lock
 
-    _assert_no_active_actual_run(conn)
-    with mutation_lock(conn, f"human_quarantine:{review_id}"):
-        return _quarantine_decided_review(conn, review_id)
+    if run_id is None:
+        _assert_no_active_actual_run(conn)
+    with mutation_lock(conn, f"human_quarantine:{review_id}", run_id=run_id):
+        return _quarantine_decided_review(conn, review_id, run_id=run_id)
 
 
-def _quarantine_decided_review(conn: sqlite3.Connection, review_id: int):
+def _quarantine_decided_review(conn: sqlite3.Connection, review_id: int, *, run_id: str | None = None):
     from dedup_mutations import _unique_destination
     from mutation_io import evidence_matches, inspect_regular_file
 
@@ -3566,7 +3809,11 @@ def _quarantine_decided_review(conn: sqlite3.Connection, review_id: int):
     ).fetchone()
     if origin is None:
         raise RuntimeError("human quarantine requires a managed review-queue origin")
-    actual_run = _actual_run_for_operation(conn, origin["run_id"])
+    actual_run = (
+        assert_active_actual_run(conn, run_id) if run_id is not None
+        else _actual_run_for_operation(conn, origin["run_id"])
+    )
+    operation_run_id = run_id or origin["run_id"]
     source_path = Path(discard["canonical_path"])
     keep_path = Path(keep["canonical_path"])
     source_root = "house_root" if discard["source"] == "house" else "temp_root"
@@ -3582,13 +3829,24 @@ def _quarantine_decided_review(conn: sqlite3.Connection, review_id: int):
     if (
         source_evidence.size != discard["size"]
         or source_evidence.mtime_ns != discard["mtime_ns"]
+        or (discard["dev"] is not None
+            and (source_evidence.dev, source_evidence.ino) != (discard["dev"], discard["ino"]))
     ):
         raise RuntimeError("same_content discard snapshot is stale")
+    if keep["source"] != "house":
+        raise RuntimeError("same_content keep must be a house file")
+    if (
+        keep_evidence.size != keep["size"]
+        or keep_evidence.mtime_ns != keep["mtime_ns"]
+        or (keep["dev"] is not None
+            and (keep_evidence.dev, keep_evidence.ino) != (keep["dev"], keep["ino"]))
+    ):
+        raise RuntimeError("same_content keep snapshot is stale")
     destination = _unique_destination(conn, quarantine_dir, source_path.name)
     with transaction(conn):
         operation_id = create_operation(
             conn,
-            run_id=origin["run_id"],
+            run_id=operation_run_id,
             action="human_quarantine",
             source_path=str(source_path),
             quarantine_path=str(destination),
@@ -3659,6 +3917,31 @@ def find_external_rename_candidate(
     ).fetchall()
     missing = [row[0] for row in rows if not os.path.exists(row[1])]
     return missing[0] if len(missing) == 1 else None
+
+
+_S_ISLNK = stat.S_ISLNK
+_S_ISREG = stat.S_ISREG
+
+
+def _linked_parent(directory: Path, cache: dict) -> bool:
+    """Whether any ancestor directory is a symlink (memoized per Doctor run)."""
+    chain = []
+    current = directory
+    while current not in cache:
+        chain.append(current)
+        if current.parent == current:
+            cache[current] = False
+            break
+        current = current.parent
+    linked = cache[current]
+    for component in reversed(chain):
+        if not linked:
+            try:
+                linked = _S_ISLNK(os.lstat(component).st_mode)
+            except OSError:
+                linked = False
+        cache[component] = linked
+    return linked
 
 
 def _symlink_component(path: os.PathLike | str):
@@ -4493,6 +4776,14 @@ def _reset_isolated_decision_pair(conn, decision_id: int):
         raise RuntimeError(
             "decision correction is blocked after committed human quarantine"
         )
+    if conn.execute(
+        "SELECT 1 FROM files WHERE file_id IN (?, ?) AND active = 0 LIMIT 1", pair
+    ).fetchone():
+        # A quarantined or purged file keeps the relation it was handled
+        # under; resetting it would reopen reviews for a file that is gone.
+        raise RuntimeError(
+            "decision correction is blocked while a file of the pair is quarantined or retired"
+        )
     placeholders = ",".join("?" for _ in pair)
     related = conn.execute(
         f"""
@@ -4647,7 +4938,7 @@ def replace_representative(conn, variant_id: int, new_file_id: str) -> None:
         row = conn.execute(
             """
             SELECT assignment_state, variant_id FROM files
-            WHERE file_id = ? AND active = 1
+            WHERE file_id = ? AND active = 1 AND source = 'house'
             """,
             (new_file_id,),
         ).fetchone()

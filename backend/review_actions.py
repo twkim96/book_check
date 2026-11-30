@@ -96,6 +96,7 @@ def _queue_origins(conn):
     return conn.execute(
         f"""
         SELECT f.*, fp.raw_sha256 AS fingerprint_raw_sha256,
+               CASE WHEN rep.file_id IS NULL THEN 0 ELSE 1 END AS representative,
                op.operation_id AS origin_operation_id,
                op.action AS origin_action, op.source_path AS origin_source_path,
                op.keep_file_id AS origin_keep_file_id,
@@ -103,6 +104,7 @@ def _queue_origins(conn):
                op.destination_sha256
         FROM files AS f
         JOIN fingerprints AS fp ON fp.fingerprint_id = f.current_fingerprint_id
+        LEFT JOIN representatives AS rep ON rep.file_id = f.file_id
         JOIN operations AS op ON op.operation_id = (
             SELECT latest.operation_id FROM operations AS latest
             WHERE latest.file_id = f.file_id
@@ -235,6 +237,8 @@ def claim_external_action_moves(conn, temp_dir):
         else:
             try:
                 row = _match_action_file(rows, path, evidence, claimed_ids)
+                if row["protected"] or row["representative"]:
+                    raise RuntimeError(f"protected/representative action source refused: {path}")
                 queue_origin = True
             except RuntimeError as exc:
                 if "matches=0" not in str(exc):
@@ -496,6 +500,13 @@ def process_claimed_actions(conn, *, temp_dir, house_dir, run_id):
 
     quarantine_dir = Path(temp_dir) / "trash_bin" / "user_discard_quarantine"
     for row, keep_id in delete_plans:
+        current = conn.execute(
+            "SELECT f.protected, EXISTS(SELECT 1 FROM representatives r WHERE r.file_id = f.file_id) AS representative "
+            "FROM files f WHERE f.file_id = ?", (row["file_id"],),
+        ).fetchone()
+        if current is None or current["protected"] or current["representative"]:
+            # A person protected or chose this copy as representative.
+            raise RuntimeError(f"protected/representative action source refused: {row['canonical_path']}")
         if keep_id is not None:
             discarded.append(user_quarantine(
                 conn,

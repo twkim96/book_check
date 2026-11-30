@@ -364,6 +364,9 @@ def read_text_edges(path, preview_chars=DEFAULT_ANCHOR_CHARS, raw_bytes=64 * 102
         resolved, size, mtime_ns = str(Path(path).resolve()), identity.st_size, identity.st_mtime_ns
     except OSError as exc:
         return EdgePreview(str(path), 0, 0, None, "", "", True, str(exc), 0)
+    if not stat.S_ISREG(identity.st_mode):
+        # Never read through a symlink (or any non-regular file).
+        return EdgePreview(str(path), size, mtime_ns, None, "", "", True, "not_regular", 0)
     key = (resolved, size, mtime_ns, identity.st_dev, identity.st_ino, preview_chars, raw_bytes)
     if key in _EDGE_CACHE:
         return _EDGE_CACHE[key]
@@ -738,6 +741,10 @@ def analyze_text_file(
     resolved, size, mtime_ns = str(Path(path).resolve()), identity.st_size, identity.st_mtime_ns
     if not _is_txt(path):
         return TextAnalysis(resolved, size, mtime_ns, None, False, "not_txt", None, None, 0, "", "", "metadata_only", 0)
+    if not stat.S_ISREG(identity.st_mode):
+        # The size above is the link's own; reading through it would bypass
+        # max_file_bytes and leave the scanned roots.
+        return TextAnalysis(resolved, size, mtime_ns, None, False, "not_regular", None, None, 0, "", "", "metadata_only", 0)
     if size > max_file_bytes:
         return TextAnalysis(resolved, size, mtime_ns, None, False, "oversize", None, None, 0, "", "", "oversize_deferred", 0)
 

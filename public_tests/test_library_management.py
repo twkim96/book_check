@@ -646,3 +646,240 @@ def test_interrupted_restore_rolls_bytes_back_to_quarantine(tmp_path, monkeypatc
         conn.close()
     assert Path(quarantined["dest_path"]).is_file()
     assert not paths[0].exists()
+    # The rollback re-created the quarantine copy (new inode); it stays in
+    # this quarantine's custody for both a later restore and a purge.
+    monkeypatch.undo()
+    again = restore_preview(
+        state_db, house_dir=house, operation_id=quarantined["operation_id"],
+        reference_file_id=ids[1], verdict="same_work_distinct_variant",
+    )
+    assert again["apply_available"], again["blockers"]
+    purge = purge_preview(state_db, operation_ids=[quarantined["operation_id"]])
+    assert purge["apply_available"], purge
+
+
+
+def test_device_only_drift_of_an_inactive_quarantine_still_purges(tmp_path):
+    state_db, house, temp, index, paths, ids = _fixture(tmp_path)
+    plan = quarantine_preview(state_db, temp_dir=temp, source_file_id=ids[0], keep_file_id=ids[1])
+    quarantined = apply_quarantine(
+        state_db, house_dir=house, temp_dir=temp, index_path=index,
+        source_file_id=ids[0], keep_file_id=ids[1],
+        confirm_count=1, confirm_plan_sha256=plan["plan_sha256"],
+    )
+    conn = decision_store.connect_state_db(state_db)
+    try:   # an APFS remount changed only st_dev; the rebind skips inactive rows
+        with decision_store.transaction(conn):
+            conn.execute("UPDATE operations SET destination_dev = destination_dev + 1 WHERE operation_id = ?",
+                         (quarantined["operation_id"],))
+            conn.execute("UPDATE files SET dev = dev + 1 WHERE file_id = ?", (ids[0],))
+    finally:
+        conn.close()
+    purge = purge_preview(state_db, operation_ids=[quarantined["operation_id"]])
+    assert purge["apply_available"], purge
+    result = apply_purge(
+        state_db, house_dir=house, temp_dir=temp,
+        operation_ids=[quarantined["operation_id"]], confirm_count=1,
+        confirm_plan_sha256=purge["plan_sha256"],
+    )
+    assert result["purged_count"] == 1 and not Path(quarantined["dest_path"]).exists()
+
+
+def test_device_drift_does_not_excuse_a_different_inode(tmp_path):
+    state_db, house, temp, index, paths, ids = _fixture(tmp_path)
+    plan = quarantine_preview(state_db, temp_dir=temp, source_file_id=ids[0], keep_file_id=ids[1])
+    quarantined = apply_quarantine(
+        state_db, house_dir=house, temp_dir=temp, index_path=index,
+        source_file_id=ids[0], keep_file_id=ids[1],
+        confirm_count=1, confirm_plan_sha256=plan["plan_sha256"],
+    )
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with decision_store.transaction(conn):
+            conn.execute("UPDATE operations SET destination_dev = destination_dev + 1, "
+                         "destination_ino = destination_ino + 1 WHERE operation_id = ?",
+                         (quarantined["operation_id"],))
+    finally:
+        conn.close()
+    purge = purge_preview(state_db, operation_ids=[quarantined["operation_id"]])
+    assert not purge["apply_available"]
+
+
+def test_cli_purge_skips_a_quarantine_whose_file_was_restored(tmp_path, monkeypatch):
+    import datetime as real_datetime
+
+    import dedup_recover
+
+    state_db, house, temp, index, paths, ids = _fixture(tmp_path)
+    plan = quarantine_preview(state_db, temp_dir=temp, source_file_id=ids[0], keep_file_id=ids[1])
+    first = apply_quarantine(
+        state_db, house_dir=house, temp_dir=temp, index_path=index,
+        source_file_id=ids[0], keep_file_id=ids[1],
+        confirm_count=1, confirm_plan_sha256=plan["plan_sha256"],
+    )
+    restore = restore_preview(
+        state_db, house_dir=house, operation_id=first["operation_id"],
+        reference_file_id=ids[1], verdict="same_work_distinct_variant",
+    )
+    apply_restore(
+        state_db, house_dir=house, temp_dir=temp, index_path=index,
+        operation_id=first["operation_id"], reference_file_id=ids[1],
+        verdict="same_work_distinct_variant", note="", confirm_count=1,
+        confirm_plan_sha256=restore["plan_sha256"],
+    )
+
+    class Later(real_datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return real_datetime.datetime.now(tz) + real_datetime.timedelta(days=90)
+
+    monkeypatch.setattr(dedup_recover, "datetime", Later)
+    conn = decision_store.connect_state_db(state_db)
+    try:   # the same file sits in quarantine again (a later quarantine)
+        with decision_store.transaction(conn):
+            conn.execute("UPDATE files SET active = 0, source = 'quarantine', protected = 0 WHERE file_id = ?",
+                         (ids[0],))
+        candidates = [r["operation_id"] for r in dedup_recover._purge_candidates(conn, 30)]
+    finally:
+        conn.close()
+    assert first["operation_id"] not in candidates
+    # Control: without the restore child the same row would be a candidate.
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        rows = conn.execute(
+            "SELECT o.operation_id FROM operations o JOIN files f ON f.file_id = o.file_id "
+            "WHERE o.operation_id = ? AND f.active = 0 AND f.source = 'quarantine' AND f.protected = 0 "
+            "AND o.purged_at IS NULL", (first["operation_id"],)).fetchall()
+    finally:
+        conn.close()
+    assert rows
+
+
+
+def test_relationship_cancel_is_blocked_once_a_file_is_quarantined(tmp_path):
+    state_db, house, temp, index, paths, ids = _fixture(tmp_path)
+    result = _apply_relationship(state_db, house, temp, ids, verdict="distinct_work")
+    conn = decision_store.connect_state_db(state_db)
+    try:   # one side has left the house since the person decided
+        with decision_store.transaction(conn):
+            conn.execute("UPDATE files SET active = 0, source = 'quarantine' WHERE file_id = ?", (ids[0],))
+        with pytest.raises(RuntimeError, match="quarantined or retired"):
+            decision_store.cancel_decision(conn, result["decision_id"])
+        assert conn.execute("SELECT active FROM decisions WHERE decision_id = ?",
+                            (result["decision_id"],)).fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_a_queue_file_cannot_become_a_representative(tmp_path):
+    state_db, house, temp, index, paths, ids = _fixture(tmp_path)
+    _apply_relationship(state_db, house, temp, ids)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        variant_id = conn.execute("SELECT variant_id FROM files WHERE file_id = ?", (ids[0],)).fetchone()[0]
+        with decision_store.transaction(conn):
+            conn.execute("UPDATE files SET source = 'queue' WHERE file_id = ?", (ids[0],))
+        with pytest.raises(RuntimeError, match="active managed file"):
+            decision_store.replace_representative(conn, variant_id, ids[0])
+    finally:
+        conn.close()
+
+
+def test_purge_confirmation_binds_the_keep_that_proves_it_safe(tmp_path, monkeypatch):
+    import dedup_recover
+
+    state_db, house, temp, index, paths, ids = _fixture(tmp_path)
+    plan = quarantine_preview(state_db, temp_dir=temp, source_file_id=ids[0], keep_file_id=ids[1])
+    quarantined = apply_quarantine(
+        state_db, house_dir=house, temp_dir=temp, index_path=index,
+        source_file_id=ids[0], keep_file_id=ids[1],
+        confirm_count=1, confirm_plan_sha256=plan["plan_sha256"],
+    )
+    first = purge_preview(state_db, operation_ids=[quarantined["operation_id"]])
+    assert first["apply_available"] and first["items"][0]["evidence"]["sha256"]
+    other_keep = house / "다른 보관본.txt"
+    other_keep.write_text("다른 보관본", encoding="utf-8")
+    real = dedup_recover._validate_purge_candidate
+
+    def rebound(conn, row):     # the safety proof now rests on another file
+        quarantine, evidence, _keep = real(conn, row)
+        return quarantine, evidence, other_keep
+    monkeypatch.setattr(dedup_recover, "_validate_purge_candidate", rebound)
+    second = purge_preview(state_db, operation_ids=[quarantined["operation_id"]])
+    assert second["items"][0]["size"] == first["items"][0]["size"]
+    assert second["plan_sha256"] != first["plan_sha256"]
+
+
+def test_restore_refuses_a_dangling_link_or_a_registered_inactive_path(tmp_path):
+    import sqlite3
+
+    state_db, house, temp, index, paths, ids = _fixture(tmp_path)
+    plan = quarantine_preview(state_db, temp_dir=temp, source_file_id=ids[0], keep_file_id=ids[1])
+    quarantined = apply_quarantine(
+        state_db, house_dir=house, temp_dir=temp, index_path=index,
+        source_file_id=ids[0], keep_file_id=ids[1],
+        confirm_count=1, confirm_plan_sha256=plan["plan_sha256"],
+    )
+    folder = paths[0].parent
+    os.symlink(folder / "없는 대상.txt", folder / "링크 목적지.txt")
+    blocked = restore_preview(
+        state_db, house_dir=house, operation_id=quarantined["operation_id"],
+        reference_file_id=ids[1], verdict="same_work_distinct_variant",
+        destination_rel=str((folder / "링크 목적지.txt").relative_to(house)),
+    )
+    assert "original_destination_occupied" in blocked["blocked_reasons"]
+    # An inactive row still owns the free-looking path.
+    raw = sqlite3.connect(str(state_db))
+    try:
+        raw.execute("UPDATE files SET canonical_path = ? WHERE file_id = ?",
+                    (str(folder / "남은 기록.txt"), ids[1]))
+        raw.execute("UPDATE files SET active = 0 WHERE file_id = ?", (ids[1],))
+        raw.commit()
+    finally:
+        raw.close()
+    registered = restore_preview(
+        state_db, house_dir=house, operation_id=quarantined["operation_id"],
+        reference_file_id=None, verdict="same_work_distinct_variant",
+        destination_rel=str((folder / "남은 기록.txt").relative_to(house)),
+    )
+    assert "destination_path_registered" in registered["blocked_reasons"]
+
+
+def test_relationship_decides_on_an_already_open_auditor_review(tmp_path):
+    state_db, house, temp, index, paths, ids = _fixture(tmp_path)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        fps = [conn.execute("SELECT current_fingerprint_id FROM files WHERE file_id = ?", (f,)).fetchone()[0]
+               for f in ids]
+        with decision_store.transaction(conn):
+            review_id = conn.execute(
+                "INSERT INTO review_items(candidate_file_id, reference_file_id, left_fingerprint_id, "
+                "right_fingerprint_id, classification, evidence_json) VALUES (?,?,?,?, 'near_identical', '{}')",
+                (ids[0], ids[1], fps[0], fps[1])).lastrowid
+    finally:
+        conn.close()
+    result = _apply_relationship(state_db, house, temp, ids, verdict="distinct_work")
+    conn = decision_store.connect_state_db_readonly(state_db)
+    try:
+        assert conn.execute("SELECT state FROM review_items WHERE review_id = ?", (review_id,)).fetchone()[0] != "pending"
+        assert conn.execute("SELECT COUNT(*) FROM review_items WHERE state IN ('pending','deferred')").fetchone()[0] == 0
+        assert conn.execute("SELECT active FROM decisions WHERE decision_id = ?", (result["decision_id"],)).fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_quarantine_preview_counts_a_queue_member_of_the_variant(tmp_path):
+    state_db, house, temp, index, paths, ids = _fixture(tmp_path)
+    _apply_relationship(state_db, house, temp, ids)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        variant_id = conn.execute("SELECT variant_id FROM files WHERE file_id = ?", (ids[0],)).fetchone()[0]
+        with decision_store.transaction(conn):   # the variant's other copy now sits in a queue
+            conn.execute("DELETE FROM representatives WHERE file_id = ?", (ids[1],))
+            conn.execute("UPDATE files SET variant_id = ?, source = 'queue', protected = 0 WHERE file_id = ?",
+                         (variant_id, ids[1]))
+    finally:
+        conn.close()
+    plan = quarantine_preview(state_db, temp_dir=temp, source_file_id=ids[0])
+    assert not plan["apply_available"]
+    assert "variant_has_no_managed_replacement" in plan["blocked_reasons"]

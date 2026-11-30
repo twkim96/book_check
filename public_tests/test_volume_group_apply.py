@@ -711,3 +711,65 @@ def test_volume_apply_rejects_stale_confirmation(tmp_path):
             confirm_count=plan["item_count"],
             confirm_plan_sha256="stale",
         )
+
+
+def test_an_emptied_managed_work_folder_is_not_removed(tmp_path):
+    import sqlite3
+
+    from volume_group_mutations import remove_empty_source_folders
+
+    house = tmp_path / "house"
+    folder = house / "ㄱ" / "관리 작품"
+    folder.mkdir(parents=True)
+    state_db = tmp_path / "state.sqlite3"
+    decision_store.initialize_state_db(state_db).close()
+    raw = sqlite3.connect(str(state_db))
+    try:
+        work = raw.execute("INSERT INTO works(display_title) VALUES ('관리 작품')").lastrowid
+        raw.execute("INSERT INTO work_folders(work_bucket_id, canonical_path, role, state) "
+                    "VALUES (?, ?, 'primary', 'active')", (work, decision_store.canonicalize_path(folder)))
+        raw.commit()
+    finally:
+        raw.close()
+    removed = remove_empty_source_folders(
+        [str(folder / "옮겨진 1권.txt")], house_root=house, destination_root=house / "ㄱ" / "묶음",
+        state_db=state_db)
+    assert removed == [] and folder.is_dir()
+    assert remove_empty_source_folders(
+        [str(folder / "옮겨진 1권.txt")], house_root=house, destination_root=house / "ㄱ" / "묶음") == [str(folder.resolve())]
+
+
+def test_a_registered_destination_stops_the_merge_before_any_move(tmp_path):
+    import sqlite3
+    import uuid
+
+    import pytest
+
+    state_db, house, temp, _ = _fixture(
+        tmp_path, ["ㅂ/선검사 연대기 1권.txt", "ㅂ/선검사 연대기 2권.txt"])
+    case = _case(state_db, house)
+    plan = preview_volume_group(
+        state_db, house_dir=house, case_id=case["case_id"],
+        source_revision=case["source_revision"], target_folder_name="선검사 연대기")
+    raw = sqlite3.connect(str(state_db))
+    try:   # an inactive row still owns the second volume's destination path
+        raw.execute(
+            "INSERT INTO files(file_id, canonical_path, source, size, mtime_ns, assignment_state, active) "
+            "VALUES (?, ?, 'quarantine', 1, 1, 'unassigned', 0)",
+            (str(uuid.uuid4()), str((house / "ㅅ" / "선검사 연대기" / "선검사 연대기 2권.txt").resolve())))
+        raw.commit()
+    finally:
+        raw.close()
+    with pytest.raises((FileExistsError, RuntimeError)):
+        apply_volume_plan(
+            state_db, house_dir=house, temp_dir=temp, case_id=case["case_id"],
+            source_revision=case["source_revision"], selected_file_ids=plan["selected_file_ids"],
+            target_folder_name="선검사 연대기", confirm_count=plan["item_count"],
+            confirm_plan_sha256=plan["plan_sha256"])
+    assert (house / "ㅂ" / "선검사 연대기 1권.txt").is_file(), "no volume moved"
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM operations WHERE state IN ('planned','fs_done','db_done')").fetchone()[0] == 0
+    finally:
+        conn.close()

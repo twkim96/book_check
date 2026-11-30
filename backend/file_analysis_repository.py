@@ -266,6 +266,7 @@ def sync_contextual_bare_volume_metadata(
     )
     from normalizer import NORMALIZER_VERSION, normalize_nfc
 
+    hints_given = managed_core_hints is not None
     analysis_builder = _build_file_analysis or build_file_analysis
     analysis_upserter = _upsert_file_analysis or upsert_file_analysis
     targets = {str(source) for source in target_sources}
@@ -406,7 +407,10 @@ def sync_contextual_bare_volume_metadata(
             "coordinates": baseline_coordinates,
             "assignment_state": row["assignment_state"],
             "current_core_title": (
-                managed_core_hints.get(str(row["file_id"]))
+                (managed_core_hints.get(str(row["file_id"])) if hints_given
+                 # No hints (Folderling): the stored analysis core of a
+                 # managed file is still evidence, not "unknown".
+                 else row["analysis_core_title"])
                 if row["assignment_state"] == "managed"
                 else row["analysis_core_title"]
             ),
@@ -1075,6 +1079,25 @@ def reconcile_file_metadata(
     row = conn.execute(
         "SELECT * FROM files WHERE canonical_path = ?", (canonical_path,)
     ).fetchone()
+    pending_destination = row is not None and not row["active"] and conn.execute(
+        "SELECT 1 FROM operations WHERE dest_path = ? AND state IN ('planned', 'fs_done', 'db_done') LIMIT 1",
+        (canonical_path,),
+    ).fetchone() is not None
+    if row is not None and not row["active"] and not pending_destination:
+        # (With an unfinished operation copying here, recovery settles the
+        # collision: _complete_legacy_title_path_house_ingest.)
+        # An inactive row (quarantined, purged, deleted from a queue) still
+        # names this path. A file found here now is a different file: it gets
+        # a fresh identity, and the old row (its decisions, protection and
+        # quarantine history) moves to its retired slot instead of being
+        # revived under the new bytes.
+        from state_repository import retired_canonical_path
+
+        conn.execute(
+            "UPDATE files SET canonical_path = ? WHERE file_id = ? AND active = 0",
+            (retired_canonical_path(conn, row["file_id"], canonical_path), row["file_id"]),
+        )
+        row = None
     if row is None:
         file_id = str(uuid.uuid4())
         assignment_state = "legacy_unresolved" if legacy_marker else "unassigned"

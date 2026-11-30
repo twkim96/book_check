@@ -154,8 +154,16 @@ def _top_level_json_value(prefix: str, key: str):
 def _dedup_summary_from_json_prefix(path: Path) -> str:
     with path.open("r", encoding="utf-8", errors="strict") as stream:
         prefix = stream.read(SUMMARY_READ_BYTES)
-    payload_kind = _top_level_json_value(prefix, "kind")
-    summary = _top_level_json_value(prefix, "summary")
+    try:
+        payload_kind = _top_level_json_value(prefix, "kind")
+        summary = _top_level_json_value(prefix, "summary")
+    except (ValueError, json.JSONDecodeError):
+        payload_kind = summary = None
+    if payload_kind is None or summary is None:
+        # Older reports were written with sorted keys: large record arrays
+        # precede kind/summary. Read the whole (size-capped) file instead.
+        payload = _read_structured(path)
+        payload_kind, summary = payload.get("kind"), payload.get("summary")
     if payload_kind != "folderling_dedup" or not isinstance(summary, dict):
         raise ValueError("Folderling dedup 구조화 보고서가 아닙니다")
     return dedup_report_summary_line({

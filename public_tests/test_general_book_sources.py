@@ -107,16 +107,23 @@ def test_mismatched_isbn_falls_back_to_title():
         if 'Product/Search' in url:
             return '검색 결과가 없습니다'
         return detail('aladin', '1', '9781234567897')
-    result = books.lookup_books('제목', '작가', '9780000000000', fetch_text=fetch)
-    assert queries == ['9780000000000', '제목 작가']
+    result = books.lookup_books('제목', '작가', '9780000000002', fetch_text=fetch)
+    assert queries == ['9780000000002', '제목 작가']
     assert result[0]['isbn'] == '9781234567897'
 
 
 def test_empty_isbn_does_not_hide_failed_title_search():
     def fetch(url):
         query = parse_qs(urlsplit(url).query)
-        if '9780000000000' in (query.get('SearchWord') or query.get('query') or []):
+        if '9780000000002' in (query.get('SearchWord') or query.get('query') or []):
             return '검색 결과가 없습니다'
         return '<html>blocked</html>'
     with pytest.raises(books.SourceError):
-        books.lookup_books('제목', None, '9780000000000', fetch_text=fetch)
+        books.lookup_books('제목', None, '9780000000002', fetch_text=fetch)
+
+
+def test_isbn_requires_a_valid_checksum_and_normalizes_isbn10():
+    assert books._isbn('9781234567897') == '9781234567897'
+    assert books._isbn('9781234567890') is None          # wrong check digit
+    assert books._isbn('1234567890123') is None          # not a 978/979 prefix
+    assert books._isbn('ISBN 89-7059-001-3') == '9788970590011'

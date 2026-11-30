@@ -142,3 +142,26 @@ def test_batch_recovers_adb_or_preserves_retryable_checkpoint(tmp_path, monkeypa
         assert first["error_detail"].startswith("wait-for-device: timeout")
         assert len(records) == 1
         assert collect.needs_collection(first, retry_unresolved=False)
+
+
+def test_truncated_screen_dumps_are_retryable_and_app_ids_are_checked(monkeypatch):
+    phone = collect.Phone("adb", "serial")
+    calls = []
+
+    def fake_run(*arguments, timeout=12):
+        calls.append(arguments)
+        if arguments[:3] == ("shell", "uiautomator", "dump"):
+            return f"dumped to {phone.dump_path}"
+        if arguments[0] == "exec-out":
+            return "<hierarchy><node"   # truncated XML
+        return "Status: ok"
+
+    monkeypatch.setattr(phone, "run", fake_run)
+    with pytest.raises(collect.CollectionError) as caught:
+        phone.tree()
+    assert caught.value.status == "app_screen_unavailable"
+
+    calls.clear()
+    with pytest.raises(collect.CollectionError, match="invalid_content_id"):
+        phone.open_work("1;reboot")
+    assert calls == []

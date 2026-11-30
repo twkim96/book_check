@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import traceback
 import uuid
@@ -36,6 +37,13 @@ class JobNeedsReview(RuntimeError):
         super().__init__(message)
 
 
+def _best_effort(write, *args) -> None:
+    try:
+        write(*args)
+    except Exception:  # noqa: BLE001 - diagnostics must not block the state write
+        pass
+
+
 class JobStore:
     def __init__(self, root: Path):
         self.root = Path(root).expanduser().resolve()
@@ -56,10 +64,13 @@ class JobStore:
         value = dict(record)
         path = self._path(str(value["job_id"]))
         temporary = path.with_suffix(".json.tmp")
-        temporary.write_text(
-            json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
+        # default=str: a result value that is not JSON-native must not make the
+        # terminal state write fail (the job would stay "running").
+        text = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True, default=str)
+        with open(temporary, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
         temporary.replace(path)
         return value
 
@@ -150,7 +161,7 @@ class JobStore:
         if not path.is_file():
             return []
         values = []
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
                 value = json.loads(line)
             except json.JSONDecodeError:
@@ -232,6 +243,7 @@ class JobRunner:
         self.handlers: dict[str, Callable] = {}
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="library-job")
         self._start_lock = threading.RLock()
+        self._shutting_down = threading.Event()
 
     def register(self, job_type: str, handler: Callable) -> None:
         if job_type in self.handlers:
@@ -328,6 +340,11 @@ class JobRunner:
             return self._decorate(self.store.get(job_id))
 
     def _run(self, job_id: str) -> None:
+        if self._shutting_down.is_set():
+            # Stopping server: a queued job stays queued (the next start marks
+            # it interrupted) instead of running after the HTTP server, WAL
+            # monitor and read keeper are gone.
+            return
         record = self.store.get(job_id)
         handler = self.handlers[record["job_type"]]
 
@@ -381,8 +398,8 @@ class JobRunner:
             )
             self.store.append_log(job_id, f"job {terminal_state}")
         except JobNeedsReview as exc:
-            self.store.append_log(job_id, f"job needs review: {exc}")
-            self.store.append_event(job_id, {
+            _best_effort(self.store.append_log, job_id, f"job needs review: {exc}")
+            _best_effort(self.store.append_event, job_id, {
                 "phase": "job_needs_review",
                 "status": "needs_review",
                 "error_code": "reconfirmation_required",
@@ -401,8 +418,10 @@ class JobRunner:
                 },
             )
         except Exception as exc:  # noqa: BLE001 - persisted boundary
-            self.store.append_log(job_id, traceback.format_exc())
-            self.store.append_event(job_id, {
+            # Log/event writes are best effort here: the terminal state below
+            # must be recorded even when the log itself cannot be written.
+            _best_effort(self.store.append_log, job_id, traceback.format_exc())
+            _best_effort(self.store.append_event, job_id, {
                 "phase": "job_failed",
                 "status": "failed",
                 "error_code": type(exc).__name__,
@@ -429,5 +448,7 @@ class JobRunner:
             self._decorate(record, active_in_order=active) for record in records
         ]
 
-    def shutdown(self) -> None:
-        self.executor.shutdown(wait=False)
+    def shutdown(self, *, wait: bool = False) -> None:
+        """Stop starting jobs; with ``wait`` let only the running one finish."""
+        self._shutting_down.set()
+        self.executor.shutdown(wait=wait, cancel_futures=True)

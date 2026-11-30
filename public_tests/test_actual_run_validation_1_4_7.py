@@ -248,3 +248,23 @@ def test_state_integrity_receipt_requires_unchanged_main_and_wal_storage(tmp_pat
     assert not decision_store.state_integrity_receipt_is_current(
         receipt, state_db, run_id="run-1"
     )
+
+
+def test_activation_failure_before_claim_releases_the_one_time_approval(tmp_path):
+    import pytest
+
+    state_db, house, temp, backup, run_id, _receipt = _approved_run(tmp_path)
+    other_temp = tmp_path / "other-temp"
+    other_temp.mkdir()
+    with pytest.raises(RuntimeError, match="roots do not match"):
+        decision_store.prepare_actual_run(state_db, house, other_temp)
+
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        assert conn.execute(
+            "SELECT state FROM actual_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()[0] == "cancelled"
+        # A new approval is possible without a restart or operator disable.
+        decision_store.issue_actual_run_token(conn, str(backup), house_dir=house, temp_dir=temp)
+    finally:
+        conn.close()

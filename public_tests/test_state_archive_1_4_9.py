@@ -578,3 +578,39 @@ def test_archive_intent_is_self_describing(tmp_path):
     assert intent["kind"] == "state_backup_archive_intent"
     assert intent["plan_sha256"] == plan["plan_sha256"]
     assert intent["eligible_count"] == plan["eligible_count"]
+
+
+
+def test_archive_plan_waits_for_an_active_migration_gate(tmp_path):
+    state_db, backups = _state_with_backups(tmp_path, count=4)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        conn.execute("INSERT INTO settings(key, value) VALUES ('quarantine_pipeline_migration_gate', 'active')")
+        conn.commit()
+    finally:
+        conn.close()
+    plan = state_archive.build_backup_archive_plan(state_db, keep_latest_unreferenced=0)
+    assert any(b.startswith("migration_gate:") for b in plan["blockers"])
+
+
+def test_an_interrupted_backup_leaves_no_trusted_name(tmp_path, monkeypatch):
+    state_db = tmp_path / ".state" / "dedup.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    target = state_db.parent / "backups" / "before-interrupted.sqlite3"
+    try:
+        def interrupt(*_args, **_kwargs):
+            raise KeyboardInterrupt
+        monkeypatch.setattr(decision_store.os, "link", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            decision_store.backup_state_db(conn, target)
+        monkeypatch.undo()
+        assert sorted(p.name for p in target.parent.iterdir()) == []
+        made = decision_store.backup_state_db(conn, target)
+        assert made == target and [p.name for p in target.parent.iterdir()] == [target.name]
+        copy = decision_store.connect_state_db_readonly(target)
+        try:   # one self-contained file, not a WAL-mode copy
+            assert copy.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        finally:
+            copy.close()
+    finally:
+        conn.close()

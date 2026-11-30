@@ -167,6 +167,13 @@ def _purge_candidates(conn, older_than_days):
         WHERE o.action IN ('exact_quarantine', 'human_quarantine', 'user_quarantine')
           AND o.state = 'committed'
           AND o.purged_at IS NULL AND f.active = 0 AND f.source = 'quarantine'
+          -- A restored (and possibly re-quarantined) file belongs to its
+          -- latest quarantine, not to this one.
+          AND NOT EXISTS (
+              SELECT 1 FROM operations AS c
+              WHERE c.parent_operation_id = o.operation_id AND c.state = 'committed'
+                AND c.action IN ('user_quarantine_restore', 'quarantine_purge')
+          )
         ORDER BY o.operation_id
         """
     ).fetchall()
@@ -181,7 +188,7 @@ def _purge_candidates(conn, older_than_days):
 
 
 def _validate_purge_candidate(conn, row):
-    from mutation_io import FileEvidence, evidence_matches, inspect_regular_file
+    from mutation_io import inspect_regular_file
     quarantine = Path(row["quarantine_path"])
     if quarantine.is_symlink() or not quarantine.is_file():
         raise RuntimeError(f"quarantine path is not a regular file: {quarantine}")
@@ -192,9 +199,10 @@ def _validate_purge_candidate(conn, row):
     )
     if any(value is None for value in parent_values):
         raise RuntimeError("legacy quarantine has no owned destination evidence")
-    parent_evidence = FileEvidence(*parent_values)
-    parent_identity_matches = evidence_matches(
-        quarantine_evidence, parent_evidence
+    # Custody (journal copy, rolled-back restore copy, or device-only drift);
+    # callers journal and unlink against the fresh evidence returned below.
+    parent_identity_matches = decision_store.quarantine_custody_matches(
+        conn, row["operation_id"], quarantine_evidence
     )
 
     quarantined_fp = conn.execute(
@@ -324,7 +332,7 @@ def _validate_purge_candidate(conn, row):
             (row["keep_file_id"],),
         ).fetchone()
         if current_exact_copy(keep):
-            return quarantine, parent_evidence, Path(keep["canonical_path"])
+            return quarantine, quarantine_evidence, Path(keep["canonical_path"])
 
         # The original keep can itself be superseded later.  Follow only a
         # current raw-SHA fingerprint to another active house copy, then hash
@@ -350,7 +358,7 @@ def _validate_purge_candidate(conn, row):
         if replacement is not None:
             return (
                 quarantine,
-                parent_evidence,
+                quarantine_evidence,
                 Path(replacement["canonical_path"]),
             )
         raise RuntimeError("purge exact house byte copy is missing or stale")
@@ -404,8 +412,8 @@ def _validate_purge_candidate(conn, row):
                     raise RuntimeError(
                         "user purge keep content changed after quarantine"
                     )
-            return quarantine, parent_evidence, Path(keep["canonical_path"])
-        return quarantine, parent_evidence, None
+            return quarantine, quarantine_evidence, Path(keep["canonical_path"])
+        return quarantine, quarantine_evidence, None
 
     if quarantined_fp is None or not quarantined_fp["raw_sha256"]:
         raise RuntimeError("purge quarantined fingerprint evidence is stale")
@@ -432,8 +440,18 @@ def _validate_purge_candidate(conn, row):
     keep_path = Path(keep["canonical_path"])
     if keep_path.is_symlink() or not keep_path.is_file():
         raise RuntimeError(f"purge keep path is not a regular file: {keep_path}")
-    keep_stat = keep_path.stat()
-    if keep_stat.st_size != keep["size"] or keep_stat.st_mtime_ns != keep["mtime_ns"]:
+    # No-follow descriptor read: parent symlinks, extra links and a swapped
+    # inode with the same size/mtime are all rejected.
+    keep_evidence = inspect_regular_file(keep_path)
+    keep_identity = conn.execute(
+        "SELECT dev, ino FROM files WHERE file_id = ?", (row["keep_file_id"],)
+    ).fetchone()
+    if (
+        (keep_evidence.size, keep_evidence.mtime_ns) != (keep["size"], keep["mtime_ns"])
+        or (keep_identity["dev"] is not None
+            and (keep_evidence.dev, keep_evidence.ino) != (keep_identity["dev"], keep_identity["ino"]))
+        or (keep["raw_sha256"] and keep_evidence.sha256 != keep["raw_sha256"])
+    ):
         raise RuntimeError(f"purge keep snapshot is stale: {keep_path}")
 
     if row["action"] == "human_quarantine":
@@ -456,11 +474,10 @@ def _validate_purge_candidate(conn, row):
         ).fetchone()
         if decision is None:
             raise RuntimeError("human quarantine decision is no longer active")
-        return quarantine, parent_evidence, keep_path
+        return quarantine, quarantine_evidence, keep_path
 
     if quarantined_fp is None or not quarantined_fp["raw_sha256"] or not keep["raw_sha256"]:
         raise RuntimeError("purge raw fingerprint evidence is missing")
-    keep_evidence = inspect_regular_file(keep_path)
     quarantine_hash = quarantine_evidence.sha256
     keep_hash = keep_evidence.sha256
     if (
@@ -469,7 +486,7 @@ def _validate_purge_candidate(conn, row):
         or keep_hash != keep["raw_sha256"]
     ):
         raise RuntimeError("purge byte identity revalidation failed")
-    return quarantine, parent_evidence, keep_path
+    return quarantine, quarantine_evidence, keep_path
 
 
 def _execute_purge(conn, older_than_days):
@@ -522,6 +539,19 @@ def _execute_purge(conn, older_than_days):
     return purged
 
 
+def _group_lock(conn, group_id):
+    from mutation_io import mutation_lock_for_roots
+
+    run = conn.execute(
+        "SELECT r.house_root, r.temp_root FROM operation_groups g "
+        "JOIN actual_runs r ON r.run_id = g.run_id WHERE g.group_id = ?",
+        (group_id,),
+    ).fetchone()
+    if run is None:
+        raise RuntimeError(f"operation group {group_id} has no actual run roots")
+    return mutation_lock_for_roots(run[0], run[1], f"recovery-group:{group_id}")
+
+
 def run(args):
     conn = decision_store.connect_state_db(args.state_db)
     try:
@@ -563,15 +593,28 @@ def run(args):
                     "operation_ids": operation_ids,
                 })
                 return 0
-            from library_organize import recover_operation_group
-            group_outcomes = {
-                group_id: recover_operation_group(conn, group_id)
-                for group_id in group_ids
-            }
+            from library_organize import CONTAINER_GROUP_ACTIONS, recover_operation_group
+            actions = dict(conn.execute("SELECT group_id, action FROM operation_groups").fetchall())
+            # Groups that own their items first; then standalone operations
+            # (re-read, a group may have finished some); container groups last
+            # so they close from their recovered children. Every group runs
+            # under its run's roots lock, like any managed writer.
+            group_outcomes = {}
+            for group_id in [g for g in group_ids if actions.get(g) not in CONTAINER_GROUP_ACTIONS]:
+                with _group_lock(conn, group_id):
+                    group_outcomes[group_id] = recover_operation_group(conn, group_id)
+            if args.operation_id is None and args.group_id is None:
+                operation_ids = [row[0] for row in conn.execute(
+                    "SELECT operation_id FROM operations WHERE state IN ('planned', 'fs_done', 'db_done') "
+                    "AND action != 'managed_folder_relocate_item' ORDER BY operation_id"
+                )]
             outcomes = {
                 operation_id: decision_store.recover_interrupted_operation(conn, operation_id)
                 for operation_id in operation_ids
             }
+            for group_id in [g for g in group_ids if actions.get(g) in CONTAINER_GROUP_ACTIONS]:
+                with _group_lock(conn, group_id):
+                    group_outcomes[group_id] = recover_operation_group(conn, group_id)
             _json({
                 "dry_run": False,
                 "operation_group_outcomes": group_outcomes,
@@ -591,6 +634,10 @@ def run(args):
                 return 0
             from mutation_io import mutation_lock_for_roots
             with mutation_lock_for_roots(args.house, args.temp, "enable-actual-run"):
+                # Re-check under the lock: a writer may have run since.
+                issues = decision_store.doctor_issues(conn)
+                if issues:
+                    raise RuntimeError(f"doctor issues must be zero before enable: {len(issues)}")
                 backup = decision_store.backup_state_db(conn, args.backup)
                 run_id = decision_store.issue_actual_run_token(
                     conn, str(backup), house_dir=args.house, temp_dir=args.temp
@@ -647,7 +694,7 @@ def run(args):
             with mutation_lock(conn, "ack-missing-review"):
                 decision_store.backup_state_db(conn, backup_path)
                 acknowledged = _ack_missing_reviews(conn)
-            remaining = decision_store.doctor_issues(conn)
+                remaining = decision_store.doctor_issues(conn)
             if remaining:
                 raise RuntimeError(
                     f"doctor failed after acknowledgement: {remaining[0]['kind']}"

@@ -23,7 +23,11 @@
 
 같은 core의 명시적 형제 권·서로 떨어진 분할 회차, 보호 파일, 서로 다른 managed work/variant, 하나의 입력과 여러 managed 대표의 동시 일치는 자동 처리하지 않는다. 좌표 없는 합본을 끼워 서로 다른 형제 권을 한 동일성 component로 연결하는 것도 pairwise 검사로 막는다. temp-only 집합은 [입고 뒤 exact 처리 조건](intake.md#대상과-충돌)을 따른다.
 
-작가 누락은 정상 입력이다. 포함·순서형 판본 추론은 양쪽 작가가 모두 명시되고 충돌할 때만 차단한다. 시각이 더 새롭거나 파일이 더 크다는 이유만으로 keep을 결정하지 않는다.
+사람 판단은 모든 자동 격리 경계(exact·strong·포함·순서형)에서 다시 확인한다(`dedup_mutations.human_veto_reason`). 활성 `distinct_work`·`same_work_distinct_variant` decision(파일 쌍 또는 대표 variant)과, 같은 raw bytes에 대한 `user_selected_restore`(두 사본 모두 보존)가 있으면 자동 격리하지 않고 review에 남긴다. 실행기는 이 쌍을 건너뛰며 run 전체를 중단하지 않는다.
+
+strong(`text_equivalent`·`epub_equivalent`) 관계는 auditor의 pairwise·component 검사(형제 권·분할 회차, 보호/대표 여러 개, `legacy_unresolved`)를 통과한 group 경로로만 자동 처분한다. 차단된 관계는 `blocked_strong_relations` 보고에만 남는다. 실행 직전에도 같은 형식, 같은 managed variant, keep이 `legacy_unresolved`가 아님, 좌표 호환을 다시 확인한다. 정규화 SHA가 같은 TXT는 좌표 관계가 있어도 `text_equivalent`로 유지한다(순서형 경로로 바꾸지 않는다). 순서형·포함 판정에서 여러 managed 대표와 동시에 맞는 입력도 자동 처리하지 않는다.
+
+작가 누락은 정상 입력이다. 포함·순서형 판본 추론은 양쪽 작가가 모두 명시되고 충돌할 때만 차단한다(near-identical 큐 재검증 포함). 시각이 더 새롭거나 파일이 더 크다는 이유만으로 keep을 결정하지 않는다.
 
 strict decode가 실패한 가벼운 legacy TXT는 제한된 lossless fallback을 사용할 수 있다. 원래 잘못된 byte를 surrogate escape 등으로 보존하고 별도 digest domain을 사용하므로 깨진 byte를 대체·삭제해 정상 Unicode와 같게 만들지 않는다. 손상·control 비율과 크기 한도를 통과한 전체 lossless equality만 강한 증거로 쓰며 fuzzy 비교에 넣지 않는다. 한도·BOM/encoding 처리는 `text_preview.py`가 기준이다.
 
@@ -45,6 +49,8 @@ strict decode가 실패한 가벼운 legacy TXT는 제한된 lossless fallback�
 줄 비교가 불충분하거나 그래프 한도를 넘은 경우만 `bounded_character_v1` 보완을 사용한다. 양쪽 최소 100,000자, 길이 차이 0.1% 이하, 양쪽에서 고유한 동일 줄 anchor가 본문 절반 이상이면서 최소 100,000자여야 한다. LIS로 anchor 순서를 잡고 작은 불일치 구간만 문자 비교한다. 양방향 99.9% 이상, 한 불일치 최대 256자와 구간·줄 수·누적 계산 예산을 모두 통과해야 한다. 구두점·깨진 문자·내부 BOM을 제거해 같게 만들지 않으며 미해결 구간은 통과시키지 않는다.
 
 수치는 `backend/text_preview.py`가 기준이다. auditor와 실제 이동 직전 pinned descriptor가 같은 helper를 사용한다. 결과에는 normalized SHA, 일치량·최대 불일치·좌표 모드, ingest/quarantine operation ID와 `ordered_body_duplicates` 경로를 남긴다. 외전 범위가 재배치된 `side_aggregate_equivalent`, 화·권 교차인 `cross_unit_edition`, 좌표가 불명확한 관계는 본문이 높게 일치해도 자동 격리·warning 이동을 하지 않고 원래 경로와 report에 남긴다. 95% 미만의 동일 좌표 후보는 본문을 자동 폐기하지 않고 warning 검토 큐로 보낼 수 있다.
+
+좌표 관계는 다음을 동일·포함으로 보지 않는다: 서로 다른 `부`(1부 vs 2부), 외전 단독 파일과 본편 범위, 좁은 쪽에만 있는 외전 범위(겹치지 않는 외전 포함), 화 단위 1-N이 아닌 상대와의 시즌 합계, 모호한 선언 범위의 시즌 합계(`dedup_episode_relation.py`).
 
 권·회차 재검증은 auditor·입고 계획과 동일하게 `normalize_filename`을 적용한 현재 파일명으로 수행한다. 예를 들어 원본의 `1_11권` 표기가 계획에서 `1 11권`으로 해석됐어도 동일한 정규화 결과로 비교한다. 원본 파일 경로·identity·SHA·본문 검증은 그대로 유지하며, 이 정규화로 서로 다른 권이나 모호한 범위를 동일하다고 가정하지 않는다.
 
@@ -77,7 +83,9 @@ spine text 보완은 같은 core·선언 좌표와 명시 작가 호환, 공백 
 
 - 현재 pair에 더 강한 증거가 생기면 기존 open review ID·state를 가능한 한 보존해 classification/evidence를 갱신한다.
 - writable auditor는 inactive/stale fingerprint, 명확히 다른 EPUB 문맥, 다른 core의 decode 실패, 같은 unordered pair의 약한 중복 review만 provenance를 남겨 supersede한다.
-- 방문하지 않은 현재 review는 `coverage_limited=true`에서도 닫지 않는다. 실제 queue path가 있는 review는 파일 처분 없이 자동 종료하지 않는다.
+- 방문하지 않은 현재 review는 `coverage_limited=true`에서도 닫지 않는다. 실제 queue path가 있는 review는 파일 처분 없이 자동 종료하지 않는다(auditor의 supersede는 `unqueued_only`).
+- review 갱신은 auditor 출력만 바꾸고 review 단위 기록(`ai_review_assessment`)은 보존한다. 순서형 격리의 `copy_selection_revalidated` 기록도 격리 직후의 현재 행에 합친다.
+- 약한 `metadata_only` EPUB 억제는 같은 종류의 서로소 좌표(다른 권·다른 부·겹치지 않는 범위)만 쓴다. 합본과 그 권, 범위와 그 구성원, 본편과 권, `외전 포함`, 세 자리 숫자 이름, `(본편+외전)`은 검토로 남긴다.
 - strong component를 먼저 최종 대표로 축약한 뒤 weak relation endpoint를 다시 연결하고 원 review/pair와 최종 pair를 기록한다.
 - `queueable` house cleanup은 현재 strong을 최종 quarantine할 수 있다. `all-pending`은 사람 inbox 확장 scope이며 strong도 `house_human_review`로만 보낸다. 두 scope의 좌표·variant·보호 경계는 같다.
 - queue 내부 raw-exact는 정확히 두 사본이고 외부 관계가 보존본에 모두 중복될 때만 하나를 격리한다. 비대칭·stale 관계는 남긴다.
@@ -93,6 +101,13 @@ spine text 보완은 같은 core·선언 좌표와 명시 작가 호환, 공백 
 - 동일한 ordered-line 정렬에서 양방향 95% 증거, NFC·공백 정규화 문자 위치, 내부 차이·말미 추가 후보, 회차 표지 수와 반복/작업자 UI 분량을 계산한다. 이 위치를 원문 삽입 좌표로 사용하지 않는다.
 - 큰 차이는 전체 구간을 양쪽 전체 본문에서 검색해 반복·재배치와 구별한다. 첫 탐침 일치나 미일치만으로 판단하지 않는다. 회차·후기·에필로그라는 이름만으로 본문을 버리지 않는다.
 - 큰 한쪽 차이와 충분한 고유 공통 앞뒤 문맥을 확인했을 때, 반대쪽 추가분이 정확 반복·한정된 UI 구조뿐이면 실제 구간을 가진 사본을 우선할 수 있다. 더 짧은 사본을 남겨도 이동 방향의 기존 95% 증명은 요구한다. 선언 범위와 충돌하면 자동 교체하지 않는다.
+- 버릴 쪽에만 있는 고유 본문(2,048자 이상 또는 회차 하나: 말미 추가·중간 누락 후보·개정·남은 사본 없는 자기 반복)이 있으면 분류·좌표 모드와 관계없이 자동 격리하지 않는다(`copy_selection.UNIQUE_MATERIAL_KINDS`). 2단계 자동 정리도 같은 근거가 기록된 격리본을 `discard_unique_material`로 AI에 보낸다.
+- 동일성 기준 미만이라 사본 선택이 진단(`copy_selection_diagnostic`)으로만 남은 쌍도, AI·합본 검토를 요구하거나 house 사본을 선호하면 house 사본을 warning으로 보내지 않는다. 이때는 신규 사본을 warning 검토 큐로 보낸다. 포함 업그레이드 방향 계산도 같은 진단을 존중한다.
+- 접두가 다른 포함 업그레이드도 짧은 쪽의 고유 본문을 막고, 이동 직전 사본 선택을 review의 `copy_selection_revalidated`와 격리 commit 근거로 남긴다. 좌표 재검증은 `normalize_filename`을 적용한 이름으로 한다.
+- 같은 쌍의 열린 review가 여럿이면 `exact_bytes`·`manual_review`가 자동 관계보다 우선하고, 목록에 없는 분류도 `metadata_only` 같은 약한 진단에 밀리지 않는다.
+- house 파일을 검토 큐로 옮기는 `house_review_move`는 대표·관리 판본 파일을 거부한다. 순서형 격리의 commit 근거는 실행 직전 고정한 역방향 본문 증명을 역방향 coverage로 남긴다.
+- 본문 읽기(`analyze_text_file`·`read_text_edges`)와 temp 스캔은 symlink를 따라가지 않으며, index의 절대경로·`..` 항목은 house 밖으로 나가지 않는다.
+- 반복·재배치 검색은 구분선과 회차 표지를 뺀 본문끼리 비교한다. 반복 블록 안의 구분선 한 줄이 반복을 고유 본문으로 바꾸지 않는다.
 - 중간 누락 후보와 반대편의 후속 내용이 함께 있거나 양쪽에 중요한 비반복 차이가 있으면 두 원본을 원래 위치에 유지하고 AI 검토로 남긴다. 작은 고유 문장이나 일부 수정은 기존 기준으로 처리하며 100% 원문 일치 규칙을 추가하지 않는다.
 - 비교 그래프·전체 문자·검색량 한도는 `text_preview.py`와 `copy_selection.py`가 기준이다. 선택 근거를 충분히 비교하지 못한 결과는 `coverage_limited`로 기록한다. 기존 엄격한 문자 보완 증거는 유지한다.
 - auditor뿐 아니라 `apply_ordered_body_quarantine`과 접두 동일이 아닌 `apply_contained_upgrade`가 이동 직전 pinned descriptor에서 같은 선택 근거를 다시 확인한다. 선택 이유·양쪽 raw SHA·파일 ID·입고/격리 operation 계보는 review evidence와 실행 결과에 기록하며 사람 decision을 만들지 않는다.
@@ -100,6 +115,8 @@ spine text 보완은 같은 core·선언 좌표와 명시 작가 호환, 공백 
 ### 제목 독립 후보 회수와 캐시
 
 `content_recall.py`는 정상 strict TXT를 원래 읽는 streaming pass에서 내용에 따라 정해지는 64자 창의 작은 SHA 스케치를 만든다. 희귀한 서로 다른 signature가 3개 이상이고 양쪽 본문에서 충분히 떨어져 있어야 추가 후보가 된다. 많은 문서에 나타나는 공통 signature, 초반에만 몰린 일치는 제외한다. 이 후보는 동일성 증거·alias·격리 승인과 구별하며, 기존 제목/좌표 계약을 통과하지 못한 약한 쌍은 원본을 유지하는 검토 결과로만 남긴다.
+
+제목 사유 없이 스케치로만 생긴 후보에만 `title_independent_candidate_only`를 붙인다. 본문이 `different`·`boilerplate_only`로 증명됐거나 명시 형제 권이면 검토로 승격하지 않는다. 순서형 비교가 그래프 한도·읽기 실패로 끝나면 검사 완료로 기록하지 않아 다음 실행이 다시 시도한다.
 
 새 fingerprint의 선택적 metadata에 스케치를 보관하되 기존 fingerprint를 다시 쓰거나 전체 정규화·인코딩 정책을 바꾸지 않는다. 새 pair 정책 버전으로 기존 쌍 판정만 무효화한다. 과거 지문에 스케치가 없으면 누락 수를 보고한다. `--content-recall-sweep`은 현재 읽기·파일 한도 안에서 정상 TXT 스케치를 추가 수집하는 명시 옵션이며 과거 지문은 불변으로 둔다. 표본·예산 종료를 전 서재 recall 완료로 보고하지 않는다. 읽기 전용 운영 감사에서는 운영 DB 대신 snapshot과 [AI 검토 운영](../operations/ai-review.md)을 따른다.
 

@@ -56,7 +56,7 @@ def _refresh_review_index(
                 temp_root=str(temp_dir) if temp_dir is not None else None,
             )
         )
-    return {
+    result = {
         "index_updated": updated,
         "index_mode": mode,
         "index_fallback_reason": fallback_reason,
@@ -64,6 +64,50 @@ def _refresh_review_index(
             updated and sync_house_index(str(index_path), str(house_dir))
         ),
     }
+    # The browser extension reads its own copy of the project index. Only the
+    # standard project index is copied there (never a caller's other index).
+    from project_paths import FILE_INDEX, PROJECT_ROOT
+
+    if Path(index_path).resolve() == Path(FILE_INDEX).resolve():
+        from folderling import sync_extension_index
+
+        result["extension_index_synced"] = bool(
+            updated and sync_extension_index(str(index_path), str(PROJECT_ROOT))
+        )
+    if not result["index_updated"] or not result["house_index_synced"] \
+            or result.get("extension_index_synced") is False:
+        # Merged into job results: the change is done, the index is not.
+        result["_job_state"] = "needs_review"
+        result["_job_message"] = "변경은 완료됐지만 index 갱신에 실패했습니다"
+    return result
+
+
+def _refresh_after_change(provider, result: dict, label: str) -> dict:
+    """Refresh indexes under the roots lock; report a failure for review.
+
+    The change itself already committed and released its lock. Taking the
+    lock again keeps a CLI Folderling/Scanner from writing the same index
+    files at the same time; any failure leaves the job ``needs_review``.
+    """
+    from mutation_io import MutationLockBusy, mutation_lock_for_roots
+
+    try:
+        with mutation_lock_for_roots(provider.house_dir, provider.temp_dir, f"{label}-index"):
+            result.update(_refresh_review_index(
+                state_db=provider.state_db, house_dir=provider.house_dir,
+                index_path=provider.index_path, temp_dir=provider.temp_dir,
+            ))
+    except MutationLockBusy:
+        result.update(index_updated=False, index_mode="deferred_lock_busy", house_index_synced=False)
+    except Exception as exc:  # noqa: BLE001 - the change is committed; report it
+        result.update(index_updated=False, index_mode="failed", house_index_synced=False,
+                      index_error=str(exc))
+    if (not result.get("index_updated") or not result.get("house_index_synced")
+            or result.get("extension_index_synced") is False):
+        result["warning"] = f"{label}은(는) 완료됐지만 index 갱신에 실패했습니다"
+        result["_job_state"] = "needs_review"
+        result["_job_message"] = result["warning"]
+    return result
 
 
 @dataclass(frozen=True)
@@ -191,25 +235,7 @@ class TitleCorrectionProvider:
             confirm_plan_sha256=confirm_plan_sha256,
             progress=progress,
         )
-        try:
-            result.update(
-                _refresh_review_index(
-                    state_db=self.state_db,
-                    house_dir=self.house_dir,
-                    index_path=self.index_path,
-                    temp_dir=self.temp_dir,
-                )
-            )
-            if not result["index_updated"]:
-                result["warning"] = "제목 교정은 완료됐지만 index 갱신에 실패했습니다"
-        except Exception as exc:
-            result.update({
-                "index_updated": False,
-                "index_mode": "failed",
-                "house_index_synced": False,
-                "warning": f"제목 교정은 완료됐지만 index 갱신 중 오류가 발생했습니다: {exc}",
-            })
-        return result
+        return _refresh_after_change(self, result, "제목 교정")
 
 
 class VolumeGroupProvider:
@@ -286,23 +312,4 @@ class VolumeGroupProvider:
             confirm_plan_sha256=confirm_plan_sha256,
             progress=progress,
         )
-        try:
-            result.update(
-                _refresh_review_index(
-                    state_db=self.state_db,
-                    house_dir=self.house_dir,
-                    index_path=self.index_path,
-                    temp_dir=self.temp_dir,
-                )
-            )
-            if not result["index_updated"]:
-                result["warning"] = "파일 병합은 완료됐지만 index 갱신에 실패했습니다"
-        except Exception as exc:
-            result["index_updated"] = False
-            result["index_mode"] = "failed"
-            result["house_index_synced"] = False
-            result["warning"] = (
-                "파일 병합은 완료됐지만 index 갱신 중 오류가 발생했습니다: "
-                f"{exc}"
-            )
-        return result
+        return _refresh_after_change(self, result, "파일 병합")

@@ -129,7 +129,8 @@ def _where_clauses(search: str, status_filter: str) -> tuple[list[str], list[obj
     params: list[object] = []
     value = (search or "").strip()
     if value:
-        pattern = f"%{value}%"
+        escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
         clauses.append(
             "(fa.analyzed_name LIKE ? ESCAPE '\\' OR fa.core_title LIKE ? ESCAPE '\\' "
             "OR fa.catalog_query_title LIKE ? ESCAPE '\\')"
@@ -272,6 +273,8 @@ def _validated_new_body(value: object, extension: str) -> str:
     body = unicodedata.normalize("NFC", str(value or "")).strip()
     if not body or body in {".", ".."}:
         raise ValueError("새 파일명이 비어 있습니다")
+    if body.startswith("."):
+        raise ValueError("새 파일명은 점(.)으로 시작할 수 없습니다")
     if "\x00" in body or "/" in body or "\\" in body or Path(body).name != body:
         raise ValueError("새 파일명에 경로 구분자를 사용할 수 없습니다")
     if any(ord(char) < 32 for char in body):
@@ -336,9 +339,11 @@ def preview_title_change(
             elif actual[2:] != expected[2:]:
                 blockers.append("source_snapshot_stale")
 
+        name_valid = True
         try:
             body = _validated_new_body(new_body, current["extension"])
         except ValueError as exc:
+            name_valid = False
             body = str(new_body or "")
             blockers.append(f"invalid_new_name:{exc}")
         candidate_name = body + current["extension"]
@@ -351,7 +356,8 @@ def preview_title_change(
         if not analysis["core_title"]:
             blockers.append("empty_core_title")
         destination = temp_dir / candidate_name
-        if destination.exists() or destination.is_symlink():
+        # An invalid name (``../x``, NUL) is never probed on the filesystem.
+        if name_valid and (destination.exists() or destination.is_symlink()):
             blockers.append("temp_destination_exists")
 
         target = conn.execute(
@@ -499,7 +505,10 @@ def build_title_plan(
 
     destinations: dict[str, list[dict]] = {}
     for item in items:
-        destinations.setdefault(item["destination_path"], []).append(item)
+        # APFS is case-insensitive and normalization-insensitive: ``Abc``
+        # and ``abc`` are the same destination.
+        key = unicodedata.normalize("NFC", item["destination_path"]).casefold()
+        destinations.setdefault(key, []).append(item)
     for group in destinations.values():
         if len(group) <= 1:
             continue

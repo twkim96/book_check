@@ -415,3 +415,32 @@ def test_journal_identity_and_checkpoint_busy_are_fail_closed(tmp_path):
 
     with pytest.raises(RuntimeError, match="checkpoint is busy"):
         migration._checkpoint_truncate(BusyConnection())
+
+
+
+def test_restored_precommit_backup_survives_the_next_epoch(tmp_path, monkeypatch):
+    import shutil
+
+    state_db, house, temp = _v17_fixture(tmp_path)
+
+    def crash_after_commit(name):
+        if name == "after_commit":
+            raise RuntimeError("injected crash after commit")
+
+    monkeypatch.setattr(migration, "_migration_failpoint", crash_after_commit)
+    with pytest.raises(RuntimeError, match="injected crash after commit"):
+        migration.apply_migration(state_db, house_dir=house, temp_dir=temp, allow_dirty=True)
+    first = json.loads(migration._journal_path(state_db).read_text())
+    first_backup = Path(first["backup_path"])
+    assert first_backup.is_file()
+    # The operator rolls back to the pre-migration backup and retries.
+    for suffix in ("-wal", "-shm"):
+        Path(str(state_db) + suffix).unlink(missing_ok=True)
+    shutil.copyfile(first_backup, state_db)
+    monkeypatch.setattr(migration, "_migration_failpoint", lambda _name: None)
+    result = migration.apply_migration(state_db, house_dir=house, temp_dir=temp, allow_dirty=True)
+    journal = json.loads(migration._journal_path(state_db).read_text())
+    assert journal["writer_epoch"] == 2
+    assert first_backup.is_file(), "the backup the DB was restored from must be kept"
+    assert Path(result["backup_path"]) != first_backup
+    assert [b["path"] for b in journal["previous_backups"]] == [str(first_backup)]

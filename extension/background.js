@@ -76,7 +76,10 @@ chrome.commands.onCommand.addListener((command, tab) => {
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === "searchFile") {
-    handleSearch(request, sendResponse);
+    // A failed index load must reach the caller as an error, never as "no result".
+    handleSearch(request, sendResponse).catch((error) => {
+      sendResponse({ error: String((error && error.message) || error || "search failed") });
+    });
     return true;
   }
   if (request.action === "lookupWebStats") {
@@ -417,6 +420,16 @@ function downloadsSearch(query) {
   });
 }
 
+// A manually uploaded index is kept until the bundled one was generated
+// later than it (its own generated_at, or the upload time for v1 lists).
+function manualIndexIsCurrent(storedMeta, bundledMeta) {
+  if (!storedMeta || storedMeta.source !== "manual") return false;
+  const storedTime = Date.parse(storedMeta.generated_at || storedMeta.uploaded_at || "");
+  const bundledTime = Date.parse((bundledMeta && bundledMeta.generated_at) || "");
+  if (Number.isNaN(storedTime)) return false;
+  return Number.isNaN(bundledTime) || bundledTime <= storedTime;
+}
+
 async function loadBundledIndexIntoStorage(storedData) {
   try {
     const response = await fetch(chrome.runtime.getURL(BUNDLED_INDEX_FILE), { cache: "no-store" });
@@ -430,6 +443,7 @@ async function loadBundledIndexIntoStorage(storedData) {
       storedData.localFileEntries.length === parsed.entries.length;
 
     if (sameIndex) return storedData;
+    if (manualIndexIsCurrent(storedMeta, parsed.meta)) return storedData;
 
     const updatedData = {
       localFileEntries: parsed.entries,
@@ -539,19 +553,23 @@ function getSearchData() {
   }
 
   cache.loadingPromise = (async () => {
-    const [downloadItems, storedData] = await Promise.all([
-      downloadsSearch({ state: "complete", exists: true }),
-      storageGet(["localFileEntries", "localFileList", "localFileIndexMeta"]),
-    ]);
-    const data = await loadBundledIndexIntoStorage(storedData);
-    const localEntries = Array.isArray(data.localFileEntries) && data.localFileEntries.length > 0
-      ? data.localFileEntries
-      : (data.localFileList || []);
-    cache.searchIndex = buildSearchIndex(downloadItems, localEntries);
-    cache.timestamp = Date.now();
-    cache.loadingPromise = null;
-    cache.queryResults.clear();
-    return { searchIndex: cache.searchIndex };
+    try {
+      const [downloadItems, storedData] = await Promise.all([
+        downloadsSearch({ state: "complete", exists: true }),
+        storageGet(["localFileEntries", "localFileList", "localFileIndexMeta"]),
+      ]);
+      const data = await loadBundledIndexIntoStorage(storedData);
+      const localEntries = Array.isArray(data.localFileEntries) && data.localFileEntries.length > 0
+        ? data.localFileEntries
+        : (data.localFileList || []);
+      cache.searchIndex = buildSearchIndex(downloadItems, localEntries);
+      cache.timestamp = Date.now();
+      cache.queryResults.clear();
+      return { searchIndex: cache.searchIndex };
+    } finally {
+      // A failed load must not poison every later search until restart.
+      cache.loadingPromise = null;
+    }
   })();
 
   return cache.loadingPromise;
@@ -663,7 +681,8 @@ async function handleSearch(request, sendResponse) {
   const rawQuery = request.query || "";
   const limit = parseResultLimit(request.limit);
   const queryInfo = buildQueryVariants(rawQuery);
-  const queryKey = `${normalizeSearchText(rawQuery)}|${queryInfo.extracted || ""}`;
+  // Keep separators and units: `1-5권` and `15권` are different queries.
+  const queryKey = `${normalizeNfc(rawQuery).trim()}|${queryInfo.extracted || ""}`;
 
   const { searchIndex } = await getSearchData();
   const cached = cache.queryResults.get(queryKey);

@@ -524,3 +524,38 @@ def test_interrupted_volume_coordinate_hold_restores_temp_source(tmp_path):
         assert not destination.exists()
     finally:
         conn.close()
+
+
+def test_scanner_does_not_register_a_symlinked_book(tmp_path):
+    import os
+
+    import decision_store
+    from scanner import generate_file_list
+
+    house = tmp_path / "house"
+    (house / "ㄱ").mkdir(parents=True)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("바깥 파일", encoding="utf-8")
+    os.symlink(outside, house / "ㄱ" / "링크 도서.txt")
+    (house / "ㄱ" / "진짜 도서.txt").write_text("본문", encoding="utf-8")
+    state_db = tmp_path / "state.sqlite3"
+    assert generate_file_list([str(house)], str(tmp_path / "file_list.json"),
+                              str(tmp_path / "file_index.json"), state_db_path=str(state_db))
+    conn = decision_store.connect_state_db_readonly(state_db)
+    try:
+        names = [row[0].rsplit("/", 1)[-1] for row in conn.execute("SELECT canonical_path FROM files WHERE active = 1")]
+    finally:
+        conn.close()
+    assert names == ["진짜 도서.txt"]
+
+
+def test_index_generation_rejects_a_symlinked_surface(tmp_path):
+    _state_db, _house, _temp, _file_list, index, _first = _fixture(tmp_path)
+    assert scanner.validate_index_generation(index) is not None
+    # Same bytes, but the published surface is now a link to another file.
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_bytes(index.read_bytes())
+    index.unlink()
+    index.symlink_to(elsewhere)
+    with pytest.raises(scanner.IndexSnapshotStale, match="symlink"):
+        scanner.validate_index_generation(index)

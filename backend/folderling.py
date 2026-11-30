@@ -2,6 +2,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -145,12 +146,22 @@ def legacy_pass_items(pass_dir):
     ]
 
 
+_TITLE_CLEANUP_COLLISION_RE = re.compile(r"title_cleanup_collision_\d+")
+
+
 def is_unpack_source_dir(name):
-    """Recognize the explicit unpack inbox and legacy ``___*`` wrappers."""
+    """Recognize the explicit unpack inbox, legacy ``___*`` wrappers and the
+    title-cleanup collision holders.
+
+    A collision holder only keeps two same-named re-intake files apart; its
+    books are taken in one by one (full duplicate check), never as a work
+    folder literally named "title cleanup collision N".
+    """
     normalized = normalize_nfc(name).strip()
     return bool(normalized) and (
         normalized.casefold() == UNPACK_DIR_NAME
         or normalized.startswith(LEGACY_UNPACK_PREFIX)
+        or _TITLE_CLEANUP_COLLISION_RE.fullmatch(normalized) is not None
     )
 
 
@@ -1051,8 +1062,16 @@ def recover_pending_index_deployments(
                 raise RuntimeError(
                     f"pending index deployment backup escaped journal root: {backup}"
                 )
+        from mutation_io import inspect_regular_file
+
+        manifest_path = os.path.join(backup_parent, INDEX_GENERATION_FILENAME)
         try:
             validate_index_generation(file_index_path, file_list_path)
+            # A missing generation manifest (or index) is this journal's
+            # problem to review, not a crash of every recovery.
+            list_sha256 = inspect_regular_file(file_list_path).sha256
+            index_sha256 = inspect_regular_file(file_index_path).sha256
+            manifest_sha256 = inspect_regular_file(manifest_path).sha256
         except Exception as exc:
             outcomes.append({
                 "journal": journal,
@@ -1060,12 +1079,6 @@ def recover_pending_index_deployments(
                 "error": str(exc),
             })
             continue
-        from mutation_io import inspect_regular_file
-
-        list_sha256 = inspect_regular_file(file_list_path).sha256
-        index_sha256 = inspect_regular_file(file_index_path).sha256
-        manifest_path = os.path.join(backup_parent, INDEX_GENERATION_FILENAME)
-        manifest_sha256 = inspect_regular_file(manifest_path).sha256
         if before_mutation is not None:
             before_mutation()
         _authorize_index_deployment(snapshot, {
@@ -1088,6 +1101,10 @@ def move_to_house(
     src_path, dst_dir, recent_dir, clean_name, s_log, source_label,
     is_pass=False, state_db_path=None, run_id=None,
 ):
+    # The intake name must stay one path segment inside its jamo folder.
+    if (not clean_name or clean_name in {".", ".."} or os.path.basename(clean_name) != clean_name
+            or "\\" in clean_name or "\x00" in clean_name):
+        raise ValueError(f"unsafe intake filename: {clean_name!r}")
     # 자모 폴더는 마커(〔P〕/〔Dn〕)가 없는 원래 제목 첫 글자로 결정한다.
     sort_name = strip_disambig_marker(strip_pass_marker(clean_name))
     first_char = sort_name[0] if sort_name else clean_name[0]
@@ -1527,9 +1544,13 @@ def _process_items_authorized(
         for item_index, (item, src_path, is_pass) in enumerate(
             tqdm(items, desc="분류 및 이동 중"), start=1
         ):
-            if (
-                not is_pass
-                and normalize_nfc(os.path.abspath(src_path)) in blocked_intake_paths
+            source_norm = normalize_nfc(os.path.abspath(src_path))
+            if not is_pass and (
+                source_norm in blocked_intake_paths
+                # A folder intake moves every book under it as one group: a
+                # blocked book inside the folder blocks the whole folder.
+                or (os.path.isdir(src_path) and any(
+                    path.startswith(source_norm + os.sep) for path in blocked_intake_paths))
             ):
                 skipped_count += 1
                 f_log.write(
@@ -2508,11 +2529,19 @@ def _process_items_with_lock_held(
     doctor_started_at = time.perf_counter()
     conn = decision_store.connect_state_db(state_db_path)
     try:
-        final_issues = decision_store.doctor_issues(
-            conn,
-            allowed_active_run_id=actual_run_id,
-            check_integrity=not reuse_final_integrity,
-        )
+        try:
+            final_issues = decision_store.doctor_issues(
+                conn,
+                allowed_active_run_id=actual_run_id,
+                check_integrity=not reuse_final_integrity,
+            )
+        except (Exception, KeyboardInterrupt) as exc:
+            # The run must not stay 'active' when the final Doctor itself fails.
+            decision_store.finish_actual_run(
+                conn, actual_run_id, success=False,
+                error=f"final Doctor failed: {exc}",
+            )
+            raise
         result["final_doctor_issue_count"] = len(final_issues)
         result["final_doctor_first_issue"] = final_issues[0] if final_issues else None
         if final_issues:

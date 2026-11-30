@@ -16,6 +16,7 @@ import folderling
 from dedup_mutations import (
     HUMAN_REVIEW_CLASSES,
     apply_strong_equivalent_quarantine,
+    human_veto_reason,
     house_review_move,
 )
 from deduplicator import get_better_entry
@@ -30,6 +31,22 @@ from run_folderling_one_button import (
     _unique_backup_path,
 )
 from project_paths import FILE_INDEX, FILE_LIST, PROJECT_ROOT, STATE_DB
+
+
+def _index_targets(house, state_db):
+    """Index files for this run: the project's own only for the real library.
+
+    A run against another house or state DB (rehearsal, test) writes a
+    private index beside its DB and never touches the browser extension copy.
+    """
+    from project_paths import HOUSE_DIR
+
+    if (Path(house).resolve() == Path(HOUSE_DIR).resolve()
+            and Path(state_db).resolve() == Path(STATE_DB).resolve()):
+        return FILE_LIST, FILE_INDEX, True
+    base = Path(state_db).parent
+    return base / "file_list.json", base / "file_index.json", False
+
 
 
 DEFAULT_DB = STATE_DB
@@ -493,6 +510,9 @@ def run(
         try:
             _materialize_component_rebound_reviews(conn, plans)
             for plan in plans:
+                if human_veto_reason(conn, plan["move_file_id"], plan["keep_file_id"]):
+                    # A person kept both copies or decided they differ.
+                    continue
                 if scope == "all-pending":
                     queue_name = "house_human_review"
                 else:
@@ -527,16 +547,18 @@ def run(
                         run_id=run_id,
                     )
                 moved.append({**plan, **result})
+            file_list, file_index, project_index = _index_targets(house, state_db)
             index_ok = folderling.generate_file_list(
-                [house], str(FILE_LIST),
-                str(FILE_INDEX), state_db_path=state_db, temp_root=temp,
+                [house], str(file_list),
+                str(file_index), state_db_path=state_db, temp_root=temp,
             )
             if not index_ok:
                 raise RuntimeError("file list/index generation failed")
-            folderling.sync_house_index(str(FILE_INDEX), house)
-            folderling.sync_extension_index(
-                str(FILE_INDEX), str(PROJECT_ROOT)
-            )
+            folderling.sync_house_index(str(file_index), house)
+            if project_index:
+                folderling.sync_extension_index(
+                    str(file_index), str(PROJECT_ROOT)
+                )
             _prune_folderling_backups(
                 state_db, Path(state_db).parent / "backups"
             )

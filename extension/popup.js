@@ -33,7 +33,8 @@ document.getElementById("fileInput").addEventListener("change", function (event)
       chrome.storage.local.set({
         localFileEntries: index.entries,
         localFileList: index.entries.map((entry) => entry.name),
-        localFileIndexMeta: index.meta,
+        // A manual upload wins over the bundled copy until the bundle is newer.
+        localFileIndexMeta: { ...index.meta, source: "manual", uploaded_at: new Date().toISOString() },
       }, () => {
         if (chrome.runtime.lastError) {
           statusDiv.style.display = "block";
@@ -98,6 +99,10 @@ function parseUploadPayload(payload) {
           effective_max: entry.effective_max !== undefined ? entry.effective_max : null,
           unit: entry.unit || null,
           complete: Boolean(entry.complete),
+          // Coverage needs these: an ambiguous span must never read as covered.
+          span_ambiguous: entry.span_ambiguous === true,
+          start_number: entry.start_number !== undefined ? entry.start_number : null,
+          end_number: entry.end_number !== undefined ? entry.end_number : null,
         })),
     };
   }
@@ -183,7 +188,16 @@ function performSearch() {
   searchResults.innerHTML = "<div style='padding: 10px; text-align: center;'>검색 중...</div>";
 
   chrome.runtime.sendMessage({ action: "searchFile", query }, (response) => {
-    if (!response || !response.results || response.results.length === 0) {
+    if (chrome.runtime.lastError || !response || response.error) {
+      const reason = (response && response.error) || (chrome.runtime.lastError && chrome.runtime.lastError.message) || "응답 없음";
+      searchResults.innerHTML = "";
+      const failed = document.createElement("div");
+      failed.className = "no-results";
+      failed.textContent = `⚠️ 검색하지 못했습니다: ${reason}`;
+      searchResults.appendChild(failed);
+      return;
+    }
+    if (!response.results || response.results.length === 0) {
       searchResults.innerHTML = `${formatQueryInfo(response)}<div class='no-results'>✅ 발견된 중복 파일 없음</div>`;
       return;
     }

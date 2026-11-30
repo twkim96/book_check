@@ -2,6 +2,7 @@ import json
 import hashlib
 import os
 import shutil
+import sys
 import tempfile
 import time
 import uuid
@@ -303,8 +304,18 @@ def validate_index_generation(index_path, file_list_path=None):
     """Validate an optional 1.3.7 generation manifest fail-closed when present."""
     index_path = Path(index_path)
     manifest_path = _generation_manifest_path(index_path)
+    if manifest_path.is_symlink():
+        raise IndexSnapshotStale("index generation manifest is a symlink")
     if not manifest_path.exists():
         return None
+    if file_list_path is None:
+        file_list_path = index_path.parent / "file_list.json"
+    file_list_path = Path(file_list_path)
+    for surface in (index_path, file_list_path):
+        # A symlinked surface would let the hash check read a file the
+        # generation never wrote.
+        if surface.is_symlink():
+            raise IndexSnapshotStale(f"index surface is a symlink: {surface.name}")
     with open(manifest_path, "r", encoding="utf-8") as handle:
         manifest = json.load(handle)
     if manifest.get("schema_version") != INDEX_GENERATION_SCHEMA:
@@ -315,9 +326,6 @@ def validate_index_generation(index_path, file_list_path=None):
     expected_index = surfaces.get("file_index") or {}
     if _sha256_file(index_path) != expected_index.get("sha256"):
         raise IndexSnapshotStale("file_index.json generation hash mismatch")
-    if file_list_path is None:
-        file_list_path = index_path.parent / "file_list.json"
-    file_list_path = Path(file_list_path)
     expected_list = surfaces.get("file_list") or {}
     if not file_list_path.exists() or _sha256_file(file_list_path) != expected_list.get("sha256"):
         raise IndexSnapshotStale("file_list.json generation hash mismatch")
@@ -876,6 +884,11 @@ def get_file_entries(
                     if should_exclude_file(file) or not is_supported_file(file):
                         continue
                     path = os.path.join(root, file)
+                    if os.path.islink(path):
+                        # A symlink is not a library book (it can point
+                        # outside the house); Doctor reports managed ones.
+                        print(f"  ⚠️ symlink 건너뜀: {path}")
+                        continue
                     projection = None
                     analysis = None
                     if decision_conn is not None:
@@ -1130,10 +1143,13 @@ if __name__ == "__main__":
     default_output_path = str(FILE_LIST)
     default_index_path = str(FILE_INDEX)
 
-    generate_file_list(
+    ok = generate_file_list(
         TARGET_DIRECTORIES,
         default_output_path,
         default_index_path,
         state_db_path=DEFAULT_STATE_DB,
     )
+    if not ok:
+        print("❌ index 생성 또는 검증에 실패했습니다.", file=sys.stderr)
+        sys.exit(1)
     print("이제 크롬 확장에서 file_list.json을 선택하여 업로드하세요.")

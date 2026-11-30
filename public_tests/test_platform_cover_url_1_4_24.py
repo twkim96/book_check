@@ -389,3 +389,47 @@ def test_refresh_metadata_help_names_cover_genre_tag_backfill(capsys):
     assert raised.value.code == 0
     help_text = capsys.readouterr().out
     assert "표지/장르/태그" in help_text
+
+
+def test_metadata_backfill_asks_the_signed_in_page_for_a_suppressed_adult_cover(tmp_path):
+    house = tmp_path / "house"
+    house.mkdir()
+    book = house / "성인 표지 1-10화.txt"
+    book.write_text("fixture", encoding="utf-8")
+    db_path = tmp_path / ".dedup_state" / "adult-cover.sqlite3"
+    conn = decision_store.initialize_state_db(db_path)
+    try:
+        with decision_store.transaction(conn):
+            decision_store.reconcile_file_metadata(conn, book, source="house")
+        platform_catalog.sync_catalog_titles(conn)
+        title_key = conn.execute("SELECT title_key FROM catalog_titles").fetchone()[0]
+        platform_catalog.record_platform_stats(
+            conn, title_key, [_stat("novelpia", None, view_count=10, genre="판타지")],
+        )
+    finally:
+        conn.close()
+
+    signed_in = []
+
+    def authenticated(title, **_kwargs):
+        signed_in.append(title)
+        return _stat("novelpia", "https://images.example/adult.jpg", genre="판타지", tags=("판타지",))
+
+    platform_catalog.refresh_missing_metadata(
+        str(db_path),
+        limit=None,
+        delay_seconds=0,
+        lookup=lambda _title, platforms, **_kwargs: [
+            _stat(platform, None, genre="판타지", tags=("판타지",)) for platform in platforms
+        ],
+        authenticated_novelpia_lookup=authenticated,
+    )
+
+    assert signed_in
+    conn = decision_store.connect_state_db_readonly(db_path)
+    try:
+        assert conn.execute(
+            "SELECT cover_url FROM catalog_platform_stats WHERE platform = 'novelpia'"
+        ).fetchone()[0] == "https://images.example/adult.jpg"
+    finally:
+        conn.close()

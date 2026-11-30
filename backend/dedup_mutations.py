@@ -71,6 +71,76 @@ class OrderedBodyMatchNotProven(RuntimeError):
     pass
 
 
+class HumanDecisionVeto(ContainedUpgradeNotProven, OrderedBodyMatchNotProven):
+    """A person decided the pair differs or kept both copies.
+
+    Subclasses both "not proven" errors so the ordered/contained callers
+    leave the pair for review instead of failing the whole run.
+    """
+
+
+def human_veto_reason(conn, discard_file_id, keep_file_id):
+    """Why an automatic quarantine of this pair would override a person."""
+    if decision_store.active_distinct_decision_for_pair(conn, discard_file_id, keep_file_id):
+        return "active_variant_decision"
+    if conn.execute(
+        "SELECT 1 FROM decisions WHERE active = 1 "
+        "AND verdict IN ('distinct_work', 'same_work_distinct_variant') "
+        "AND ((left_file_id = ? AND right_file_id = ?) OR (left_file_id = ? AND right_file_id = ?)) LIMIT 1",
+        (discard_file_id, keep_file_id, keep_file_id, discard_file_id),
+    ).fetchone():
+        return "active_pair_decision"
+    shas = dict(conn.execute(
+        "SELECT f.file_id, fp.raw_sha256 FROM files f "
+        "LEFT JOIN fingerprints fp ON fp.fingerprint_id = f.current_fingerprint_id "
+        "WHERE f.file_id IN (?, ?)", (discard_file_id, keep_file_id),
+    ).fetchall())
+    # user_selected_restore keeps both copies without a decision row; it
+    # holds while both raw bytes are the ones the person restored.
+    if decision_store.human_disposition_suppresses_review(
+        conn, candidate_file_id=discard_file_id, reference_file_id=keep_file_id,
+        candidate_raw_sha256=shas.get(discard_file_id), reference_raw_sha256=shas.get(keep_file_id),
+    ):
+        return "user_selected_restore"
+    return None
+
+
+def _discard_handover_problem(discard, keep, *, house_states, legacy_marker_discard=False):
+    """Why consuming ``discard`` (for ``keep``) is unsafe, for any source.
+
+    Checked before the keep is ingested (so a refusal leaves nothing
+    half-done) and again inside the handover transaction.
+    """
+    if discard["source"] == "house" and discard["variant_id"] is not None:
+        if discard["assignment_state"] != "managed":
+            return "discard has unresolved relationships"
+        if discard["representative"]:
+            if keep["variant_id"] not in {None, discard["variant_id"]}:
+                return "quarantine crosses managed variants"
+            if keep["representative"]:
+                return "keep is another representative"
+            return None
+        if not (keep["representative"] and keep["variant_id"] == discard["variant_id"]
+                and not discard["protected"]):
+            return "managed relationship is ambiguous"
+        return None
+    if discard["protected"] or discard["representative"]:
+        return f"{discard['source']} discard is protected"
+    if discard["source"] == "house" and discard["assignment_state"] not in house_states \
+            and not legacy_marker_discard:
+        return "discard requires a prior decision"
+    if (discard["source"] in {"temp", "queue"} and discard["variant_id"] is not None
+            and keep["variant_id"] != discard["variant_id"]):
+        return "quarantine crosses managed variants"
+    return None
+
+
+def _assert_no_human_veto(conn, discard_file_id, keep_file_id):
+    reason = human_veto_reason(conn, discard_file_id, keep_file_id)
+    if reason:
+        raise HumanDecisionVeto(f"automatic quarantine would override a human decision: {reason}")
+
+
 def _legacy_marker_discard_contract(discard, keep):
     """Independent mutation-boundary check for the marker-only exception."""
     return bool(
@@ -484,6 +554,12 @@ def house_review_move(
             )
         if move["protected"]:
             raise RuntimeError("protected house file cannot enter cleanup queue")
+        if move["representative"] or move["variant_id"] is not None:
+            # A queued file would leave its representative/variant relation
+            # pointing at the cleanup queue.
+            raise RuntimeError(
+                "representative or managed variant file cannot enter cleanup queue"
+            )
         review = conn.execute(
             "SELECT * FROM review_items WHERE review_id = ?", (review_id,)
         ).fetchone()
@@ -596,6 +672,8 @@ def apply_strong_equivalent_quarantine(
     """Finalize a revalidated TXT/EPUB equivalent as recoverable quarantine."""
     if classification not in STRONG_QUEUE_CLASSES:
         raise ValueError("strong-equivalent quarantine requires a strong class")
+    decision_store.assert_active_actual_run(conn, run_id)
+    assert_mutation_lock_held(conn, run_id=run_id)
     discard = _file_state(conn, discard_file_id, run_id=run_id)
     keep = _file_state(conn, keep_file_id, run_id=run_id)
     if discard_file_id == keep_file_id:
@@ -606,6 +684,23 @@ def apply_strong_equivalent_quarantine(
         raise RuntimeError("strong-equivalent keep must be an active house file")
     if discard["protected"] or discard["representative"]:
         raise RuntimeError("strong-equivalent discard is protected")
+    _assert_no_human_veto(conn, discard_file_id, keep_file_id)
+    discard_name = normalize_filename(Path(discard["canonical_path"]).name)
+    keep_name = normalize_filename(Path(keep["canonical_path"]).name)
+    if Path(discard_name).suffix.lower() != Path(keep_name).suffix.lower():
+        raise RuntimeError("strong-equivalent endpoints differ in format")
+    if (discard["variant_id"] is not None and keep["variant_id"] is not None
+            and discard["variant_id"] != keep["variant_id"]):
+        raise RuntimeError("strong-equivalent endpoints belong to different managed variants")
+    if keep["assignment_state"] == "legacy_unresolved":
+        raise RuntimeError("strong-equivalent keep is an unresolved legacy marker copy")
+    # Same pairwise rule as the auditor's component veto: strong bodies may
+    # bridge nested spans, never explicit sibling volumes or disjoint ranges.
+    if not decision_store.coordinates_compatible(
+        decision_store.coordinate_fields_from_name(discard_name),
+        decision_store.coordinate_fields_from_name(keep_name),
+    ):
+        raise RuntimeError("strong-equivalent coordinates conflict")
 
     review = conn.execute(
         "SELECT * FROM review_items WHERE review_id = ?", (review_id,)
@@ -648,6 +743,16 @@ def apply_strong_equivalent_quarantine(
 
     inspect_verified_destination(discard_path, discard_evidence)
     inspect_verified_destination(keep_path, keep_evidence)
+    commit_evidence = None
+    if classification == "text_equivalent":
+        # The machine proof replayed above, recorded with the quarantine.
+        import quarantine_review
+
+        commit_evidence = quarantine_review.summarize_evidence({
+            "classification": classification,
+            "left_raw_sha256": discard_evidence.sha256, "right_raw_sha256": keep_evidence.sha256,
+            "left_normalized_sha256": discard_normalized, "right_normalized_sha256": keep_normalized,
+        }, discard_side="left", source="commit")
     return user_quarantine(
         conn,
         source_file_id=discard_file_id,
@@ -655,6 +760,7 @@ def apply_strong_equivalent_quarantine(
         quarantine_dir=quarantine_dir,
         run_id=run_id,
         reason=f"strong_{classification}_auto_duplicate",
+        quarantine_evidence=commit_evidence,
     )
 
 
@@ -1085,6 +1191,7 @@ def _exact_quarantine(
     run_id,
 ):
     actual_run = decision_store.assert_active_actual_run(conn, run_id)
+    _assert_no_human_veto(conn, source_file_id, keep_file_id)
     source = _file_state(conn, source_file_id, run_id=run_id)
     keep = _file_state(conn, keep_file_id, run_id=run_id)
     # Some legacy files and analyses that could not decode the body have no
@@ -1787,7 +1894,9 @@ def _contained_metadata(conn, file_id):
 def _coordinate_view(row):
     if row["episode_start"] is not None or row["episode_end"] is not None:
         return row
-    return decision_store.coordinate_fields_from_name(Path(row["canonical_path"]).name)
+    return decision_store.coordinate_fields_from_name(
+        normalize_filename(Path(row["canonical_path"]).name)
+    )
 
 
 def apply_contained_upgrade(
@@ -1815,6 +1924,7 @@ def apply_contained_upgrade(
     longer = _file_state(conn, longer_file_id, run_id=run_id)
     if shorter_file_id == longer_file_id:
         raise ValueError("contained upgrade endpoints must differ")
+    _assert_no_human_veto(conn, shorter_file_id, longer_file_id)
     if shorter["source"] not in {"house", "temp", "queue"} or longer["source"] not in {
         "house", "temp", "queue"
     }:
@@ -1852,9 +1962,10 @@ def apply_contained_upgrade(
 
     short_meta = _contained_metadata(conn, shorter_file_id)
     long_meta = _contained_metadata(conn, longer_file_id)
+    # Same normalized names as the auditor and intake plan (e.g. 1_11권).
     coordinate_relation = classify_dedup_coordinate_relation(
-        Path(shorter["canonical_path"]).name,
-        Path(longer["canonical_path"]).name,
+        normalize_filename(Path(shorter["canonical_path"]).name),
+        normalize_filename(Path(longer["canonical_path"]).name),
         left_span_ambiguous=bool(shorter["span_ambiguous"]),
         right_span_ambiguous=bool(longer["span_ambiguous"]),
     )
@@ -1923,8 +2034,9 @@ def apply_contained_upgrade(
         raise ContainedUpgradeNotProven(
             "contained_version distributed-anchor proof is insufficient"
         )
+    contained_copy = None
     if classification == "contained_version" and not prefix_proves_same_body:
-        from copy_selection import needs_copy_review
+        from copy_selection import needs_copy_review, unique_material_sides
         try:
             current_copy = inspect_ordered_text(short_path, long_path, with_copy_selection=True)
         except NormalizationDeferred as exc:
@@ -1935,6 +2047,9 @@ def apply_contained_upgrade(
             current_copy.copy_selection and current_copy.copy_selection.get("preferred_side") == "left"
         ):
             raise ContainedUpgradeNotProven("contained upgrade needs AI source-span/copy review")
+        if "left" in unique_material_sides(current_copy.copy_selection):
+            raise ContainedUpgradeNotProven("the shorter copy holds unique material text the longer lacks")
+        contained_copy = current_copy
     short_root = "house_root" if shorter["source"] == "house" else "temp_root"
     long_root = "house_root" if longer["source"] == "house" else "temp_root"
     if shorter["source"] == "queue":
@@ -1971,6 +2086,10 @@ def apply_contained_upgrade(
         )
 
     ingest_result = None
+    problem = _discard_handover_problem(shorter, longer, house_states={"unassigned", "managed"})
+    if problem:
+        # Before the keep is ingested: a refusal must not leave it half-adopted.
+        raise RuntimeError(f"contained upgrade {problem}")
     if longer["source"] in {"temp", "queue"}:
         if house_destination is None:
             raise RuntimeError("contained upgrade house destination is required")
@@ -2003,6 +2122,9 @@ def apply_contained_upgrade(
 
     with decision_store.transaction(conn):
         decision_store.mark_actual_run_mutation_started(conn, run_id)
+        problem = _discard_handover_problem(shorter, longer, house_states={"unassigned", "managed"})
+        if problem:
+            raise RuntimeError(f"contained upgrade {problem}")
         if shorter["source"] == "house" and shorter["variant_id"] is not None:
             if shorter["assignment_state"] != "managed":
                 raise RuntimeError("contained upgrade source has an unresolved relationship")
@@ -2051,17 +2173,46 @@ def apply_contained_upgrade(
         ):
             raise RuntimeError("contained upgrade temp source is protected")
 
+    commit_evidence = None
+    if contained_copy is not None and contained_copy.copy_selection:
+        import quarantine_review
+
+        commit_evidence = quarantine_review.summarize_evidence({
+            "classification": classification,
+            "left_raw_sha256": contained_copy.source_file_evidence.sha256,
+            "right_raw_sha256": contained_copy.target_file_evidence.sha256,
+            "copy_selection": contained_copy.copy_selection,
+        }, discard_side="left", source="commit")
     quarantine_result = user_quarantine(
         conn,
         source_file_id=shorter_file_id,
         keep_file_id=longer_file_id,
         quarantine_dir=quarantine_dir,
         run_id=run_id,
+        quarantine_evidence=commit_evidence,
         reason=f"{classification}_auto_superseded",
         keep_origin_operation_id=(
             ingest_result["operation_id"] if ingest_result is not None else None
         ),
     )
+    if contained_copy is not None and contained_copy.copy_selection:
+        # Same lineage record as the ordered path (duplicate policy).
+        with decision_store.transaction(conn):
+            current = conn.execute(
+                "SELECT evidence_json FROM review_items WHERE review_id = ?", (review_id,)
+            ).fetchone()
+            metadata = json.loads((current["evidence_json"] if current else None) or "{}")
+            metadata["copy_selection_revalidated"] = {
+                **contained_copy.copy_selection,
+                "origin": "deterministic_copy_selection",
+                "source_file_id": shorter_file_id, "keep_file_id": longer_file_id,
+                "source_raw_sha256": contained_copy.source_file_evidence.sha256,
+                "keep_raw_sha256": contained_copy.target_file_evidence.sha256,
+                "ingest_operation_id": ingest_result["operation_id"] if ingest_result else None,
+                "quarantine_operation_id": quarantine_result["operation_id"],
+            }
+            conn.execute("UPDATE review_items SET evidence_json = ? WHERE review_id = ?",
+                         (json.dumps(metadata, ensure_ascii=False, sort_keys=True), review_id))
     return {
         "classification": classification,
         "shorter_file_id": shorter_file_id,
@@ -2107,7 +2258,9 @@ def _ordered_body_commit_evidence(proof, reverse_proof, *, classification, coord
     summary = quarantine_review.summarize_evidence(payload, discard_side="left", source="commit")
     summary["pair_policy_version"] = PAIR_POLICY_VERSION
     summary["auditor_version"] = AUDITOR_VERSION
-    if reverse_proof is not None and summary.get("reverse_coverage") is None:
+    if reverse_proof is not None:
+        # The pinned reverse ordered-body proof is what the commit gate checked;
+        # a weaker copy-selection fragment estimate must not replace it.
         summary["reverse_coverage"] = {
             "coverage_ppm": reverse_proof.coverage.coverage_ppm,
             "max_unmatched_chars": reverse_proof.coverage.max_unmatched_chars,
@@ -2140,6 +2293,7 @@ def apply_ordered_body_quarantine(
     keep = _file_state(conn, keep_file_id, run_id=run_id)
     if discard_file_id == keep_file_id:
         raise ValueError("ordered body endpoints must differ")
+    _assert_no_human_veto(conn, discard_file_id, keep_file_id)
     if discard["source"] not in {"house", "temp", "queue"} or keep["source"] not in {
         "house", "temp", "queue"
     }:
@@ -2244,13 +2398,10 @@ def apply_ordered_body_quarantine(
         raise RuntimeError("ordered body quarantine core title mismatch")
     discard_authors = _author_tokens(discard_meta["author"])
     keep_authors = _author_tokens(keep_meta["author"])
-    if (
-        not bidirectional_review
-        and discard_authors
-        and keep_authors
-        and not (discard_authors & keep_authors)
-    ):
-        raise RuntimeError("ordered body quarantine author mismatch")
+    if discard_authors and keep_authors and not (discard_authors & keep_authors):
+        # Both explicit and conflicting: never inferred as one edition,
+        # whatever the review class (duplicate policy, rule 1).
+        raise OrderedBodyMatchNotProven("ordered body quarantine author mismatch")
 
     coordinate_relation = (
         loose_upgrade_relation
@@ -2338,11 +2489,15 @@ def apply_ordered_body_quarantine(
         raise OrderedBodyMatchNotProven(
             "same-coordinate ordered body must quarantine the shorter body"
         )
-    from copy_selection import needs_copy_review
+    from copy_selection import needs_copy_review, unique_material_sides
     if needs_copy_review(proof.copy_selection) or (
         proof.copy_selection and proof.copy_selection.get("preferred_side") == "left"
     ):
         raise OrderedBodyMatchNotProven("current copy evidence requires another keep or AI source-span review")
+    if "left" in unique_material_sides(proof.copy_selection):
+        # Any mode (near-identical, legacy marker, contained): a unique tail,
+        # epilogue or passage on the discard side would be lost.
+        raise OrderedBodyMatchNotProven("the discard holds unique material text the keep lacks")
     if not ordered_body_coverage_sufficient(proof.coverage):
         raise OrderedBodyMatchNotProven(
             "ordered body coverage fell below the current 1.4.1 contract"
@@ -2416,6 +2571,12 @@ def apply_ordered_body_quarantine(
         )
 
     ingest_result = None
+    problem = _discard_handover_problem(
+        discard, keep, house_states={"unassigned", "managed", "decision_required"},
+        legacy_marker_discard=legacy_marker_discard)
+    if problem:
+        # Before the keep is ingested: a refusal must not leave it half-adopted.
+        raise RuntimeError(f"ordered body {problem}")
     if keep["source"] in {"temp", "queue"}:
         if house_destination is None:
             raise RuntimeError("ordered body keep destination is required")
@@ -2448,6 +2609,11 @@ def apply_ordered_body_quarantine(
 
     with decision_store.transaction(conn):
         decision_store.mark_actual_run_mutation_started(conn, run_id)
+        problem = _discard_handover_problem(
+            discard, keep, house_states={"unassigned", "managed", "decision_required"},
+            legacy_marker_discard=legacy_marker_discard)
+        if problem:
+            raise RuntimeError(f"ordered body {problem}")
         if discard["source"] == "house" and discard["variant_id"] is not None:
             if discard["assignment_state"] != "managed":
                 raise RuntimeError("ordered body discard has unresolved relationships")
@@ -2529,7 +2695,12 @@ def apply_ordered_body_quarantine(
         "quarantine_operation_id": quarantine_result["operation_id"],
     }
     with decision_store.transaction(conn):
-        metadata = json.loads(review["evidence_json"] or "{}")
+        # Re-read: user_quarantine just recorded the disposition on this row;
+        # a pre-quarantine snapshot would overwrite it.
+        current = conn.execute(
+            "SELECT evidence_json FROM review_items WHERE review_id = ?", (review_id,)
+        ).fetchone()
+        metadata = json.loads((current["evidence_json"] if current else None) or "{}")
         metadata["copy_selection_revalidated"] = copy_evidence
         conn.execute("UPDATE review_items SET evidence_json = ? WHERE review_id = ?",
                      (json.dumps(metadata, ensure_ascii=False, sort_keys=True), review_id))
@@ -2765,6 +2936,13 @@ def _queue_candidate(
     decision_store.assert_manifest_source(
         actual_run, candidate_path, "temp_root", source_evidence, conn=conn
     )
+    # Both endpoints are checked before the journal row exists: a changed
+    # reference must not leave a 'planned' operation behind (Doctor blocks).
+    reference_guard_evidence = (
+        reference_evidence if strong else inspect_regular_file(reference["canonical_path"])
+    )
+    _assert_row_identity(candidate, source_evidence, candidate_path)
+    _assert_row_identity(reference, reference_guard_evidence, reference["canonical_path"])
     with decision_store.transaction(conn):
         operation_id = decision_store.create_operation(
             conn,
@@ -2783,11 +2961,6 @@ def _queue_candidate(
             source_ctime_ns=source_evidence.ctime_ns,
             source_sha256=source_evidence.sha256,
         )
-    reference_guard_evidence = (
-        reference_evidence if strong else inspect_regular_file(reference["canonical_path"])
-    )
-    _assert_row_identity(candidate, source_evidence, candidate_path)
-    _assert_row_identity(reference, reference_guard_evidence, reference["canonical_path"])
 
     def queue_guard():
         decision_store.assert_active_actual_run(conn, run_id)

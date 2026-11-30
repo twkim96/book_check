@@ -29,6 +29,7 @@ from text_preview import (
     ORDERED_BODY_MIN_SOURCE_CHARS,
     _WHITESPACE_RE,
 )
+from state_repository import sqlite_file_uri
 
 TOOL_VERSION = "quarantine-review-1"
 # Major version gates reuse of recorded AI opinions (see design doc).
@@ -92,7 +93,7 @@ def open_readonly(db_path) -> sqlite3.Connection:
     path = Path(db_path)
     if not path.is_file():
         raise QuarantineReviewError(f"state DB does not exist: {path}")
-    conn = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True, timeout=30)
+    conn = sqlite3.connect(sqlite_file_uri(path.resolve(), "mode=ro"), uri=True, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON")
     version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -504,6 +505,12 @@ def _evidence_reasons(evidence):
         reasons.append(f"copy_selection_{action}")
     elif evidence.get("preferred_role") == "discard":
         reasons.append("copy_selection_prefers_discard")
+    from copy_selection import UNIQUE_MATERIAL_KINDS
+    if any(isinstance(gap, dict) and gap.get("role") == "discard"
+           and gap.get("kind") in UNIQUE_MATERIAL_KINDS for gap in evidence.get("gaps") or ()):
+        # The quarantined copy holds text the keep lacks (e.g. a unique
+        # epilogue): never purge it on machine evidence alone.
+        reasons.append("discard_unique_material")
     if evidence.get("source") == "pair_cache" and len(evidence.get("pair_cache_versions") or ()) > 1:
         reasons.append("evidence_version_ambiguous")
     if evidence.get("side_by_sha") is not True:
@@ -1028,10 +1035,11 @@ def _build_item(conn, state, op, lineage, reviews, decisions, representatives, b
     item["category"] = category
     item["reasons"] = reasons
     # Conditions that do not need an AI read but must be cleared before a
-    # managed mutation path will accept the file (e.g. device rebind).
+    # managed mutation path will accept the file. An active keep must be
+    # rebound first; an inactive quarantine's device-only drift is accepted
+    # by the managed purge/restore custody check itself.
     item["execution_notes"] = sorted(
-        f"{role}_device_drift" for role, check in (("discard", discard), ("keep", keep_check or {}))
-        if check.get("device_drift")
+        "keep_device_drift" for check in (keep_check or {},) if check.get("device_drift")
     )
     item["reusable_prior_assessment"] = any(a["sha_match"] for a in item["prior_assessments"])
     item["inventory"] = {

@@ -325,6 +325,7 @@ def file_listing(
                     WHERE is_human_review(open_review.review_id) AND open_review.state IN ('pending', 'deferred')
                       AND open_review.queue_path IS NULL
                       AND candidate.active = 1 AND reference.active = 1
+                      AND candidate.source != 'queue' AND reference.source != 'queue'
                       AND (open_review.candidate_file_id = f.file_id
                            OR open_review.reference_file_id = f.file_id)
                     ORDER BY open_review.updated_at DESC, open_review.review_id DESC
@@ -338,6 +339,7 @@ def file_listing(
                     WHERE is_human_review(open_review.review_id) AND open_review.state IN ('pending', 'deferred')
                       AND open_review.queue_path IS NULL
                       AND candidate.active = 1 AND reference.active = 1
+                      AND candidate.source != 'queue' AND reference.source != 'queue'
                       AND (open_review.candidate_file_id = f.file_id
                            OR open_review.reference_file_id = f.file_id)
                     ORDER BY open_review.updated_at DESC, open_review.review_id DESC
@@ -1091,11 +1093,14 @@ def quarantine_listing(
             continue
         path = Path(str(physical)).expanduser()
         try:
-            path.resolve().relative_to(trash)
+            category = str(path.resolve().parent.relative_to(trash))
         except ValueError:
             continue
         resolved = str(path.resolve())
-        linked_paths.add(resolved)
+        if not row["purged_at"]:
+            # A purged operation no longer owns its path: a new file there is
+            # listed (as untracked), not hidden behind the old record.
+            linked_paths.add(resolved)
         exists = path.is_file() and not path.is_symlink()
         item_state = "purged" if row["purged_at"] else "present" if exists else "missing"
         stat = path.stat() if exists else None
@@ -1103,7 +1108,8 @@ def quarantine_listing(
             **dict(row),
             "name": path.name,
             "path": resolved,
-            "category": str(path.parent.relative_to(trash)),
+            # From the resolved path: /var vs /private/var must not raise.
+            "category": category,
             "physical_state": item_state,
             "size": stat.st_size if stat else None,
             "modified_at": stat.st_mtime if stat else None,

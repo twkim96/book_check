@@ -472,7 +472,12 @@ def resolve_work_route(
     )):
         if not value:
             continue
-        key, _ = normalize_alias_key(kind, value)
+        try:
+            key, _ = normalize_alias_key(kind, value)
+        except ValueError:
+            # e.g. a [[...]]-protected title that is only a status word: it
+            # cannot match an alias, which must not abort intake or preview.
+            continue
         row = conn.execute(
             """
             SELECT wa.*, w.status AS work_status

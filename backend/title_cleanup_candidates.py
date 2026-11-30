@@ -22,6 +22,7 @@ from normalizer import (
 from project_paths import FILE_INDEX, STATE_DB
 from title_cleanup_rules import apply_title_cleanup_rules, rule_ids
 from platform_catalog import strip_platform_title_labels, titles_match
+from state_repository import sqlite_file_uri
 
 
 PLATFORMS = ("series", "kakao", "novelpia")
@@ -333,7 +334,7 @@ def audit_candidates(
         raise FileNotFoundError(f"state DB not found: {state_db}")
     index_path = Path(index_path).expanduser().resolve() if index_path else None
     index_before = _sha256_file(index_path)
-    uri = f"file:{state_db.as_posix()}?mode=ro"
+    uri = sqlite_file_uri(state_db, "mode=ro")
     conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
     try:

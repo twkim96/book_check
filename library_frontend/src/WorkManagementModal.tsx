@@ -5,6 +5,7 @@ import { Modal, PlanCheck, Top } from "./ManagementModals";
 import type {
   JobRecord,
   RepresentativePlan,
+  RetiredDecisionPreview,
   WorkAliasPlan,
   WorkAliasRetirePlan,
   WorkManagementDetail,
@@ -12,6 +13,17 @@ import type {
   WorkSplitPlan,
 } from "./types";
 
+
+const retiredVerdictLabels: Record<string, string> = {
+  same_content: "같은 내용",
+  same_work_distinct_variant: "같은 작품 다른 판본",
+  distinct_work: "서로 다른 작품",
+};
+
+function RetiredDecisionList({ decisions }: { decisions: RetiredDecisionPreview[] }) {
+  if (decisions.length === 0) return null;
+  return <div className="inline-notice"><span>실행하면 결과와 모순되는 사람 판단 {decisions.length}개를 함께 퇴역합니다: {decisions.map((row) => `#${row.decision_id} ${retiredVerdictLabels[row.verdict] ?? row.verdict} (판본 ${row.left_variant_id}↔${row.right_variant_id})`).join(", ")}</span></div>;
+}
 
 function toggleNumber(value: number, values: number[], setValues: (next: number[]) => void) {
   setValues(values.includes(value) ? values.filter((item) => item !== value) : [...values, value]);
@@ -160,7 +172,7 @@ export function WorkManagementModal({
         <summary>다른 작품으로 병합</summary>
         <p className="management-description">현재 작품의 variant·폴더·alias를 대상 작품으로 옮기고 현재 work는 이력 보존 상태로 퇴역합니다. 파일 bytes는 움직이지 않습니다.</p>
         <div className="management-form"><label className="management-wide">대상 work ID<input type="number" min="1" value={targetWorkId} onChange={(event) => { setTargetWorkId(event.target.value); setMergePlan(undefined); }}/></label></div>
-        {mergePlan && <><div className="management-impact"><span>이동 판본<strong>{mergePlan.item_count}개</strong></span><span>edition 전환 폴더<strong>{mergePlan.demoted_folder_ids.join(", ") || "없음"}</strong></span></div><PlanCheck sha={mergePlan.plan_sha256} blockers={mergePlan.blocked_reasons}/></>}
+        {mergePlan && <><div className="management-impact"><span>이동 판본<strong>{mergePlan.item_count}개</strong></span><span>edition 전환 폴더<strong>{mergePlan.demoted_folder_ids.join(", ") || "없음"}</strong></span><span>퇴역할 사람 판단<strong>{mergePlan.retired_decisions.length}개</strong></span></div><RetiredDecisionList decisions={mergePlan.retired_decisions}/><PlanCheck sha={mergePlan.plan_sha256} blockers={mergePlan.blocked_reasons}/></>}
         <footer><button className="button secondary" disabled={busy || !targetWorkId} onClick={previewMerge}>병합 계획 확인</button><button className="button primary" disabled={busy || !mergePlan?.apply_available} onClick={applyMerge}>작품 병합</button></footer>
       </details>
 
@@ -171,7 +183,7 @@ export function WorkManagementModal({
         <div className="management-choice-list"><strong>판본</strong>{detail.variants.filter((item) => item.status === "active").map((variant) => <label key={variant.variant_id}><input type="checkbox" checked={splitVariants.includes(variant.variant_id)} onChange={() => { toggleNumber(variant.variant_id, splitVariants, setSplitVariants); invalidateSplit(); }}/><span>#{variant.variant_id} {variant.variant_kind} · 파일 {variant.active_file_count}개 · 대표 {variant.representative_file_id ?? "없음"}</span></label>)}</div>
         <div className="management-choice-list"><strong>함께 옮길 폴더</strong>{detail.folders.filter((item) => item.state === "active").map((folder) => <label key={folder.folder_id}><input type="checkbox" checked={splitFolders.includes(folder.folder_id)} onChange={() => { toggleNumber(folder.folder_id, splitFolders, setSplitFolders); invalidateSplit(); }}/><span>#{folder.folder_id} {folder.role} · {folder.canonical_path}</span></label>)}</div>
         <div className="management-choice-list"><strong>함께 옮길 별칭</strong>{detail.aliases.filter((item) => item.active).map((alias) => <label key={alias.alias_id}><input type="checkbox" checked={splitAliases.includes(alias.alias_id)} onChange={() => { toggleNumber(alias.alias_id, splitAliases, setSplitAliases); invalidateSplit(); }}/><span>#{alias.alias_id} {alias.alias_kind} · {alias.alias_display}</span></label>)}</div>
-        {splitPlan && <><div className="management-impact"><span>이동 판본<strong>{splitPlan.item_count}개</strong></span><span>경로 해제 alias<strong>{splitPlan.cleared_alias_routes.join(", ") || "없음"}</strong></span></div><PlanCheck sha={splitPlan.plan_sha256} blockers={splitPlan.blocked_reasons}/></>}
+        {splitPlan && <><div className="management-impact"><span>이동 판본<strong>{splitPlan.item_count}개</strong></span><span>경로 해제 alias<strong>{splitPlan.cleared_alias_routes.join(", ") || "없음"}</strong></span><span>퇴역할 사람 판단<strong>{splitPlan.retired_decisions.length}개</strong></span></div><RetiredDecisionList decisions={splitPlan.retired_decisions}/><PlanCheck sha={splitPlan.plan_sha256} blockers={splitPlan.blocked_reasons}/></>}
         <footer><button className="button secondary" disabled={busy || !splitTitle.trim() || !splitVariants.length} onClick={previewSplit}>분리 계획 확인</button><button className="button primary" disabled={busy || !splitPlan?.apply_available} onClick={applySplit}>새 작품으로 분리</button></footer>
       </details>
 

@@ -8,6 +8,7 @@ import stat
 from pathlib import Path
 from typing import Mapping, Sequence
 
+import unicodedata
 import decision_store
 from bare_volume_context import context_name
 from dedup_mutations import _ensure_intake_fingerprint, _file_state, _preflight
@@ -466,7 +467,15 @@ def hold_folderling_volume_conflict(
         ensure_directory_nofollow(destination_dir)
         destination = destination_dir / source_path.name
         counter = 1
-        while destination.exists() or destination.is_symlink():
+
+        def taken(candidate):
+            # Also a path an inactive DB row still owns (UNIQUE canonical_path).
+            return candidate.exists() or candidate.is_symlink() or conn.execute(
+                "SELECT 1 FROM files WHERE canonical_path = ? LIMIT 1",
+                (decision_store.canonicalize_path(candidate),),
+            ).fetchone() is not None
+
+        while taken(destination):
             destination = destination_dir / (
                 f"{source_path.stem}_conflict_{counter}{source_path.suffix}"
             )
@@ -1012,6 +1021,59 @@ def link_volume_relationships(
     return {"work_bucket_id": work_id, "variant_ids": variants}
 
 
+def refresh_folder_context(conn, file_ids, folders) -> None:
+    """Re-derive context-proven bare-volume metadata after a same-name move.
+
+    ``upsert_file_analysis`` re-parses the bare filename alone; a
+    ``Title 3.epub`` proven by its siblings would lose its series core. The
+    moved files and their new folder-mates are the context evidence.
+    """
+    ids = {str(file_id) for file_id in file_ids}
+    for folder in {decision_store.canonicalize_path(path) for path in folders}:
+        pattern = (folder.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                   + os.sep + "%")
+        ids.update(str(row[0]) for row in conn.execute(
+            "SELECT file_id FROM files WHERE active = 1 AND canonical_path LIKE ? ESCAPE '\\'",
+            (pattern,),
+        ))
+    if ids:
+        decision_store.sync_contextual_bare_volume_metadata(
+            conn, target_sources=("house",), evidence_sources=("house",), eligible_file_ids=ids,
+        )
+
+
+def _assert_volume_destinations_free(conn, staged, destination_root: Path) -> None:
+    """Check every destination before the first move.
+
+    A conflict found mid-loop would leave earlier volumes moved (fs_done)
+    and later ones not. Checks the disk (also case-insensitively: APFS), the
+    DB's unique canonical_path (an inactive row may still own a free-looking
+    path) and duplicates inside the batch.
+    """
+    try:
+        existing = {unicodedata.normalize("NFC", name).casefold(): name
+                    for name in os.listdir(destination_root)}
+    except FileNotFoundError:
+        existing = {}
+    seen = set()
+    for record in staged:
+        source_path = Path(record["source_path"])
+        destination = destination_root / source_path.name
+        if source_path == destination:
+            continue
+        key = unicodedata.normalize("NFC", destination.name).casefold()
+        if key in seen:
+            raise FileExistsError(f"volume batch has two copies for one destination: {destination}")
+        seen.add(key)
+        if destination.exists() or destination.is_symlink() or key in existing:
+            raise FileExistsError(f"volume destination exists: {destination}")
+        if conn.execute(
+            "SELECT 1 FROM files WHERE canonical_path = ? AND file_id <> ? LIMIT 1",
+            (decision_store.canonicalize_path(destination), record["file_id"]),
+        ).fetchone():
+            raise FileExistsError(f"volume destination path is registered to another file: {destination}")
+
+
 def merge_staged_volume_group(
     conn,
     *,
@@ -1033,6 +1095,7 @@ def merge_staged_volume_group(
             actual_run, destination_root, "house_root"
         )
         ensure_directory_nofollow(destination_root)
+        _assert_volume_destinations_free(conn, staged, destination_root)
 
         for index, record in enumerate(staged, start=1):
             stage_now = inspect_regular_file(record["stage_path"])
@@ -1127,6 +1190,7 @@ def merge_staged_volume_group(
                 decision_store.transition_operation(
                     conn, record["operation_id"], "db_done"
                 )
+            refresh_folder_context(conn, [record["file_id"] for record in moved], [destination_root])
         with decision_store.transaction(conn):
             for record in moved:
                 decision_store.transition_operation(
@@ -1149,13 +1213,29 @@ def merge_staged_volume_group(
         }
 
 
+def active_managed_folder_paths(state_db) -> set[str]:
+    """Canonical paths of the folders a work still owns (work_folders)."""
+    conn = decision_store.connect_state_db_readonly(state_db)
+    try:
+        return {row[0] for row in conn.execute(
+            "SELECT canonical_path FROM work_folders WHERE state = 'active'")}
+    finally:
+        conn.close()
+
+
 def remove_empty_source_folders(
-    source_paths: Sequence[str], *, house_root: Path, destination_root: Path
+    source_paths: Sequence[str], *, house_root: Path, destination_root: Path,
+    state_db=None,
 ) -> list[str]:
-    """Remove only empty work folders, never the house or chosung category roots."""
+    """Remove only empty work folders, never the house or chosung category roots.
+
+    A folder registered as a managed work folder is kept even when empty:
+    removing it would leave Doctor with managed_folder_missing.
+    """
 
     house_root = Path(house_root).resolve()
     destination_root = Path(destination_root).resolve()
+    managed = active_managed_folder_paths(state_db) if state_db is not None else set()
     removed = []
     parents = sorted(
         {Path(value).resolve().parent for value in source_paths},
@@ -1170,6 +1250,8 @@ def remove_empty_source_folders(
         except ValueError:
             continue
         while len(relative.parts) > 1 and parent != destination_root:
+            if decision_store.canonicalize_path(parent) in managed:
+                break
             try:
                 parent.rmdir()
             except OSError:

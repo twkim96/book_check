@@ -230,13 +230,10 @@ def build_sheet_snapshot(
             ORDER BY a.core_title, f.canonical_path
             """
         ).fetchall()
+        # Every active house file, analyzed or not: an unanalyzed file must
+        # stop the export instead of silently shrinking the shared sheet.
         expected = conn.execute(
-            """
-            SELECT COUNT(*)
-            FROM files AS f
-            JOIN file_analysis AS a ON a.file_id = f.file_id
-            WHERE f.active = 1 AND f.source = 'house'
-            """
+            "SELECT COUNT(*) FROM files AS f WHERE f.active = 1 AND f.source = 'house'"
         ).fetchone()[0]
         if len(file_rows) != expected:
             raise RuntimeError(

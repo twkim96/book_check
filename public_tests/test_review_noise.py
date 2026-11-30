@@ -752,3 +752,59 @@ def test_review_queue_merges_database_relation_with_its_physical_queue_file(
     assert item["kind"] == "database"
     assert item["physical_state"] == "quarantined"
     assert item["path"] == str(queued.resolve())
+
+
+def test_only_disjoint_epub_coordinates_suppress_a_metadata_review():
+    from review_noise import diagnostic_only_review_reason
+
+    def reason(left, right):
+        return diagnostic_only_review_reason(
+            "metadata_only", left_name=left, right_name=right, left_core="작품", right_core="작품")
+
+    for left, right in [
+        ("작품 1-5권 합본.epub", "작품 1권.epub"), ("작품 1부 1-3권.epub", "작품 1부 2권.epub"),
+        ("작품 본편.epub", "작품 1권.epub"), ("작품 외전 1-3.epub", "작품 외전 2.epub"),
+        ("작품 1-5권 (외전포함).epub", "작품 1-5권.epub"), ("작품 1권 (외전 포함).epub", "작품 1권.epub"),
+        ("작품 100.epub", "작품 200.epub"), ("작품 (본편+외전).epub", "작품.epub"),
+    ]:
+        assert reason(left, right) is None, (left, right)
+    for left, right in [("작품 1권.epub", "작품 2권.epub"), ("작품 1부 1권.epub", "작품 2부 1권.epub"),
+                        ("작품 1-3권.epub", "작품 4-6권.epub")]:
+        assert reason(left, right) is not None, (left, right)
+
+
+def test_reconcile_never_collapses_a_manual_review_into_metadata_noise(tmp_path):
+    house, _temp, state_db, args = _audit_fixture(
+        tmp_path,
+        names=["수동 검토 작품 5권.epub", "수동 검토 작품 05권.epub"],
+    )
+    duplicate_auditor.run_audit(args)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with decision_store.transaction(conn):
+            conn.execute(
+                "UPDATE review_items SET state = 'superseded' "
+                "WHERE state IN ('pending', 'deferred')"
+            )
+        first, second = (
+            row["file_id"]
+            for row in conn.execute("SELECT file_id FROM files ORDER BY canonical_path")
+        )
+        manual = decision_store.add_review_item(
+            conn, candidate_file_id=first, reference_file_id=second,
+            classification="manual_review",
+        )
+        noise = decision_store.add_review_item(
+            conn, candidate_file_id=second, reference_file_id=first,
+            classification="metadata_only",
+        )
+        with decision_store.transaction(conn):
+            review_noise.reconcile_open_reviews(conn)
+        states = dict(conn.execute(
+            "SELECT review_id, state FROM review_items WHERE review_id IN (?, ?)",
+            (manual, noise),
+        ).fetchall())
+        assert states[manual] == "pending"
+        assert states[noise] == "superseded"
+    finally:
+        conn.close()

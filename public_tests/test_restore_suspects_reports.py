@@ -36,3 +36,14 @@ def test_restore_preview_reads_json_only_dedup_report(tmp_path):
     assert parse_log_moves(report) == {
         "검토 작품.txt": [("house", "ㄱ/검토 작품.txt")]
     }
+
+
+def test_a_mistyped_or_incomplete_restore_argument_is_refused():
+    import pytest
+
+    import restore_suspects
+
+    for argv in (["--file_id", "x", "--run"], ["--run", "--file-id"], ["--review-id", "--run"]):
+        with pytest.raises(ValueError):
+            restore_suspects.parse_args(argv)
+    assert restore_suspects.parse_args(["--file-id", "abc", "--run"])["file_id"] == "abc"

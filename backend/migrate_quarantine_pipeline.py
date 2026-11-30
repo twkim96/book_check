@@ -38,6 +38,7 @@ import quarantine_pipeline
 from fingerprint_payloads import validate_anchor_payload_storage
 from state_repository import QUARANTINE_PIPELINE_MIGRATION_GATE, _migrate_quarantine_pipeline_schema_connection
 from state_schema import QUARANTINE_OPERATION_ACTIONS
+from state_repository import sqlite_file_uri
 
 SOURCE_SCHEMA = 19
 TARGET_SCHEMA = 20
@@ -210,7 +211,7 @@ def build_plan(state_db: Path, *, allow_dirty: bool = False) -> dict:
 
 
 def _validate_backup(path: Path, plan: dict) -> None:
-    conn = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True, timeout=5)
+    conn = sqlite3.connect(sqlite_file_uri(path.resolve(), "mode=ro"), uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON")
     try:
@@ -233,7 +234,7 @@ def _create_verified_backup(state_db: Path, partial: Path, final: Path, plan: di
     final.parent.mkdir(parents=True, exist_ok=True)
     if final.exists() or partial.exists():
         raise RuntimeError("pre-commit migration backup already exists")
-    source = sqlite3.connect(f"file:{state_db.as_posix()}?mode=ro", uri=True, timeout=5)
+    source = sqlite3.connect(sqlite_file_uri(state_db, "mode=ro"), uri=True, timeout=5)
     destination = sqlite3.connect(str(partial))
     try:
         source.backup(destination)

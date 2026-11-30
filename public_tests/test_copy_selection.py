@@ -222,3 +222,69 @@ def test_cached_limited_copy_result_still_reports_coverage_limit(tmp_path, monke
     cached=duplicate_auditor.run_audit(args)
     assert cached.stats['pair_cache_hits']>0
     assert cached.coverage_limited and 'copy_selection_limited_pairs'in cached.coverage_reasons
+
+
+def test_a_divider_inside_a_repeated_block_is_still_a_repeat():
+    good = _lines()
+    good[1030] = "-" * 12          # a scene divider inside the later-repeated block
+    bad = good[:2000] + good[1000:1070] + good[2060:]
+    result = assess_copy_pair(_sequence(good), _sequence(bad))
+    assert result['action'] == 'prefer_copy' and result['preferred_side'] == 'left'
+    assert 'right' not in copy_selection.unique_material_sides(result)
+
+
+def test_recall_does_not_promote_a_proven_different_body(tmp_path, monkeypatch):
+    house, temp = tmp_path/'house', tmp_path/'temp'; house.mkdir(); temp.mkdir()
+    left = [f"왼쪽{n:05d}:" + hashlib.sha256(f"L{n}".encode()).hexdigest() + "왼쪽 작품만의 사건 전개입니다." for n in range(6000)]
+    right = [f"오른{n:05d}:" + hashlib.sha256(f"R{n}".encode()).hexdigest() + "오른쪽 작품만의 사건 전개입니다." for n in range(6000)]
+    (house/'첫째작품 1-100.txt').write_text('\n'.join(left))
+    (house/'둘째작품 1-100.txt').write_text('\n'.join(right))
+    index = tmp_path/'file_index.json'
+    generate_file_list([str(house)], str(tmp_path/'file_list.json'), str(index))
+
+    def recall_this_pair(records, **_kwargs):   # signatures matched (e.g. shared notices)
+        paths = sorted(records)
+        return [(paths[0], paths[1], {})], {}, []
+    monkeypatch.setattr(duplicate_auditor, "recall_signature_pairs", recall_this_pair)
+    args = duplicate_auditor.build_parser().parse_args(['--house',str(house),'--temp',str(temp),'--index',str(index),'--content-recall-sweep'])
+    report = duplicate_auditor.run_audit(args)
+    recalled = [r for r in report.results if 'global_content_signatures' in r['candidate_reasons']]
+    assert recalled
+    assert all(r['classification'] != 'longer_unresolved' for r in recalled), [r['classification'] for r in recalled]
+
+
+def test_a_managed_variant_member_never_enters_the_cleanup_queue(tmp_path):
+    import pytest
+
+    from dedup_mutations import _ensure_intake_fingerprint, _file_state, house_review_move
+
+    house, temp, state_db, _index, reference = _prepare_managed_reference(
+        tmp_path, "관리 작품 1-3.txt", "관리 본문\n" * 50,
+        extra_house_files=[("관리 작품 판본 1-3.txt", "관리 본문\n" * 50)],
+    )
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        rows = {Path(row["canonical_path"]).name: row
+                for row in conn.execute("SELECT file_id, canonical_path, variant_id FROM files")}
+        member = rows["관리 작품 판본 1-3.txt"]["file_id"]
+        _ensure_intake_fingerprint(conn, _file_state(conn, member))
+        with decision_store.transaction(conn):
+            # A non-representative, unprotected member of the managed variant.
+            conn.execute(
+                "UPDATE files SET variant_id = ?, assignment_state = 'managed', "
+                "assignment_origin = 'human_decision' WHERE file_id = ?",
+                (rows[reference.name]["variant_id"], member),
+            )
+    finally:
+        conn.close()
+    run_id, _manifest = decision_store.prepare_actual_run(state_db, house, temp)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with pytest.raises(RuntimeError, match="representative or managed variant"):
+            house_review_move(
+                conn, review_id=1, move_file_id=member,
+                keep_file_id=rows[reference.name]["file_id"], classification="near_identical",
+                queue_dir=temp / "trash_bin" / "queue", run_id=run_id,
+            )
+    finally:
+        conn.close()

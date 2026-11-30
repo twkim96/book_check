@@ -392,6 +392,9 @@ def load_index_entries(
         if not is_supported_file(name):
             continue
         rel_path = normalize_nfc(entry.get("rel_path", ""))
+        # The index is data: an absolute or ``..`` path never leaves house_dir.
+        if os.path.isabs(rel_path) or ".." in Path(rel_path).parts:
+            continue
         path = os.path.join(house_dir, rel_path) if rel_path else os.path.join(house_dir, name)
         if not os.path.exists(path):
             continue
@@ -467,7 +470,7 @@ def scan_temp_files(temp_dir):
                 continue
 
             src_path = os.path.join(root, filename)
-            if not os.path.isfile(src_path):
+            if os.path.islink(src_path) or not os.path.isfile(src_path):
                 continue
 
             # 휴지통에서 옮겨졌을 수 있는 _suspect_N 같은 꼬리표를 먼저 제거한다.
@@ -1378,6 +1381,13 @@ def build_auditor_report_relations(report, entries, excluded_paths=()):
     return relations
 
 
+# Every class that can adopt or quarantine automatically: one input matching
+# several managed representatives through any of them is left for a person.
+MULTI_REPRESENTATIVE_CLASSES = AUDITOR_STRONG_CLASSES | {
+    "ordered_body_match", "contained_exact", "contained_version",
+}
+
+
 def find_multi_representative_candidates(exact_groups, report, entries):
     """Return temp paths directly matching more than one managed representative."""
     by_source_rel = {
@@ -1407,7 +1417,7 @@ def find_multi_representative_candidates(exact_groups, report, entries):
         for result in getattr(report, "results", []):
             if (
                 result.get("origin") != "auditor_aux"
-                or result.get("classification") not in AUDITOR_STRONG_CLASSES
+                or result.get("classification") not in MULTI_REPRESENTATIVE_CLASSES
             ):
                 continue
             resolved = []
@@ -1661,6 +1671,10 @@ def _managed_exact_records(
                     record["action"] = "managed_report_only"
                     records.append(record)
                     continue
+                if _human_veto(conn, entry["file_id"], keep["file_id"]):
+                    record["action"] = "human_decision_veto"
+                    records.append(record)
+                    continue
                 if dry_run:
                     records.append(record)
                     continue
@@ -1749,6 +1763,8 @@ def cleanup_post_intake_exact_duplicates(
             ):
                 continue
             if source_file_id in handled_sources:
+                continue
+            if _human_veto(conn, source_file_id, candidate["keep_file_id"]):
                 continue
             result = exact_quarantine(
                 conn,
@@ -1851,6 +1867,8 @@ def cleanup_relationship_preserving_queue_exact_duplicates(
     try:
         for pair in _relationship_preserving_queue_exact_pairs(conn):
             source, keep = pair["source"], pair["keep"]
+            if _human_veto(conn, source["file_id"], keep["file_id"]):
+                continue
             result = exact_quarantine(
                 conn,
                 source_file_id=source["file_id"],
@@ -2019,11 +2037,15 @@ def cleanup_pending_queue_strong_reviews(
                 row["classification"], row["evidence_json"]
             ):
                 continue
-            if decision_store.suppress_open_reviews_for_active_distinct_decision(
-                conn,
-                row["candidate_file_id"],
-                row["reference_file_id"],
-            ) is not None:
+            with decision_store.transaction(conn):
+                # Outside a transaction this write opened an implicit one that
+                # the next transaction() refused as nested (or close rolled back).
+                suppressed = decision_store.suppress_open_reviews_for_active_distinct_decision(
+                    conn,
+                    row["candidate_file_id"],
+                    row["reference_file_id"],
+                )
+            if suppressed is not None:
                 continue
 
             left = entry("candidate", row)
@@ -2136,6 +2158,12 @@ def cleanup_pending_queue_strong_reviews(
     return records
 
 
+def _human_veto(conn, discard_file_id, keep_file_id):
+    from dedup_mutations import human_veto_reason
+
+    return human_veto_reason(conn, discard_file_id, keep_file_id)
+
+
 def _review_id_for_pair(conn, candidate_file_id, reference_file_id):
     row = conn.execute(
         """
@@ -2167,6 +2195,29 @@ def _review_id_for_unordered_pair(conn, left_file_id, right_file_id, classificat
     return row[0] if row else None
 
 
+def _copy_review_requested(evidence):
+    """Copy evidence asks for an AI/merge read, identity established or not.
+
+    Below the identity threshold the auditor stores the assessment as
+    ``copy_selection_diagnostic``; a missing middle chapter must still keep
+    both originals in place (duplicate policy), not fall through to the
+    generic warning move.
+    """
+    evidence = evidence if isinstance(evidence, dict) else {}
+    return needs_copy_review(evidence.get("copy_selection")) or needs_copy_review(
+        evidence.get("copy_selection_diagnostic"))
+
+
+def _copy_preferred_entry(relation):
+    """The relation side copy evidence prefers, if any."""
+    evidence = relation.get("evidence") or {}
+    for key in ("copy_selection", "copy_selection_diagnostic"):
+        side = (evidence.get(key) or {}).get("preferred_side")
+        if side in {"left", "right"}:
+            return relation.get(side)
+    return None
+
+
 def _auditor_relation_queue_eligible(classification, left, right, evidence=None):
     """본문을 읽지 못한 서로 다른 제목을 유사도만으로 격리하지 않는다."""
     evidence = evidence if isinstance(evidence, dict) else {}
@@ -2193,7 +2244,7 @@ def _auditor_relation_queue_eligible(classification, left, right, evidence=None)
 def _contained_upgrade_direction(relation):
     """Return (shorter, longer) only for an automatic strict-version upgrade."""
     evidence = relation.get("evidence") or {}
-    if evidence.get("title_independent_candidate_only") or needs_copy_review(evidence.get("copy_selection")):
+    if evidence.get("title_independent_candidate_only") or _copy_review_requested(evidence):
         return None
     if relation.get("classification") not in {"contained_exact", "contained_version"}:
         return None
@@ -2832,6 +2883,8 @@ def _managed_auditor_queue_records(
         review_id = _review_id_for_pair(conn, entry["file_id"], reference["file_id"])
         if review_id is None:
             return
+        if _human_veto(conn, entry["file_id"], reference["file_id"]):
+            return
         record = {
             "dry_run": dry_run,
             "core_title": reference.get("core_title") or entry.get("core_title"),
@@ -2895,6 +2948,8 @@ def _managed_auditor_queue_records(
             conn, entry["file_id"], reference["file_id"], classification
         )
         if review_id is None:
+            return
+        if _human_veto(conn, entry["file_id"], reference["file_id"]):
             return
         record = {
             "dry_run": dry_run,
@@ -3219,6 +3274,12 @@ def _managed_auditor_queue_records(
             classification = relation["classification"]
             if classification not in HUMAN_REVIEW_CLASSES:
                 continue
+            if classification in AUDITOR_STRONG_CLASSES:
+                # Strong relations mutate only through build_auditor_suspect_groups,
+                # whose pairwise/component vetoes (sibling volumes, several
+                # protected or managed representatives, legacy_unresolved)
+                # already ran; a vetoed one stays in blocked_strong_relations.
+                continue
             left, right = relation["left"], relation["right"]
             if {left.get("source"), right.get("source")} != {"house", "temp"}:
                 continue
@@ -3286,6 +3347,19 @@ def _managed_auditor_queue_records(
             if keep is temp_entry:
                 for relation, _, house_entry in relations:
                     if house_entry["path"] in queued_paths:
+                        continue
+                    preferred = _copy_preferred_entry(relation)
+                    if _copy_review_requested(relation.get("evidence")) or (
+                        preferred is not None and preferred.get("path") == house_entry["path"]
+                    ):
+                        # Body evidence says the house copy must not leave:
+                        # it is the better copy, or the pair needs an AI read
+                        # (e.g. a chapter missing from the incoming copy).
+                        # Hold the incoming copy for review instead.
+                        queue_temp(
+                            temp_entry, house_entry, relation["classification"],
+                            warning_dir, "warning", relation.get("evidence"),
+                        )
                         continue
                     queue_house(
                         house_entry,
@@ -3435,14 +3509,19 @@ def write_review_log(
     }
     temporary_path = structured_path + ".tmp"
     try:
+        # kind/summary stay first so the report list can summarize from a
+        # bounded prefix; nested values keep their sorted keys.
+        ordered_payload = {
+            key: json.loads(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str))
+            for key, value in structured_payload.items()
+        }
         with open(temporary_path, "w", encoding="utf-8") as stream:
             json.dump(
-                structured_payload,
+                ordered_payload,
                 stream,
                 ensure_ascii=False,
                 indent=2,
-                sort_keys=True,
-                default=str,
+                sort_keys=False,
             )
         os.replace(temporary_path, structured_path)
     except OSError as exc:

@@ -18,6 +18,7 @@ import decision_store
 import platform_catalog
 from mutation_io import mutation_lock_for_roots
 from project_paths import FILE_INDEX, HOUSE_DIR, STATE_DB, TEMP_DIR
+from state_repository import sqlite_file_uri
 
 
 NOVELPIA_AUTH_RETRY_SETTING_KEY = "platform_novelpia_auth_retry_once_v1"
@@ -221,7 +222,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _schema_version(path: Path) -> int:
     if not path.exists():
         return 0
-    conn = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True)
+    conn = sqlite3.connect(sqlite_file_uri(path.resolve(), "mode=ro"), uri=True)
     try:
         return conn.execute("PRAGMA user_version").fetchone()[0]
     finally:
@@ -264,6 +265,8 @@ def ensure_catalog_schema(state_db_path: str) -> Optional[Path]:
                     "first use a compatible staged upgrader to reach schema 17; "
                     "the payload migrator accepts only schema 17/18"
                 )
+            elif original_version == 19:
+                guidance = "run migrate_quarantine_pipeline.py --run first"
             else:
                 guidance = "run migrate_fingerprint_payloads.py --run first"
             raise RuntimeError(

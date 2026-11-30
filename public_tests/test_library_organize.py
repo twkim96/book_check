@@ -922,3 +922,52 @@ def test_folder_quarantine_rejects_symlink_source_without_moving_target(tmp_path
     assert link.is_symlink()
     assert target.is_dir()
     assert source.is_file()
+
+
+def test_a_retired_work_cannot_receive_a_managed_folder(tmp_path):
+    import sqlite3
+
+    state_db, house, temp, _, _, _, _ = _fixture(tmp_path)
+    work_id = _work(state_db)
+    raw = sqlite3.connect(str(state_db))
+    try:
+        raw.execute("UPDATE works SET status = 'retired' WHERE work_bucket_id = ?", (work_id,))
+        raw.commit()
+    finally:
+        raw.close()
+    plan = managed_folder_preview(
+        state_db, house_dir=house, work_bucket_id=work_id,
+        parent_directory=str(house / "ㄱ"), folder_name="퇴역 작품", role="primary",
+    )
+    assert plan["apply_available"] is False
+    assert "work_not_active" in plan["blocked_reasons"]
+
+
+def test_folder_adopt_rejects_a_book_changed_after_the_actual_manifest(tmp_path, monkeypatch):
+    import sqlite3
+
+    state_db, house, temp, _, source, _, _ = _fixture(tmp_path)
+    folder = source.parent
+    work_id = _work(state_db, "바뀐 폴더 작품")
+    plan = managed_folder_adopt_preview(
+        state_db, house_dir=house, folder_path=str(folder), work_bucket_id=work_id, role="primary",
+    )
+    original_prepare = decision_store.prepare_actual_run
+
+    def prepare_then_change(*args, **kwargs):
+        result = original_prepare(*args, **kwargs)
+        source.write_bytes(b"changed after approval")
+        return result
+
+    monkeypatch.setattr(decision_store, "prepare_actual_run", prepare_then_change)
+    with pytest.raises(RuntimeError, match="folder contents changed after confirmation"):
+        apply_managed_folder_adopt(
+            state_db, house_dir=house, temp_dir=temp, folder_path=str(folder),
+            work_bucket_id=work_id, role="primary",
+            confirm_count=plan["item_count"], confirm_plan_sha256=plan["plan_sha256"],
+        )
+    raw = sqlite3.connect(str(state_db))
+    try:
+        assert raw.execute("SELECT COUNT(*) FROM work_folders WHERE state = 'active'").fetchone()[0] == 0
+    finally:
+        raw.close()

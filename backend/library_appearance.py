@@ -69,14 +69,22 @@ def write_appearance(
     settings = normalize_appearance(payload)
     store_path = Path(path)
     store_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = store_path.with_suffix(store_path.suffix + ".tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        handle.write(
-            json.dumps(settings, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-        )
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, store_path)
+    # A per-write temporary name: concurrent PUTs (Waitress threads) must not
+    # share one ``.tmp`` that another request already renamed away.
+    temporary = store_path.with_name(f".{store_path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("x", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(settings, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            )
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, store_path)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
     try:
         os.chmod(store_path, 0o600)
     except OSError:

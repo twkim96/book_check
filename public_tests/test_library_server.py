@@ -1103,6 +1103,7 @@ def test_folderling_is_ready_for_actionable_strong_review_without_temp_input(
     assert descriptor["target_count"] == 1
     assert descriptor["preview"] == {
         "intake_count": 0,
+        "review_action_count": 0,
         "actionable_strong_review_count": 1,
         "decided_review_cleanup_count": 0,
     }
@@ -2695,3 +2696,140 @@ def test_api_rejects_non_loopback_host_and_cross_origin(tmp_path):
         headers={"Host": "localhost", "Origin": "http://localhost"},
     )
     assert allowed.status_code == 200
+
+
+def test_shutdown_finishes_the_running_job_and_never_starts_queued_ones(tmp_path):
+    import threading
+
+    from library_jobs import JobRunner
+
+    store = JobStore(tmp_path / "runtime")
+    runner = JobRunner(store)
+    release = threading.Event()
+    started = threading.Event()
+    ran = []
+
+    def slow(payload, progress):
+        started.set()
+        release.wait(5)
+        ran.append(payload["n"])
+        return {}
+
+    runner.register("synthetic", slow)
+    first = runner.enqueue("synthetic", {"n": 1})
+    second = runner.enqueue("synthetic", {"n": 2})
+    assert started.wait(5)
+    stopper = threading.Thread(target=runner.shutdown, kwargs={"wait": True})
+    stopper.start()
+    release.set()
+    stopper.join(5)
+    assert not stopper.is_alive()
+    assert ran == [1]
+    assert store.get(first["job_id"])["state"] == "succeeded"
+    assert store.get(second["job_id"])["state"] == "queued"
+
+
+
+def test_folderling_is_ready_when_only_the_review_inbox_has_files(tmp_path):
+    from library_services import LibraryServiceRegistry
+    from review_actions import action_directories
+
+    state_db = tmp_path / "state.sqlite3"
+    decision_store.initialize_state_db(state_db).close()
+    house, temp = tmp_path / "house", tmp_path / "temp"
+    house.mkdir()
+    delete_dir = action_directories(temp)["delete"]
+    delete_dir.mkdir(parents=True)
+    (delete_dir / "지울 검토본.txt").write_text("본문", encoding="utf-8")
+    registry = LibraryServiceRegistry(
+        state_db=state_db, house_dir=house, temp_dir=temp,
+        index_path=tmp_path / "index.json", project_root=tmp_path,
+        runner=JobRunner(JobStore(tmp_path / "runtime")),
+    )
+    descriptor = registry.descriptor("folderling")
+    assert descriptor["preview"]["review_action_count"] == 1
+    assert descriptor["blocked_code"] != "no_targets"
+
+
+def test_general_book_review_waits_for_a_running_job(tmp_path):
+    state_db = tmp_path / "state.sqlite3"
+    decision_store.initialize_state_db(state_db).close()
+    app = create_app(
+        state_db=state_db, house_dir=tmp_path / "house", temp_dir=tmp_path / "temp",
+        index_path=tmp_path / "index.json", runtime_dir=tmp_path / "runtime",
+        frontend_dist=tmp_path / "dist",
+    )
+    store = app.extensions["library_job_runner"].store
+    record = store.create("management_purge", {})
+    store.update(record["job_id"], state="running", stage="running")
+    response = app.test_client().post("/api/general-books/review", json={
+        "file_id": "f", "review_token": "t", "candidate_id": "c"})
+    assert response.status_code == 409
+    assert response.get_json()["error"]["code"] == "job_active"
+
+
+def test_a_failed_index_refresh_marks_the_job_for_review(tmp_path, monkeypatch):
+    import scanner
+    from library_review import _refresh_review_index
+
+    state_db = tmp_path / "state.sqlite3"
+    decision_store.initialize_state_db(state_db).close()
+    (tmp_path / "house").mkdir()
+    monkeypatch.setattr(scanner, "generate_file_list_from_state_db", lambda *a, **k: {"ok": False})
+    result = _refresh_review_index(state_db=state_db, house_dir=tmp_path / "house",
+                                   index_path=tmp_path / "file_index.json")
+    assert result["index_updated"] is False
+    assert result["_job_state"] == "needs_review"
+    assert "extension_index_synced" not in result   # not the project index
+
+
+def test_health_and_unsafe_requests_share_the_local_boundary(tmp_path):
+    app, _ = _server_fixture(tmp_path)
+    client = app.test_client()
+
+    assert client.get("/health", headers={"Host": "attacker.example:9012"}).status_code == 403
+    assert client.get("/health", headers={"Host": "evil@127.0.0.1:9012"}).status_code == 403
+    assert client.get("/health", headers={"Host": "localhost"}).status_code == 200
+
+    cross_site = client.post(
+        "/api/jobs/missing/cancel",
+        headers={"Host": "localhost", "Sec-Fetch-Site": "cross-site"},
+        data="x=1", content_type="application/x-www-form-urlencoded",
+    )
+    assert cross_site.status_code == 403
+    assert cross_site.get_json()["error"]["code"] == "origin_rejected"
+
+
+def test_a_blocked_queued_plan_needs_review_instead_of_failing():
+    import pytest
+
+    import library_server
+    from library_jobs import JobNeedsReview
+
+    for message in (
+        "work merge is blocked: target_retired",
+        "folder quarantine is blocked: alias_route",
+        "file relocation identity changed after approval",
+    ):
+        def handler(_payload, _progress, message=message):
+            raise RuntimeError(message)
+
+        with pytest.raises(JobNeedsReview):
+            library_server._queued_mutation_handler(handler)({}, None)
+
+
+def test_platform_update_with_lookup_errors_is_not_plain_success(tmp_path, monkeypatch):
+    import run_platform_catalog
+
+    app, _ = _server_fixture(tmp_path)
+    registry = app.extensions["library_service_registry"]
+    monkeypatch.setattr(run_platform_catalog, "run", lambda _args, *, progress: {
+        "selected_titles": 3,
+        "selected_platforms": 3,
+        "status_counts": {"error": 3},
+    })
+    result = registry._run_platform(
+        "refresh", ("--all",), lambda *args, **kwargs: None,
+    )
+    assert result["_job_state"] == "needs_review"
+    assert "잔여 3건" in result["_job_message"]

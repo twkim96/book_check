@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+import http.client
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import fcntl
@@ -13,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 import time
@@ -144,10 +146,17 @@ def fetch_identity(target: Target) -> WebIdentity:
     with urlopen(request, timeout=12) as response:
         if not matches_product(response.geturl(), target.product_no):
             raise CollectionError("web_product_redirect")
-        page = response.read(2_000_001)
+        try:
+            page = response.read(2_000_001)
+        except http.client.HTTPException as exc:
+            raise CollectionError("web_page_incomplete") from exc
         if len(page) > 2_000_000:
             raise CollectionError("web_page_too_large")
-        return parse_identity(page.decode(response.headers.get_content_charset() or "utf-8"), target)
+        try:
+            text = page.decode(response.headers.get_content_charset() or "utf-8")
+        except LookupError:
+            text = page.decode("utf-8", "replace")
+        return parse_identity(text, target)
 
 
 def bounds(node: ET.Element) -> tuple[int, int, int, int] | None:
@@ -288,12 +297,19 @@ class Phone:
         raw = self.run("exec-out", "cat", self.dump_path)
         # Delete after reading so a later failed dump cannot reuse this screen.
         self.run("shell", "rm", "-f", self.dump_path)
-        return ET.fromstring(raw)
+        try:
+            return ET.fromstring(raw)
+        except ET.ParseError as exc:
+            # A truncated dump is a transient screen read, retried like one.
+            raise CollectionError("app_screen_unavailable") from exc
 
     def open_work(self, content_id: str) -> None:
+        if not valid_id(content_id):
+            raise CollectionError("invalid_content_id")
+        # ``adb shell`` re-joins its arguments for the device shell: quote the URI.
         output = self.run(
             "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW",
-            "-d", f"naverbooks://titleend?contentId={content_id}", "-p", PACKAGE,
+            "-d", shlex.quote(f"naverbooks://titleend?contentId={content_id}"), "-p", PACKAGE,
         )
         if "Status: ok" not in output:
             raise CollectionError("app_open_failed")
@@ -367,7 +383,8 @@ def collect_with_recovery(phone: Phone, identity: WebIdentity, log) -> dict:
 
 
 def select_targets(state_db: Path, product_numbers: list[str]) -> list[Target]:
-    with decision_store.connect_state_db_readonly(state_db) as conn:
+    # sqlite3's context manager does not close; a long batch must not pin a read snapshot.
+    with closing(decision_store.connect_state_db_readonly(state_db)) as conn:
         sql = """
             SELECT title_key, remote_id, remote_title
             FROM catalog_platform_stats
@@ -376,7 +393,7 @@ def select_targets(state_db: Path, product_numbers: list[str]) -> list[Target]:
         """
         if product_numbers:
             sql += f" AND remote_id IN ({','.join('?' for _ in product_numbers)})"
-        rows = conn.execute(sql + " ORDER BY title_key", product_numbers)
+        rows = conn.execute(sql + " ORDER BY title_key", product_numbers).fetchall()
         return [Target(row["title_key"], row["remote_id"], row["remote_title"]) for row in rows]
 
 
@@ -409,7 +426,11 @@ def needs_collection(previous: dict | None, retry_unresolved: bool) -> bool:
 def hold_phone(serial: str):
     name = hashlib.sha256(serial.encode()).hexdigest()[:16]
     path = Path(tempfile.gettempdir()) / f"file-check-series-{name}.lock"
-    with path.open("a") as lock:
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    if os.fstat(descriptor).st_uid != os.getuid():
+        os.close(descriptor)
+        raise SystemExit("The device lock file belongs to another user.")
+    with os.fdopen(descriptor, "a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

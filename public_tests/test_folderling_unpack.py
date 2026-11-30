@@ -187,3 +187,87 @@ def test_folderling_keeps_custom_state_db_through_authorized_workflow(tmp_path):
         assert decision_store.doctor_issues(conn) == []
     finally:
         conn.close()
+
+
+def test_a_blocked_book_inside_a_folder_blocks_the_folder_intake(tmp_path, monkeypatch):
+    script_dir = tmp_path / "project"
+    house = tmp_path / "house"
+    temp = tmp_path / "temp"
+    state_db = script_dir / ".dedup_state" / "dedup_decisions.sqlite3"
+    script_dir.mkdir()
+    house.mkdir()
+    (script_dir / "extension").mkdir()
+    folder = temp / "차단 작품"
+    folder.mkdir(parents=True)
+    blocked = folder / "차단 작품 1권.txt"
+    blocked.write_text("관리 작품 둘과 겹치는 본문", encoding="utf-8")
+    (folder / "차단 작품 2권.txt").write_text("다른 권 본문", encoding="utf-8")
+    decision_store.initialize_state_db(state_db).close()
+    assert generate_file_list([str(house)], str(script_dir / "file_list.json"),
+                              str(script_dir / "file_index.json"), state_db_path=str(state_db))
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        backup = decision_store.backup_state_db(conn, state_db.parent / "backups" / "before-block.sqlite3")
+        decision_store.issue_actual_run_token(conn, str(backup), house_dir=house, temp_dir=temp)
+    finally:
+        conn.close()
+    real_clean = folderling.clean_duplicates
+
+    def clean_and_block(*args, **kwargs):   # the audit blocks the book inside the folder
+        summary = real_clean(*args, **kwargs)
+        summary["blocked_intake_paths"] = [str(blocked.resolve())]
+        return summary
+    monkeypatch.setattr(folderling, "clean_duplicates", clean_and_block)
+
+    folderling._process_items_with_lock_held(
+        str(temp), str(house), str(script_dir), state_db_path=str(state_db))
+
+    assert blocked.is_file(), "the blocked book stays in temp"
+    assert not any(house.rglob("차단 작품 1권.txt"))
+
+
+def test_title_cleanup_collision_holders_unpack_instead_of_becoming_work_folders():
+    assert folderling.is_unpack_source_dir("title_cleanup_collision_1")
+    assert folderling.is_unpack_source_dir("title_cleanup_collision_12")
+    assert not folderling.is_unpack_source_dir("title_cleanup_collision")
+    assert not folderling.is_unpack_source_dir("작품 title_cleanup_collision_1")
+
+
+def test_a_failing_final_doctor_still_closes_the_actual_run(tmp_path, monkeypatch):
+    import sys
+
+    import pytest
+
+    script_dir = tmp_path / "project"
+    state_db = tmp_path / "state" / "state.sqlite3"
+    house = tmp_path / "house"
+    temp = tmp_path / "temp"
+    for path in (script_dir / "extension", house, temp):
+        path.mkdir(parents=True)
+    (temp / "마지막 검사 작품 1-3 완.txt").write_text("final doctor body", encoding="utf-8")
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        backup = decision_store.backup_state_db(conn, state_db.parent / "backups" / "b.sqlite3")
+        decision_store.issue_actual_run_token(conn, str(backup), house_dir=house, temp_dir=temp)
+    finally:
+        conn.close()
+
+    original = decision_store.doctor_issues
+
+    def failing_final_doctor(*args, **kwargs):
+        if sys._getframe(1).f_code.co_name == "_process_items_with_lock_held":
+            raise RuntimeError("synthetic final Doctor failure")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(decision_store, "doctor_issues", failing_final_doctor)
+    with pytest.raises(RuntimeError, match="synthetic final Doctor failure"):
+        folderling._process_items_with_lock_held(
+            str(temp), str(house), str(script_dir), state_db_path=str(state_db)
+        )
+    conn = decision_store.connect_state_db_readonly(state_db)
+    try:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM actual_runs WHERE state IN ('approved', 'active')"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()

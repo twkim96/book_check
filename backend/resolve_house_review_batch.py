@@ -41,6 +41,22 @@ from run_folderling_one_button import _prune_folderling_backups
 from project_paths import FILE_INDEX, FILE_LIST, PROJECT_ROOT, STATE_DB
 
 
+def _index_targets(house, state_db):
+    """Index files for this run: the project's own only for the real library.
+
+    A run against another house or state DB (rehearsal, test) writes a
+    private index beside its DB and never touches the browser extension copy.
+    """
+    from project_paths import HOUSE_DIR
+
+    if (Path(house).resolve() == Path(HOUSE_DIR).resolve()
+            and Path(state_db).resolve() == Path(STATE_DB).resolve()):
+        return FILE_LIST, FILE_INDEX, True
+    base = Path(state_db).parent
+    return base / "file_list.json", base / "file_index.json", False
+
+
+
 DEFAULT_DB = STATE_DB
 QUEUE_FRAGMENT = "/trash_bin/house_human_review/"
 REPORT_SCHEMA_VERSION = 2
@@ -1446,16 +1462,18 @@ def execute(
                             conn, item["file_id"], reason="user_selected_restore"
                         )
                 decision_store.stamp_superseded_human_disposition_snapshots(conn)
+                file_list, file_index, project_index = _index_targets(house, state_db)
                 index_ok = folderling.generate_file_list(
-                    [house], str(FILE_LIST),
-                    str(FILE_INDEX), state_db_path=state_db, temp_root=temp,
+                    [house], str(file_list),
+                    str(file_index), state_db_path=state_db, temp_root=temp,
                 )
                 if not index_ok:
                     raise RuntimeError("file list/index generation failed")
-                folderling.sync_house_index(str(FILE_INDEX), house)
-                folderling.sync_extension_index(
-                    str(FILE_INDEX), str(PROJECT_ROOT)
-                )
+                folderling.sync_house_index(str(file_index), house)
+                if project_index:
+                    folderling.sync_extension_index(
+                        str(file_index), str(PROJECT_ROOT)
+                    )
                 _prune_folderling_backups(
                     state_db, Path(state_db).parent / "backups"
                 )

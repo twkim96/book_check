@@ -1095,3 +1095,244 @@ def test_loose_title_ordered_upgrade_replays_pinned_body_before_quarantine(
     assert Path(longer["path"]).is_file()
     assert not Path(shorter["path"]).exists()
     assert Path(records[0]["dest_path"]).is_file()
+
+
+
+def test_interrupted_restore_of_a_house_review_move_recovers(tmp_path, monkeypatch):
+    house, temp = tmp_path / "house", tmp_path / "temp"
+    house.mkdir()
+    temp.mkdir()
+    state_db = tmp_path / ".state" / "dedup.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        keep = _add_text(conn, temp / "batch" / "복원 작품 1-10 완.txt", "temp", "기준 본문\n" * 50)
+        moved = _add_text(conn, house / "ㅂ" / "복원 작품 1-10.txt", "house", "기존 본문\n" * 50)
+        review_id = _add_review(conn, keep, moved, "longer_unresolved")
+    finally:
+        conn.close()
+    original = house / "ㅂ" / "복원 작품 1-10.txt"
+    with mutation_lock_for_roots(house, temp, "test-house-review-move"):
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            run_id = _approve(conn, state_db, house, temp)
+            queued = dedup_mutations.house_review_move(
+                conn, review_id=review_id, move_file_id=moved["file_id"], keep_file_id=keep["file_id"],
+                classification="longer_unresolved", queue_dir=temp / "trash_bin" / "warning", run_id=run_id,
+            )
+            decision_store.finish_actual_run(conn, run_id, success=True)
+        finally:
+            conn.close()
+    real_transition = decision_store.transition_operation
+
+    def crash_before_db(conn, operation_id, state, **kwargs):
+        if state == "db_done":
+            raise KeyboardInterrupt
+        return real_transition(conn, operation_id, state, **kwargs)
+
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        monkeypatch.setattr(decision_store, "transition_operation", crash_before_db)
+        with pytest.raises(KeyboardInterrupt):
+            decision_store.restore_committed_queue_file(conn, moved["file_id"])
+        monkeypatch.undo()
+        unfinished = conn.execute(
+            "SELECT operation_id FROM operations WHERE action = 'queue_restore' AND state = 'fs_done'"
+        ).fetchone()
+        assert unfinished is not None and original.is_file()
+        assert decision_store.recover_interrupted_operation(conn, unfinished[0]) == "rolled_back"
+        row = conn.execute("SELECT canonical_path, source FROM files WHERE file_id = ?",
+                           (moved["file_id"],)).fetchone()
+        assert (row["canonical_path"], row["source"]) == (queued["destination"], "queue")
+        assert Path(queued["destination"]).is_file() and not original.exists()
+    finally:
+        conn.close()
+
+
+
+def test_near_identical_queue_copy_with_a_unique_tail_is_not_quarantined(tmp_path):
+    house = tmp_path / "house"
+    temp = tmp_path / "temp"
+    house.mkdir()
+    temp.mkdir()
+    state_db = tmp_path / ".state" / "dedup.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        body = "".join(f"{index:05d} 말미 검사용 공통 본문 고유 문장입니다.\n" for index in range(10_000))
+        # ~3,000 unique chars: within the 2% gap of the discard, but material.
+        tail = "".join(f"에필로그 {index:03d} 이 사본에만 있는 고유한 결말 문장입니다.\n" for index in range(100))
+        keep = _add_text(conn, house / "ㅁ" / "말미 작품 1-300 완.txt", "house", body)
+        discard = _add_text(conn, temp / "trash_bin" / "warning" / "말미 작품 1-300 완.txt", "queue", body + tail)
+        review_id = _add_review(conn, discard, keep, "near_identical")
+    finally:
+        conn.close()
+    with mutation_lock_for_roots(house, temp, "test-unique-tail"):
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            run_id = _approve(conn, state_db, house, temp)
+        finally:
+            conn.close()
+        records = deduplicator.cleanup_pending_queue_strong_reviews(
+            str(state_db), str(house), str(temp), run_id
+        )
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            state = conn.execute("SELECT state FROM review_items WHERE review_id = ?", (review_id,)).fetchone()[0]
+            decision_store.finish_actual_run(conn, run_id, success=True)
+        finally:
+            conn.close()
+    assert records == []
+    assert Path(discard["path"]).is_file(), "the copy with the unique ending must stay"
+    assert state in {"pending", "deferred"}
+
+
+def test_human_decisions_veto_every_automatic_quarantine(tmp_path):
+    import json
+
+    import dedup_mutations
+
+    assert issubclass(dedup_mutations.HumanDecisionVeto, dedup_mutations.OrderedBodyMatchNotProven)
+    assert issubclass(dedup_mutations.HumanDecisionVeto, dedup_mutations.ContainedUpgradeNotProven)
+    state_db = tmp_path / "state.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        a = _add_text(conn, tmp_path / "house" / "가.txt", "house", "가 본문\n" * 10)
+        b = _add_text(conn, tmp_path / "temp" / "나.txt", "temp", "나 본문\n" * 10)
+        assert dedup_mutations.human_veto_reason(conn, a["file_id"], b["file_id"]) is None
+        shas = dict(conn.execute(
+            "SELECT f.file_id, fp.raw_sha256 FROM files f JOIN fingerprints fp "
+            "ON fp.fingerprint_id = f.current_fingerprint_id").fetchall())
+        with decision_store.transaction(conn):   # the person restored both copies
+            conn.execute(
+                "INSERT INTO review_items(candidate_file_id, reference_file_id, left_fingerprint_id, "
+                "right_fingerprint_id, classification, state, evidence_json) VALUES (?,?,?,?,?,?,?)",
+                (a["file_id"], b["file_id"], a["fingerprint_id"], b["fingerprint_id"], "near_identical",
+                 "superseded", json.dumps({"human_disposition": "user_selected_restore",
+                                           "human_disposition_raw_sha256": shas})))
+        assert dedup_mutations.human_veto_reason(conn, b["file_id"], a["file_id"]) == "user_selected_restore"
+    finally:
+        conn.close()
+
+
+def test_a_protected_queue_file_moved_to_the_delete_inbox_is_refused(tmp_path):
+    import os
+
+    import review_actions
+
+    house, temp = tmp_path / "house", tmp_path / "temp"
+    house.mkdir()
+    temp.mkdir()
+    state_db = tmp_path / ".state" / "dedup.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        keep = _add_text(conn, temp / "batch" / "보호 작품 1-10 완.txt", "temp", "기준 본문\n" * 50)
+        moved = _add_text(conn, house / "ㅂ" / "보호 작품 1-10.txt", "house", "기존 본문\n" * 50)
+        review_id = _add_review(conn, keep, moved, "longer_unresolved")
+    finally:
+        conn.close()
+    with mutation_lock_for_roots(house, temp, "test-protected-action"):
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            run_id = _approve(conn, state_db, house, temp)
+            queued = dedup_mutations.house_review_move(
+                conn, review_id=review_id, move_file_id=moved["file_id"], keep_file_id=keep["file_id"],
+                classification="longer_unresolved", queue_dir=temp / "trash_bin" / "warning", run_id=run_id,
+            )
+            decision_store.finish_actual_run(conn, run_id, success=True)
+        finally:
+            conn.close()
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with decision_store.transaction(conn):   # a person protected this copy
+            conn.execute("UPDATE files SET protected = 1 WHERE file_id = ?", (moved["file_id"],))
+        delete_dir = review_actions.action_directories(temp)["delete"]
+        delete_dir.mkdir(parents=True)
+        os.rename(queued["destination"], delete_dir / Path(queued["destination"]).name)
+        with pytest.raises(RuntimeError, match="protected/representative"):
+            review_actions.claim_external_action_moves(conn, temp)
+    finally:
+        conn.close()
+
+
+def test_a_db_linked_queue_file_is_listed_under_its_physical_category(tmp_path):
+    import library_catalog
+
+    temp = tmp_path / "temp"
+    state_db = tmp_path / ".state" / "dedup.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        keep = _add_text(conn, tmp_path / "house" / "ㄱ" / "목록 작품 1-10 완.txt", "house", "기준\n" * 20)
+        queued = _add_text(conn, temp / "trash_bin" / "warning" / "목록 작품 1-10.txt", "queue", "대기\n" * 20)
+        review_id = _add_review(conn, queued, keep, "longer_unresolved")
+        with decision_store.transaction(conn):
+            conn.execute("UPDATE review_items SET queue_path = ? WHERE review_id = ?", (queued["path"], review_id))
+    finally:
+        conn.close()
+    listing = library_catalog.review_queue_listing(state_db, temp, category="warning", audience="all")
+    assert [item["review_id"] for item in listing["items"] if item["kind"] == "database"] == [review_id]
+    assert listing["total_visible"] == 1
+
+
+def test_cli_discard_runs_under_a_fresh_actual_run_and_manifest(tmp_path, capsys):
+    import dedup_decisions
+
+    house, temp = tmp_path / "house", tmp_path / "temp"
+    house.mkdir()
+    temp.mkdir()
+    state_db = tmp_path / ".state" / "dedup.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        keep = _add_text(conn, temp / "batch" / "폐기 작품 1-10 완.txt", "temp", "같은 본문\n" * 50)
+        moved = _add_text(conn, house / "ㅍ" / "폐기 작품 1-10.txt", "house", "같은 본문 \n" * 50)
+        review_id = _add_review(conn, keep, moved, "longer_unresolved")
+    finally:
+        conn.close()
+    with mutation_lock_for_roots(house, temp, "test-cli-discard"):
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            origin_run = _approve(conn, state_db, house, temp)
+            dedup_mutations.house_review_move(
+                conn, review_id=review_id, move_file_id=moved["file_id"], keep_file_id=keep["file_id"],
+                classification="longer_unresolved", queue_dir=temp / "trash_bin" / "warning", run_id=origin_run,
+            )
+            dedup_mutations.ingest_to_house(
+                conn, source_file_id=keep["file_id"], destination=house / "ㅍ" / "폐기 작품 1-10 완.txt",
+                run_id=origin_run)
+            decision_store.finish_actual_run(conn, origin_run, success=True)
+        finally:
+            conn.close()
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        open_review = conn.execute(
+            "SELECT review_id, candidate_file_id, reference_file_id FROM review_items "
+            "WHERE state IN ('pending','deferred') ORDER BY review_id DESC LIMIT 1").fetchone()
+        assert open_review is not None
+        sources = dict(conn.execute("SELECT file_id, source FROM files").fetchall())
+        pair = [open_review["candidate_file_id"], open_review["reference_file_id"]]
+        assert sorted(sources[f] for f in pair) == ["house", "queue"]
+        house_side = next(f for f in pair if sources[f] == "house")
+        queue_side = next(f for f in pair if sources[f] == "queue")
+        fps = dict(conn.execute("SELECT file_id, current_fingerprint_id FROM files").fetchall())
+        with decision_store.transaction(conn):   # decide on a queue -> house review
+            conn.execute("UPDATE review_items SET state = 'superseded' WHERE review_id = ?",
+                         (open_review["review_id"],))
+            decided_review = conn.execute(
+                "INSERT INTO review_items(candidate_file_id, reference_file_id, left_fingerprint_id, "
+                "right_fingerprint_id, classification, evidence_json) VALUES (?,?,?,?, 'longer_unresolved', '{}')",
+                (queue_side, house_side, fps[queue_side], fps[house_side])).lastrowid
+        decision_store.apply_decision(      # unmanaged pair: the reference becomes representative
+            conn, review_id=decided_review, candidate_file_id=queue_side,
+            reference_file_id=house_side, verdict="same_content")
+    finally:
+        conn.close()
+    args = dedup_decisions.build_parser().parse_args([
+        "--state-db", str(state_db), "--house", str(house), "--temp", str(temp),
+        "discard", "--review-id", str(decided_review), "--run"])
+    dedup_decisions.run(args)
+    conn = decision_store.connect_state_db_readonly(state_db)
+    try:
+        op = conn.execute("SELECT run_id FROM operations WHERE action = 'human_quarantine'").fetchone()
+        run = conn.execute("SELECT state, manifest_path FROM actual_runs WHERE run_id = ?", (op[0],)).fetchone()
+    finally:
+        conn.close()
+    assert op[0] != origin_run, "a new, approved run owns the move"
+    assert run[0] == "finished" and run[1]

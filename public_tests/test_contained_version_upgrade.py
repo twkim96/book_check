@@ -222,3 +222,31 @@ def test_contained_author_conflict_remains_warning_only(tmp_path):
     assert (temp / "trash_bin" / "warning" / incoming.name).exists()
     assert summary["contained_upgrade_count"] == 0
     assert summary["warning_count"] == 1
+
+
+def test_non_prefix_contained_upgrade_records_its_copy_evidence(tmp_path):
+    import json
+    import sqlite3
+
+    short_body = "".join(
+        f"{number:05d} 고유한 합성 본문 문장입니다.\n" for number in range(3_000)
+    )
+    shifted_long = ("별도 머리말 " * 80) + short_body + ("추가 회차 " * 400)
+    house, temp, state_db, index, old, _, _ = _prepare_managed_reference(
+        tmp_path, "합성기록 1-100화.txt", short_body
+    )
+    (temp / "합성기록 1-150화.txt").write_text(shifted_long, encoding="utf-8")
+
+    summary = _run(house, temp, state_db, index)
+    assert summary["contained_upgrade_count"] == 1
+    conn = sqlite3.connect(str(state_db))
+    try:
+        source = conn.execute(
+            "SELECT e.evidence_source FROM quarantine_evidence e JOIN operations o "
+            "ON o.operation_id = e.operation_id WHERE o.action = 'user_quarantine'").fetchone()[0]
+        evidence = [json.loads(row[0]) for row in conn.execute(
+            "SELECT evidence_json FROM review_items WHERE classification = 'contained_version'")]
+    finally:
+        conn.close()
+    assert source == "commit"
+    assert any("copy_selection_revalidated" in item for item in evidence)

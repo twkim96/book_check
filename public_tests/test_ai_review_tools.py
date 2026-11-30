@@ -135,3 +135,17 @@ def test_readonly_limits_and_safe_output(tmp_path):
     assert out.stat().st_mode & 0o777 == 0o600
     assert subprocess.run(cmd, capture_output=True).returncode != 0
     assert [(p.read_bytes(), p.stat().st_mtime_ns) for p in (a, b)] == original
+
+
+def test_parent_reference_and_missing_evidence_are_refused(tmp_path, monkeypatch):
+    import sys
+
+    import pytest
+
+    import ai_review_tools
+
+    with pytest.raises(ValueError, match="unsafe"):
+        ai_review_tools._resolve("OEBPS/text/ch1.xhtml", "../../..")
+    monkeypatch.setattr(sys, "argv", ["ai_review_tools.py", "--left", str(tmp_path / "없음1.txt"),
+                                      "--right", str(tmp_path / "없음2.txt")])
+    assert ai_review_tools.main() == 1

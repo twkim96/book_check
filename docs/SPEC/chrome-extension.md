@@ -8,7 +8,7 @@ canonical 소스는 Git에서 추적되는 `extension/`이다. MV3 module servic
 2. Scanner가 만든 `file_index.json`을 팝업에서 업로드하거나 배포된 bundled index를 사용한다. legacy 이름 배열 `file_list.json`도 호환한다.
 3. 소스 변경 뒤 확장과 대상 탭을 새로고침한다. 브라우저가 실행 중인 이전 content script는 새 소스를 자동 반영하지 않는다.
 
-로컬 파일과 Chrome 다운로드 기록을 검색한다. 업로드는 v2 core/author/max/effective_max/unit/complete를 보존하고 runtime 오류를 표시한다. bundled index 실패 시 저장된 로컬 index를 유지한다. Python/JS normalizer parity는 [개발 검증](../development/setup.md#검증)을 따른다.
+로컬 파일과 Chrome 다운로드 기록을 검색한다. 업로드는 v2 core/author/max/effective_max/unit/complete와 모호 범위·시작/끝 회차를 보존하고 runtime 오류를 표시한다. 수동 업로드 index는 `source: manual`과 업로드 시각을 meta에 남기며, 그보다 오래 생성된 bundled index가 덮어쓰지 않는다. bundled index 실패 시 저장된 로컬 index를 유지하고, 검색 데이터 로딩이 실패해도 다음 검색에서 다시 시도한다. JS normalizer의 percent 해독은 Python `unquote`처럼 잘못된 바이트만 U+FFFD로 바꾼다. 검색 실패는 팝업에 오류로 표시하고 "중복 없음"으로 보이지 않는다. 검색 캐시 key는 구분자·단위를 보존한 질의다(`1-5권` ≠ `15권`). 보유 판정은 질의와 같은 단위의 강한 일치를 먼저 비교한다. Python/JS normalizer parity는 [개발 검증](../development/setup.md#검증)을 따른다.
 
 ## 지원 사이트와 선택 검색
 

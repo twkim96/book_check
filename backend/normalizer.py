@@ -184,9 +184,15 @@ def _normalize_for_analysis(value):
     return normalize_nfc(value).translate(_ANALYSIS_PUNCT_TRANSLATION)
 
 
+_UNSAFE_NAME_CHARS_RE = re.compile(r"[/\\\x00-\x1f\x7f]")
+
+
 def normalize_filename(name):
     """파일명 또는 폴더명 표시 형태를 정리한다."""
     name = normalize_nfc(unquote(name.lstrip("\ufeff")))
+    # Decoding may yield path separators or control characters (%2F, %5C,
+    # %00): a filename stays one path segment.
+    name = _UNSAFE_NAME_CHARS_RE.sub(" ", name)
     name = name.replace("+", " ").replace("_", " ").strip()
     name = SOURCE_SITE_TAG_RE.sub(" ", name)
 
@@ -901,7 +907,10 @@ def extract_volume_number(filename):
         or re.search(r"\d+\s*부\s*[~\-,]?\s*\d+\s*부", base)
     )
     match_part_works = re.search(r"(?<!\d)(\d+)\s*부작", base)
-    part_matches = re.findall(r"(?<![\d~\-,])(\d+)\s*부(?!작)", base)
+    # `Lv2부터`·`1968부터`·`16.6부대`처럼 단위 뒤에 다른 낱말이 붙으면 좌표가
+    # 아니다. 붙여 쓸 수 있는 메타는 `완`·`외(전)`뿐이다.
+    part_matches = re.findall(r"(?<![\d.~\-,])(\d+)\s*부(?![가-힣])|(?<![\d.~\-,])(\d+)\s*부(?=[완외])", base)
+    part_matches = [left or right for left, right in part_matches]
     if complex_part:
         part = None
     elif match_part_works:
@@ -915,7 +924,8 @@ def extract_volume_number(filename):
     number = r"\d+(?:\.\d+)?"
     masked = re.sub(rf"{number}\s*권\s*[~\-]\s*{number}\s*권", " ", base)
     masked = re.sub(rf"{number}\s*[~\-]\s*{number}\s*권", " ", masked)
-    match_vol = re.search(rf"(?<![\d.])({number})\s*권", masked)
+    # `3권력자`처럼 권 뒤에 낱말이 이어지면 권 좌표가 아니다(`권완`·`권합`·`권외`·`권까지`는 메타).
+    match_vol = re.search(rf"(?<![\d.])({number})\s*권(?:(?![가-힣])|(?=[완합외까]))", masked)
     volume = None
     if match_vol:
         raw_volume = match_vol.group(1)

@@ -23,8 +23,9 @@ from html.parser import HTMLParser
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
-from urllib.parse import urlencode, urljoin, urlsplit
-from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
+from urllib.parse import quote, urlencode, urljoin, urlsplit
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
+import http.client
 
 import decision_store
 from normalizer import NORMALIZER_VERSION
@@ -58,6 +59,61 @@ _USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " \
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
 _KAKAO_BFF_ORIGIN = "https://bff-page.kakao.com"
 _NOVELPIA_ORIGIN = "https://novelpia.com"
+_REMOTE_ID_RE = re.compile(r"[0-9A-Za-z_-]{1,64}")
+_HTTP_RESPONSE_LIMIT = 8 * 1024 * 1024
+
+
+def _site_of(host: Optional[str]) -> str:
+    labels = (host or "").lower().rstrip(".").split(".")
+    return ".".join(labels[-2:])
+
+
+class _SameSiteRedirect(HTTPRedirectHandler):
+    """Follow redirects only to https on the requested site.
+
+    Cookies (NovelPia) and API keys (query strings) must never be carried to
+    another host or downgraded to http.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlsplit(newurl)
+        origin = urlsplit(req.full_url)
+        if (
+            target.scheme != "https"
+            or target.username or target.password
+            or target.port not in (None, 443)
+            or _site_of(target.hostname) != _site_of(origin.hostname)
+        ):
+            raise OSError(f"refused redirect to another site: {target.hostname}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _read_response_text(response) -> str:
+    """Bounded read; transport errors become OSError like the rest of urllib."""
+    try:
+        payload = response.read(_HTTP_RESPONSE_LIMIT + 1)
+    except http.client.HTTPException as exc:
+        raise OSError(f"incomplete platform response: {type(exc).__name__}") from exc
+    if len(payload) > _HTTP_RESPONSE_LIMIT:
+        raise OSError("oversized platform response")
+    headers = getattr(response, "headers", None)
+    encoding = headers.get_content_charset() if headers else None
+    try:
+        return payload.decode(encoding or "utf-8", "replace")
+    except LookupError:
+        return payload.decode("utf-8", "replace")
+
+
+def _path_remote_id(value) -> str:
+    """A remote ID that is safe to place in a URL path (no ``/``, ``.``, ``?``).
+
+    IDs come from platform responses or the DB; an authenticated NovelPia
+    request must never be steered to another endpoint by an odd ID.
+    """
+    text = str(value if value is not None else "").strip()
+    if not _REMOTE_ID_RE.fullmatch(text):
+        raise ValueError(f"unsafe remote ID: {text[:40]!r}")
+    return text
 _NOVELPIA_PLACEHOLDER_PATHS = frozenset({
     "/img/2025-novelpia2.jpg",
     "/img/novel/adult_cover_img.jpg",
@@ -97,7 +153,9 @@ class AuthenticatedNovelpiaClient:
         self._email = str(email).strip()
         self._password = str(password)
         self.timeout = timeout
-        self._opener = opener or build_opener(HTTPCookieProcessor(CookieJar()))
+        self._opener = opener or build_opener(
+            HTTPCookieProcessor(CookieJar()), _SameSiteRedirect()
+        )
         self._credential_loader = credential_loader
         self._logged_in = False
         self._lookup_count = 0
@@ -153,10 +211,7 @@ class AuthenticatedNovelpiaClient:
             })
         request = Request(url, data=data, headers=headers)
         with self._opener.open(request, timeout=self.timeout) as response:
-            payload = response.read()
-            response_headers = getattr(response, "headers", None)
-            encoding = response_headers.get_content_charset() if response_headers else None
-        return payload.decode(encoding or "utf-8", "replace")
+            return _read_response_text(response)
 
     def _request_json(self, url: str, *, data: Optional[bytes] = None) -> object:
         return json.loads(self._request_text(url, data=data))
@@ -248,13 +303,17 @@ class AuthenticatedNovelpiaClient:
         return self._request_json(url)
 
     def _lookup_once(
-        self, title: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS
+        self, title: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS,
+        author: Optional[str] = None,
     ) -> PlatformStat:
         try:
+            # The local author rejects a same-title work by another author,
+            # exactly as the public search does.
             return lookup_novelpia(
                 title,
                 self.fetch_json,
                 self.fetch_text,
+                author=author,
                 timeout=timeout,
             )
         except NovelpiaAuthenticationError:
@@ -274,6 +333,10 @@ class AuthenticatedNovelpiaClient:
         remote_id_text = str(remote_id or "").strip()
         if not remote_id_text:
             return _error("novelpia", RuntimeError("stored remote ID is missing"))
+        try:
+            remote_id_text = _path_remote_id(remote_id_text)
+        except ValueError as exc:
+            return _error("novelpia", exc)
         try:
             detail_page = self.fetch_text(
                 f"{_NOVELPIA_ORIGIN}/novel/{remote_id_text}", timeout
@@ -375,8 +438,11 @@ class AuthenticatedNovelpiaClient:
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         delay_seconds: float = 0,
         sleep: Callable[[float], None] = time.sleep,
+        authors: Optional[Sequence[Optional[str]]] = None,
     ) -> List[PlatformStat]:
         """Return only chunks whose authenticated session was verified afterward."""
+        if authors is not None and len(authors) != len(titles):
+            raise ValueError("authors must align with titles")
         if timeout <= 0:
             raise ValueError("timeout must be positive")
         if delay_seconds < 0:
@@ -385,9 +451,11 @@ class AuthenticatedNovelpiaClient:
         results: List[PlatformStat] = []
         for start in range(0, len(titles), NOVELPIA_AUTH_BATCH_SIZE):
             chunk = list(titles[start:start + NOVELPIA_AUTH_BATCH_SIZE])
+            chunk_authors = (list(authors[start:start + NOVELPIA_AUTH_BATCH_SIZE])
+                             if authors is not None else [None] * len(chunk))
             attempted = []
             for index, title in enumerate(chunk):
-                attempted.append(self._lookup_once(title, timeout=timeout))
+                attempted.append(self._lookup_once(title, timeout=timeout, author=chunk_authors[index]))
                 if index + 1 < len(chunk) and delay_seconds:
                     sleep(delay_seconds)
             try:
@@ -399,7 +467,7 @@ class AuthenticatedNovelpiaClient:
                 self.login()
                 attempted = []
                 for index, title in enumerate(chunk):
-                    attempted.append(self._lookup_once(title, timeout=timeout))
+                    attempted.append(self._lookup_once(title, timeout=timeout, author=chunk_authors[index]))
                     if index + 1 < len(chunk) and delay_seconds:
                         sleep(delay_seconds)
                 # A second expiry or verification error fails closed without
@@ -806,11 +874,9 @@ def _http_text(url: str, timeout: float) -> str:
         url,
         headers=headers,
     )
-    with urlopen(request, timeout=timeout) as response:  # nosec B310 - fixed public platform URLs
-        payload = response.read()
-        headers = getattr(response, "headers", None)
-        encoding = headers.get_content_charset() if headers else None
-    return payload.decode(encoding or "utf-8", "replace")
+    opener = build_opener(_SameSiteRedirect())
+    with opener.open(request, timeout=timeout) as response:  # nosec B310 - fixed public platform URLs
+        return _read_response_text(response)
 
 
 def _http_json(url: str, timeout: float) -> object:
@@ -1585,6 +1651,12 @@ def preview_existing_metric_refresh(
 
 
 def _canonical_remote_url(platform: str, remote_id: str) -> str:
+    # A stored link only: encode the ID as one path segment (never ``..``).
+    remote_id = str(remote_id).strip()
+    if remote_id in {"", ".", ".."}:
+        raise ValueError("remote ID cannot form a link")
+    if platform != "series":
+        remote_id = quote(remote_id, safe="")
     if platform == "series":
         return "https://series.naver.com/novel/detail.series?" + urlencode(
             {"productNo": remote_id}
@@ -1635,6 +1707,10 @@ def _validate_stat(
                 stat,
                 remote_url=_canonical_remote_url(stat.platform, str(stat.remote_id)),
             )
+    if stat.remote_url is not None and str(stat.remote_url).strip():
+        # Rendered as a link in the web UI: only a real https page may be stored.
+        if urlsplit(str(stat.remote_url).strip()).scheme != "https":
+            raise ValueError("remote_url must be an https URL")
         if require_metrics and not _has_metrics(stat):
             raise ValueError("ok platform stat requires at least one metric")
     if stat.cover_url is not None:
@@ -1693,13 +1769,16 @@ def _replace_platform_genre(
     genre: str,
     collected_at: str,
 ) -> None:
+    # An empty observation (NovelPia with an empty tag response) never erases
+    # a stored genre, just as an empty tag list keeps the stored tags.
     conn.execute(
         """
         UPDATE catalog_platform_stats
-        SET genre = ?, genre_collected_at = ?, updated_at = CURRENT_TIMESTAMP
+        SET genre = CASE WHEN ? = '' AND COALESCE(genre, '') != '' THEN genre ELSE ? END,
+            genre_collected_at = ?, updated_at = CURRENT_TIMESTAMP
         WHERE title_key = ? AND platform = ?
         """,
-        (genre, collected_at, title_key, platform),
+        (genre, genre, collected_at, title_key, platform),
     )
 
 
@@ -2787,7 +2866,10 @@ def _lookup_kakao_remote(
     timeout: float,
     fallback_view_count: Optional[int] = None,
 ) -> PlatformStat:
-    content_id = str(remote_id)
+    try:
+        content_id = _path_remote_id(remote_id)
+    except ValueError as exc:
+        return _error("kakao", exc)
     detail_url = f"https://page.kakao.com/content/{content_id}"
     overview_url = (
         f"{_KAKAO_BFF_ORIGIN}/api/gateway/api/v1/content/overview?"
@@ -3050,7 +3132,10 @@ def _lookup_novelpia_metadata_remote(
     fallback_title: Optional[str] = None,
 ) -> PlatformStat:
     """Read metadata from one stored NovelPia detail ID without title search."""
-    remote_id_text = str(remote_id)
+    try:
+        remote_id_text = _path_remote_id(remote_id)
+    except ValueError as exc:
+        return _error("novelpia", exc)
     detail_url = f"{_NOVELPIA_ORIGIN}/novel/{remote_id_text}"
     detail_page = fetch_text(detail_url, timeout)
     cover_url = _parse_open_graph_cover(detail_page, novelpia=True)
@@ -3139,7 +3224,10 @@ def lookup_novelpia(
     remote_id = candidate_ref.get("id")
     if remote_id is None or not str(remote_id).strip():
         return _error("novelpia", RuntimeError("matched NovelPia result has no remote ID"))
-    remote_id_text = str(remote_id) if remote_id is not None else None
+    try:
+        remote_id_text = _path_remote_id(remote_id)
+    except ValueError as exc:
+        return _error("novelpia", exc)
     try:
         tags = _novelpia_genre_tags(candidate)
     except Exception:
@@ -3473,6 +3561,7 @@ def _authenticated_lookup_batch(
     timeout: float,
     delay_seconds: float,
     sleep: Callable[[float], None],
+    authors: Optional[Sequence[Optional[str]]] = None,
 ) -> List[PlatformStat]:
     owner = getattr(lookup, "__self__", None)
     batch_lookup = getattr(owner, "lookup_batch", None)
@@ -3482,6 +3571,7 @@ def _authenticated_lookup_batch(
             timeout=timeout,
             delay_seconds=delay_seconds,
             sleep=sleep,
+            authors=authors,
         )
     results = []
     for index, title in enumerate(titles):
@@ -3663,6 +3753,7 @@ def refresh_authenticated_novelpia(
                 timeout=timeout,
                 delay_seconds=delay_seconds,
                 sleep=sleep,
+                authors=[target.title.author for target in chunk],
             )
             if len(stats) != len(chunk) or any(
                 stat.platform != "novelpia" for stat in stats
@@ -4018,6 +4109,9 @@ def refresh_missing_metadata(
                     novelpia_result.status != "ok"
                     or novelpia_result.genre is None
                     or novelpia_result.tags is None
+                    # An adult work's public page carries only the placeholder
+                    # cover (suppressed to None); the signed-in page has it.
+                    or novelpia_result.cover_url is None
                 ):
                     public_results = [
                         result for result in results if result.platform != "novelpia"
@@ -4096,12 +4190,21 @@ def resume_metadata_completion_cycles(
                 "pair_outcomes": [],
             }
         target_pairs: set[Tuple[str, str]] = set()
+        # Titles still held by an active house file; a pair whose title left
+        # the library (quarantined, purged, retitled) is closed, not retried
+        # forever as needs_review.
+        library_title_keys = {title.title_key for title in discover_catalog_titles(conn)}
         with decision_store.transaction(conn):
             for setting in rows:
                 cycle_id = str(setting["key"])[len(METADATA_COMPLETION_PREFIX):]
                 payload = _load_metadata_completion_cycle(conn, cycle_id)
                 for pair in payload["pairs"]:
                     state = str(pair.get("state") or "")
+                    if (state in {"awaiting_primary", "pending_metadata", "needs_review"}
+                            and str(pair["title_key"]) not in library_title_keys):
+                        pair["state"] = "retired"
+                        pair["last_outcome"] = "title_not_in_library"
+                        continue
                     if state == "awaiting_primary":
                         title_row = conn.execute(
                             "SELECT query_title, updated_at FROM catalog_titles WHERE title_key = ?",
@@ -4220,14 +4323,14 @@ def resume_metadata_completion_cycles(
                         "state": state,
                         "outcome": pair.get("last_outcome"),
                     })
-                    if state in {"completed", "primary_terminal"}:
+                    if state in {"completed", "primary_terminal", "retired"}:
                         completed_pairs += 1
                     elif state == "needs_review":
                         review_pairs += 1
                     elif state == "pending_metadata":
                         pending_pairs += 1
                 if all(
-                    pair.get("state") in {"completed", "primary_terminal"}
+                    pair.get("state") in {"completed", "primary_terminal", "retired"}
                     for pair in payload["pairs"]
                 ):
                     conn.execute(
@@ -4339,16 +4442,36 @@ def refresh_existing_metrics(
                     ),
                 })
 
+        def save_public_results_of_pending():
+            # The signed-in chunk failed: Series/Kakao metrics already read for
+            # these titles are still kept (increase-only); NovelPia is retried later.
+            for target, results in pending_authenticated:
+                public = [result for result in results if result.platform != "novelpia"]
+                if public:
+                    record_increased_platform_stats(
+                        conn, target.title.title_key, public,
+                        now=now(), expected_target=target,
+                    )
+            pending_authenticated.clear()
+
         def flush_authenticated():
             if not pending_authenticated:
                 return
-            authenticated_results = _authenticated_lookup_batch(
-                authenticated_novelpia_lookup,
-                [target.title.query_title for target, _results in pending_authenticated],
-                timeout=timeout,
-                delay_seconds=delay_seconds,
-                sleep=sleep,
-            )
+            try:
+                authenticated_results = _authenticated_lookup_batch(
+                    authenticated_novelpia_lookup,
+                    [target.title.query_title for target, _results in pending_authenticated],
+                    timeout=timeout,
+                    delay_seconds=delay_seconds,
+                    sleep=sleep,
+                    authors=[target.title.author for target, _results in pending_authenticated],
+                )
+            except BaseException:
+                try:
+                    save_public_results_of_pending()
+                except Exception:
+                    pass   # never mask the authentication failure
+                raise
             if len(authenticated_results) != len(pending_authenticated) or any(
                 result.platform != "novelpia" for result in authenticated_results
             ):
@@ -4595,6 +4718,7 @@ def refresh_catalog(
                 timeout=timeout,
                 delay_seconds=delay_seconds,
                 sleep=sleep,
+                authors=[target.title.author for target, _results in pending_authenticated],
             )
             if len(authenticated_results) != len(pending_authenticated) or any(
                 result.platform != "novelpia" for result in authenticated_results
@@ -4647,6 +4771,11 @@ def refresh_catalog(
                 raise RuntimeError("platform lookup did not return exactly the requested platforms")
             if (
                 authenticated_novelpia_lookup is not None
+                # Only a NovelPia pair this run selected (and whose row it
+                # CAS-checks and queues for completion) may take the
+                # authenticated result; other titles go through
+                # refresh_authenticated_novelpia.
+                and "novelpia" in target.platforms
                 and _all_platforms_not_found_after(
                     conn, target.title.title_key, results
                 )

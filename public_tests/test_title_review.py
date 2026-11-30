@@ -512,3 +512,78 @@ def test_interrupted_user_title_requeue_recovers_original_house_file(tmp_path):
         assert not destination.exists()
     finally:
         conn.close()
+
+
+def test_title_requeue_closes_the_retired_files_open_reviews(tmp_path):
+    state_db = tmp_path / ".dedup_state" / "dedup_decisions.sqlite3"
+    house = tmp_path / "house"
+    temp = tmp_path / "temp"
+    house.mkdir()
+    temp.mkdir()
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        old_file_id, _ = _add_case(conn, house, "검토 연결 작품 04.5권.txt",
+                                   {"series": "not_found", "kakao": "not_found", "novelpia": "not_found"})
+        other = house / "검토 상대 작품.txt"
+        other.write_text("상대 본문", encoding="utf-8")
+        with decision_store.transaction(conn):
+            other_row = decision_store.reconcile_file_metadata(conn, other, source="house")
+        from dedup_mutations import _ensure_intake_fingerprint, _file_state
+
+        for fid in (old_file_id, other_row["file_id"]):
+            _ensure_intake_fingerprint(conn, _file_state(conn, fid))
+        fps = dict(conn.execute("SELECT file_id, current_fingerprint_id FROM files").fetchall())
+        with decision_store.transaction(conn):
+            review_id = conn.execute(
+                "INSERT INTO review_items(candidate_file_id, reference_file_id, left_fingerprint_id, "
+                "right_fingerprint_id, classification, evidence_json) VALUES (?,?,?,?, 'metadata_only', '{}')",
+                (old_file_id, other_row["file_id"], fps[old_file_id], fps[other_row["file_id"]])).lastrowid
+    finally:
+        conn.close()
+    [case] = [c for c in list_title_cases(state_db)["items"] if c["file_id"] == old_file_id]
+    changes = [{"file_id": old_file_id, "source_revision": case["source_revision"],
+                "new_body": "검토 연결 작품 {{04.5권}}"}]
+    plan = build_title_plan(state_db, house_dir=house, temp_dir=temp, changes=changes)
+    apply_title_plan(state_db, house_dir=house, temp_dir=temp, changes=changes,
+                     confirm_count=plan["item_count"], confirm_plan_sha256=plan["plan_sha256"])
+    conn = decision_store.connect_state_db_readonly(state_db)
+    try:
+        assert conn.execute("SELECT state FROM review_items WHERE review_id = ?", (review_id,)).fetchone()[0] == "superseded"
+    finally:
+        conn.close()
+
+
+def test_case_only_destination_collisions_block_the_batch_and_dot_names_are_rejected(tmp_path):
+    state_db, house, temp, editable_id, _ = _fixture(tmp_path)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        other_id, _ = _add_case(
+            conn, house, "다른 작품 12.txt",
+            {"series": "not_found", "kakao": "not_found", "novelpia": "not_found"},
+        )
+    finally:
+        conn.close()
+    cases = {item["file_id"]: item for item in list_title_cases(state_db)["items"]}
+    plan = build_title_plan(
+        state_db,
+        house_dir=house,
+        temp_dir=temp,
+        changes=[
+            {"file_id": editable_id, "new_body": "Same Work 1-10",
+             "source_revision": cases[editable_id]["source_revision"]},
+            {"file_id": other_id, "new_body": "same work 1-10",
+             "source_revision": cases[other_id]["source_revision"]},
+        ],
+    )
+    assert all("batch_destination_collision" in item["blocked_reasons"] for item in plan["items"])
+
+    hidden = preview_title_change(
+        state_db,
+        house_dir=house,
+        temp_dir=temp,
+        file_id=editable_id,
+        new_body=".숨은 작품 1-10",
+        source_revision=cases[editable_id]["source_revision"],
+    )
+    assert hidden["runnable"] is False
+    assert any(reason.startswith("invalid_new_name:") for reason in hidden["blocked_reasons"])

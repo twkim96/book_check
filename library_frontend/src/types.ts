@@ -408,6 +408,15 @@ export interface WorkManagementDetail {
   readonly: true;
 }
 
+/** 실행 결과와 모순돼 함께 퇴역할 활성 사람 판단 (계획 SHA에 포함된다). */
+export interface RetiredDecisionPreview {
+  decision_id: number;
+  verdict: "same_content" | "same_work_distinct_variant" | "distinct_work" | string;
+  left_variant_id: number;
+  right_variant_id: number;
+  reason: "relation_would_contradict_result" | string;
+}
+
 export interface WorkMergePlan {
   version: "1.3.7";
   kind: "work_merge";
@@ -415,6 +424,7 @@ export interface WorkMergePlan {
   source: WorkManagementDetail;
   target: WorkManagementDetail;
   demoted_folder_ids: number[];
+  retired_decisions: RetiredDecisionPreview[];
   blocked_reasons: string[];
   apply_available: boolean;
   plan_sha256: string;
@@ -430,6 +440,7 @@ export interface WorkSplitPlan {
   alias_ids: number[];
   display_title: string;
   cleared_alias_routes: number[];
+  retired_decisions: RetiredDecisionPreview[];
   blocked_reasons: string[];
   apply_available: boolean;
   plan_sha256: string;

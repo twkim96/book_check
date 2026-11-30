@@ -7,6 +7,7 @@ from collections import Counter
 from dataclasses import asdict
 import hashlib
 import io
+import stat
 from html.parser import HTMLParser
 import json
 import os
@@ -116,7 +117,7 @@ def _resolve(base, href):
     if not parts.path:
         return ""
     path = posixpath.normpath(posixpath.join(posixpath.dirname(base), unquote(parts.path)))
-    if path.startswith("../") or path.startswith("/") or "\\" in path:
+    if path == ".." or path.startswith("../") or path.startswith("/") or "\\" in path:
         raise ValueError("unsafe EPUB reference")
     return path
 
@@ -127,9 +128,26 @@ def _epub(raw, limits):
         if len(infos) > limits["max_members"] or sum(i.file_size for i in infos) > limits["max_uncompressed_bytes"]:
             raise ValueError("EPUB archive budget exceeded")
         names = [i.filename for i in infos]
-        if len(set(names)) != len(names) or any(n.startswith("/") or "\\" in n or any(p in ("", ".", "..") for p in n.split("/")) for n in names):
+        folded = {unicodedata.normalize("NFC", n) for n in names}
+        if len(set(names)) != len(names) or len(folded) != len(names) or any(n.startswith("/") or "\\" in n or any(p in ("", ".", "..") for p in n.split("/")) for n in names):
             raise ValueError("ambiguous or unsafe EPUB member")
-        data = {i.filename: z.read(i) for i in infos}
+        if any(i.flag_bits & 0x1 or stat.S_ISLNK(i.external_attr >> 16) for i in infos):
+            raise ValueError("encrypted or symlink EPUB member")
+        # Count bytes actually inflated: a forged header size must not let
+        # a member expand past the budget.
+        data, total = {}, 0
+        for info in infos:
+            chunks = []
+            with z.open(info) as member:
+                while True:
+                    chunk = member.read(1 << 20)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > limits["max_uncompressed_bytes"]:
+                        raise ValueError("EPUB archive budget exceeded")
+                    chunks.append(chunk)
+            data[info.filename] = b"".join(chunks)
     opfs = [n for n in names if n.lower().endswith(".opf")]
     if "META-INF/container.xml" in data:
         root = ET.fromstring(data["META-INF/container.xml"])
@@ -310,17 +328,21 @@ def main():
     parser.add_argument("--right", required=True)
     parser.add_argument("--output", help="new file in an existing private 0700 directory")
     args = parser.parse_args()
-    output = json.dumps(inspect_pair(args.left, args.right), ensure_ascii=False, indent=2) + "\n"
+    result = inspect_pair(args.left, args.right)
+    output = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+    # A caller (or a person) must not read "no evidence" as success.
+    exit_code = 0 if result.get("status") == "evidence_available" else 1
     if not args.output:
         print(output, end="")
-        return
+        return exit_code
     path = Path(args.output)
     with opened_directory_nofollow(path.parent) as directory:
         assert_private_directory_fd(directory)
         fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=directory)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(output)
+    return exit_code
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
