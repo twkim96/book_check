@@ -113,6 +113,6 @@ PYTHONPATH=backend .venv/bin/python backend/migrate_quarantine_pipeline.py
    - 복원 뒤 다시 변환: journal이 `logical_committed`·`reported`이면 `--reapply`가 있어야 stale journal을 보관하고 새로 시작한다. `prepared`이면 같은 명령이 새 epoch로 진행한다.
    - 쓰기를 연 뒤의 rollback은 DB 복원과 함께 파일·journal 대조가 필요하다.
 
-2026-11-29 운영 DB 사본(backup API 복제, 운영 파일 무변경)에서 실행한 결과: 약 15초, 격리 operation 24,483건 → item 24,483건(purged 24,378 · restored 42 · cleared 25 · hold_merge 17 · pending_ai 21), 근거 63건(backfilled 45 · missing 18), legacy AI 판정 383행(308쌍과 상속 사본), Doctor 0건. 운영 DB에는 아직 적용하지 않았다.
+2026-11-29 운영 DB 사본(backup API 복제, 운영 파일 무변경)에서 실행한 결과: 약 15초, 격리 operation 24,483건 → item 24,483건(purged 24,378 · restored 42 · cleared 25 · hold_merge 17 · pending_ai 21), 근거 63건(backfilled 45 · missing 18), legacy AI 판정 383행(308쌍과 상속 사본), Doctor 0건. 2026-12-01 운영 DB에 `890106b`(clean) 빌드로 적용했다: 사본 리허설과 같은 수치, 사후 Doctor·FK 0건, journal `reported`, gate 해제. 이어서 도서 관리 서버를 컨트롤서버로 시작해 `/health`(build `890106b`, schema 20, migration `complete`)와 대시보드·격리 조회를 확인했다.
 
 일반 interrupted file/group 복구는 [Folderling 운영](folderling.md#중단과-복구)을 따른다.
