@@ -253,7 +253,9 @@ export function removeExtension(value) {
   }
   // 확장자 앞 접미사 마커(〔P〕/〔Dn〕) 제거
   normalized = normalized.replace(/〔P〕/g, "").replace(/〔D\d+〕/g, "");
-  return normalized;
+  // Python _without_extension: the base is percent-decoded once here, so span,
+  // unit and volume analysis see `권`, not `%EA%B6%8C`.
+  return safeDecode(normalized);
 }
 
 export function getExtension(value) {
@@ -301,7 +303,7 @@ function stripLeadingPostStatus(value) {
 }
 
 export function extractReadableTitle(value) {
-  let base = _stripStructureHints(safeDecode(removeExtension(value)));
+  let base = _stripStructureHints(removeExtension(value));
   const literalState = _maskTitleLiterals(base);
   base = literalState.masked;
   const statusPrefix = base.match(LEADING_POST_STATUS_RE);
@@ -443,11 +445,15 @@ function _spanUnit(rawUnit, explicitRange = false) {
   return rawUnit || explicitRange ? "화" : "미상";
 }
 
+// Same as Python _SIDE_WORD: `에필로그 포함` is not an `에필` side marker, and a
+// bare 외/外 counts only as its own word.
+const _SIDE_WORD = "(?:외전|번외|특외|부외|후일담|에필로그|에필(?!로그)|(?<![가-힣A-Za-z])외(?![가-힣A-Za-z])|外傳|外伝|(?<![가-힣A-Za-z])外(?![가-힣A-Za-z]))";
+
 function _spanRole(base, startAt, endAt, rawUnit, start, end) {
   if (start >= _NUMBER_MAX || end >= _NUMBER_MAX) return "date";
   const prefix = base.slice(Math.max(0, startAt - 12), startAt);
   const suffix = base.slice(endAt, endAt + 20);
-  const sideWord = "(?:외전|번외|특외|부외|후일담|에필로그|에필|(?:^|[^가-힣A-Za-z])외(?![가-힣A-Za-z])|外傳|外伝|(?:^|[^가-힣A-Za-z])外(?![가-힣A-Za-z]))";
+  const sideWord = _SIDE_WORD;
   if (new RegExp(`${sideWord}[^0-9]{0,8}$`).test(prefix) ||
       new RegExp(`^\\s*[\\(\\[【{]?\\s*${sideWord}(?!\\s*(?:포함|\\d))`).test(suffix)) return "side";
   if (/(?:시즌|누락|중복|수정|추가|부족|완결|完結|완|完)\s*$/i.test(prefix) ||
@@ -515,7 +521,7 @@ export function extractEpisodeSpans(value) {
     const end = parseInt(match[2], 10);
     if (end < 10 || end < start) continue;
     const prefix = base.slice(Math.max(0, match.index - 12), match.index);
-    const sidePrefix = /(?:외전|번외|특외|부외|후일담|에필로그|에필|外傳|外伝|(?:^|[^가-힣A-Za-z])외)[^0-9]{0,8}$/;
+    const sidePrefix = new RegExp(`${_SIDE_WORD}[^0-9]{0,8}$`);
     add(match, start, end, null, true, sidePrefix.test(prefix) ? "side" : "main");
   }
 
@@ -640,11 +646,11 @@ export function extractVolumeNumber(value) {
   );
   base = base.replace(/\[.*?\]|\(.*?\)|【.*?】|\{.*?\}/g, " ").replace(/@[^\s]+/g, " ");
 
-  const complexPart = /\d+\s*[~\-,]\s*\d+\s*부/.test(base) ||
+  const complexPart = /\d+\s*[~\-,]\s*\d+\s*부(?:(?![가-힣])|(?=완결|완(?![가-힣])|외전|외(?![가-힣])))/.test(base) ||
     /\d+\s*부\s*[~\-,]?\s*\d+\s*부/.test(base);
-  const partWorks = base.match(/(?<!\d)(\d+)\s*부작/);
-  // Python과 같다: `Lv2부터`·`16.6부대`는 좌표가 아니고, 붙여 쓰는 메타는 `완`·`외`뿐이다.
-  const partMatches = [...base.matchAll(/(?<![\d.~\-,])(\d+)\s*부(?:(?![가-힣])|(?=[완외]))/g)];
+  const partWorks = base.match(/(?<![\d.])(\d+)\s*부작(?:(?![가-힣])|(?=완))/);
+  // Python과 같다: `Lv2부터`·`16.6부대`·`1부완벽`은 좌표가 아니고, 붙여 쓰는 메타는 닫힌 토큰뿐이다.
+  const partMatches = [...base.matchAll(/(?<![\d.~\-,])(\d+)\s*부(?:(?![가-힣])|(?=완결|완(?![가-힣])|외전|외(?![가-힣])))/g)];
   let part = null;
   if (!complexPart && partWorks) part = parseInt(partWorks[1], 10);
   else if (!complexPart && partMatches.length === 1) part = parseInt(partMatches[0][1], 10);
@@ -652,7 +658,7 @@ export function extractVolumeNumber(value) {
   const number = "\\d+(?:\\.\\d+)?";
   let masked = base.replace(new RegExp(`${number}\\s*권\\s*[~\\-]\\s*${number}\\s*권`, "g"), " ");
   masked = masked.replace(new RegExp(`${number}\\s*[~\\-]\\s*${number}\\s*권`, "g"), " ");
-  const volumeMatch = masked.match(new RegExp(`(?<![\\d.])(${number})\\s*권(?:(?![가-힣])|(?=[완합외까]))`));
+  const volumeMatch = masked.match(new RegExp(`(?<![\\d.])(${number})\\s*권(?:(?![가-힣])|(?=완결|완(?![가-힣])|합완|합본|외전|외(?![가-힣])|까지))`));
   let volume = null;
   if (volumeMatch) {
     const raw = volumeMatch[1];

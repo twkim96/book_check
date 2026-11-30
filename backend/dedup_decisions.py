@@ -184,6 +184,10 @@ def run(args):
                     # backup, a one-time actual run and a manifest of both files.
                     backup = decision_store.managed_cli_preflight(conn, "human_quarantine")
                     payload["backup"] = str(backup)
+                    # Re-read the pair under the lock: the manifest pins what
+                    # is current now, not what the unlocked preview saw.
+                    payload.update(decision_store.preview_decided_review_disposition(
+                        conn, args.review_id))
                     decision_store.issue_actual_run_token(
                         conn, str(backup), house_dir=args.house, temp_dir=args.temp)
                     run_id, manifest = decision_store.prepare_actual_run(
@@ -196,7 +200,7 @@ def run(args):
                     except BaseException as exc:
                         decision_store.finish_actual_run(conn, run_id, success=False, error=str(exc))
                         raise
-                    decision_store.finish_actual_run(conn, run_id, success=True)
+                    _finish_with_doctor(conn, run_id)
                     return result
 
                 payload.update(_run_locked(args, "discard", discard))
@@ -279,6 +283,16 @@ def run(args):
         raise RuntimeError(f"unsupported command: {args.command}")
     finally:
         conn.close()
+
+
+def _finish_with_doctor(conn, run_id: str) -> None:
+    """Close a CLI run as successful only when the Doctor is clean afterwards."""
+    issues = decision_store.doctor_issues(conn, allowed_active_run_id=run_id)
+    if issues:
+        decision_store.finish_actual_run(
+            conn, run_id, success=False, error=f"doctor failed after run: {issues[0]['kind']}")
+        raise RuntimeError(f"doctor failed after run: {issues[0]['kind']}")
+    decision_store.finish_actual_run(conn, run_id, success=True)
 
 
 def _preflighted(conn, action: str) -> bool:

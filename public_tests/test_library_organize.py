@@ -999,3 +999,34 @@ def test_folder_quarantine_items_are_not_recovered_one_by_one(tmp_path):
         assert dedup_recover._standalone_unfinished_operation_ids(conn) == []
     finally:
         conn.close()
+
+
+def test_a_failed_folder_quarantine_group_closes_its_items(tmp_path):
+    import shutil
+
+    from library_organize import recover_operation_group
+
+    state_db, house, temp, index, source, _, _ = _fixture(tmp_path)
+    folder = source.parent
+    plan = folder_quarantine_preview(
+        state_db, house_dir=house, temp_dir=temp, folder_path=str(folder)
+    )
+    result = apply_folder_quarantine(
+        state_db, house_dir=house, temp_dir=temp, index_path=index,
+        folder_path=str(folder), confirm_count=plan["item_count"],
+        confirm_plan_sha256=plan["plan_sha256"],
+    )
+    # Crash-left state whose folder identity no longer matches either side.
+    shutil.move(result["destination_path"], str(tmp_path / "moved-away"))
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with decision_store.transaction(conn):
+            conn.execute("UPDATE operation_groups SET state = 'fs_done' WHERE group_id = ?",
+                         (result["group_id"],))
+            conn.execute("UPDATE operations SET state = 'fs_done' WHERE action = 'user_quarantine'")
+        assert recover_operation_group(conn, result["group_id"]) == "failed"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM operations WHERE state IN ('planned', 'fs_done', 'db_done')"
+        ).fetchone()[0] == 0
+    finally:
+        conn.close()

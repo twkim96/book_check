@@ -234,7 +234,9 @@ def calculate_hash(file_path):
     """
     hasher = hashlib.sha256()
     try:
-        with open(file_path, "rb") as f:
+        from text_preview import _open_regular
+
+        with _open_regular(file_path) as f:   # never hash a symlink target
             for chunk in iter(lambda: f.read(1024 * 1024), b""):
                 hasher.update(chunk)
         return hasher.hexdigest()
@@ -392,11 +394,15 @@ def load_index_entries(
         if not is_supported_file(name):
             continue
         rel_path = normalize_nfc(entry.get("rel_path", ""))
-        # The index is data: an absolute or ``..`` path never leaves house_dir.
+        # The index is data: an absolute or ``..`` path never leaves house_dir,
+        # and the name fallback must be one plain path segment.
         if os.path.isabs(rel_path) or ".." in Path(rel_path).parts:
             continue
+        if not rel_path and (name in {"", ".", ".."} or os.path.basename(name) != name
+                             or "\\" in name):
+            continue
         path = os.path.join(house_dir, rel_path) if rel_path else os.path.join(house_dir, name)
-        if not os.path.exists(path):
+        if os.path.islink(path) or not os.path.exists(path):
             continue
 
         # 핵심 분류 필드는 항상 현재 normalizer 결과를 우선한다.
@@ -2714,6 +2720,9 @@ def count_actionable_pending_strong_reviews(state_db_path):
                 row["reference_file_id"],
             ) is not None:
                 continue
+            if _human_veto(conn, row["candidate_file_id"], row["reference_file_id"]):
+                # A person kept both copies: not automatically actionable.
+                continue
             left = entry("candidate", row)
             right = entry("reference", row)
             relation = {
@@ -4022,7 +4031,10 @@ def _clean_duplicates_impl(
     })
     exact_mutation_records = [
         record for record in exact_records
-        if record.get("action") not in {"legacy_report_only", "managed_report_only"}
+        # A human veto keeps both files: it is neither a mutation nor a change.
+        if record.get("action") not in {
+            "legacy_report_only", "managed_report_only", "human_decision_veto",
+        }
     ]
     summary = {
         "dry_run": dry_run,

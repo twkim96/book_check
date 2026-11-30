@@ -1477,8 +1477,12 @@ def execute(
                 _prune_folderling_backups(
                     state_db, Path(state_db).parent / "backups"
                 )
+                final_issues = decision_store.doctor_issues(
+                    conn, allowed_active_run_id=discard_run_id)
                 decision_store.finish_actual_run(
-                    conn, discard_run_id, success=True
+                    conn, discard_run_id, success=not final_issues,
+                    error=(f"doctor after review batch: {final_issues[0]['kind']}"
+                           if final_issues else None),
                 )
             except BaseException as exc:
                 decision_store.finish_actual_run(
@@ -1489,6 +1493,7 @@ def execute(
             conn.close()
 
         result = {
+            "final_doctor_issue_count": len(final_issues),
             "restore_run_id": restore_run_id,
             "restore_manifest_path": restore_manifest_path,
             "restore_operation_group_id": restore_group_id,
@@ -1510,6 +1515,8 @@ def execute(
                 plan=plan,
                 result=result,
                 state_db=state_db,
+                # The report reads this run's own index, not the project one.
+                index_path=_index_targets(house, state_db)[1],
             )
         return result
 
@@ -1684,6 +1691,7 @@ def main(argv=None):
         result = execute(
             plan,
             state_db=args.state_db,
+            index_path=_index_targets(args.house, args.state_db)[1],
             house=args.house,
             temp=args.temp,
             report_path=report_target,
@@ -1712,6 +1720,7 @@ def main(argv=None):
                 plan=plan,
                 result=failure,
                 state_db=args.state_db,
+            index_path=_index_targets(args.house, args.state_db)[1],
             )
         except BaseException as report_exc:
             print(
@@ -1726,6 +1735,7 @@ def main(argv=None):
             plan=plan,
             result=result,
             state_db=args.state_db,
+            index_path=_index_targets(args.house, args.state_db)[1],
         )
     print(json.dumps(
         {"dry_run": False, **result, "report_path": report_path},

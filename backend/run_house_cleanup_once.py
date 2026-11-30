@@ -14,6 +14,8 @@ from pathlib import Path
 import decision_store
 import folderling
 from dedup_mutations import (
+    EPUB_SPINE_TEXT_MIN_CHARS,
+    _spine_evidence_allows_coordinate_override,
     HUMAN_REVIEW_CLASSES,
     apply_strong_equivalent_quarantine,
     human_veto_reason,
@@ -90,37 +92,6 @@ QUEUEABLE = {
     "ordered_body_match",
 }
 EXACT_EQUIVALENT = {"text_equivalent", "epub_equivalent"}
-EPUB_SPINE_TEXT_MIN_CHARS = 50_000
-
-
-def _spine_evidence_allows_coordinate_override(classification, evidence):
-    """Allow only the strongest EPUB proof to bridge filename coordinate syntax.
-
-    The auditor has already required the same declared edition before emitting
-    this evidence, and the mutation path recalculates it immediately before the
-    move.  Keeping the exception here means ordinary text/metadata relations
-    retain the global fail-closed coordinate boundary.
-    """
-    if classification != "epub_equivalent" or not isinstance(evidence, dict):
-        return False
-    if evidence.get("epub_equivalence_mode") != "spine_text":
-        return False
-    left_hash = evidence.get("left_spine_text_sha256")
-    right_hash = evidence.get("right_spine_text_sha256")
-    if not left_hash or left_hash != right_hash:
-        return False
-    try:
-        left_chars = int(evidence.get("left_spine_text_chars", 0))
-        right_chars = int(evidence.get("right_spine_text_chars", 0))
-    except (TypeError, ValueError):
-        return False
-    return (
-        left_chars >= EPUB_SPINE_TEXT_MIN_CHARS
-        and right_chars >= EPUB_SPINE_TEXT_MIN_CHARS
-        and bool(evidence.get("epub_identifier_overlap"))
-    )
-
-
 def _managed_identity_compatible(left, right):
     """Fail closed when persisted work/variant identity forbids a merge."""
     blocked_states = {"legacy_unresolved", "decision_required"}
@@ -138,6 +109,26 @@ def _managed_identity_compatible(left, right):
             and left["variant_id"] == right["variant_id"]
         )
     return True
+
+
+def _managed_members_movable(left, right, representatives, classification):
+    """Whether the mutation this edge feeds would accept its managed members.
+
+    The weak path (house_review_move) never moves a managed variant member;
+    the strong path consumes one only toward its own variant's representative
+    (and an unassigned copy only toward a representative keep).
+    """
+    left_variant, right_variant = left["variant_id"], right["variant_id"]
+    if left_variant is None and right_variant is None:
+        return True
+    if classification not in EXACT_EQUIVALENT:
+        return False
+    left_rep = left["file_id"] in representatives
+    right_rep = right["file_id"] in representatives
+    if left_variant is not None and right_variant is not None:
+        return left_variant == right_variant and left_rep != right_rep
+    managed_rep = left_rep if left_variant is not None else right_rep
+    return managed_rep
 
 
 def _materialize_component_rebound_reviews(conn, plans):
@@ -251,6 +242,7 @@ def build_plan(conn, scope="queueable", review_ids=None):
         """,
         tuple(params),
     ).fetchall()
+    representatives = {r[0] for r in conn.execute("SELECT file_id FROM representatives")}
     files = {}
     edge_records = []
     for row in rows:
@@ -271,7 +263,9 @@ def build_plan(conn, scope="queueable", review_ids=None):
         if not row["active"] or not right["active"]:
             continue
         if (
-            row["current_fingerprint_id"] != row["left_fingerprint_id"]
+            row["current_fingerprint_id"] is None
+            or right["current_fingerprint_id"] is None
+            or row["current_fingerprint_id"] != row["left_fingerprint_id"]
             or right["current_fingerprint_id"] != row["right_fingerprint_id"]
         ):
             # Evidence for an older version of either file: the mutation
@@ -283,6 +277,8 @@ def build_plan(conn, scope="queueable", review_ids=None):
         ):
             continue
         if not _managed_identity_compatible(row, right):
+            continue
+        if not _managed_members_movable(row, right, representatives, row["classification"]):
             continue
         if (
             not decision_store.coordinates_compatible(row, right)
@@ -573,7 +569,12 @@ def run(
             _prune_folderling_backups(
                 state_db, Path(state_db).parent / "backups"
             )
-            decision_store.finish_actual_run(conn, run_id, success=True)
+            # Final Doctor, as Folderling: issues close the run as failed.
+            final_issues = decision_store.doctor_issues(conn, allowed_active_run_id=run_id)
+            decision_store.finish_actual_run(
+                conn, run_id, success=not final_issues,
+                error=(f"doctor after house cleanup: {final_issues[0]['kind']}" if final_issues else None),
+            )
             run_finished = True
         except BaseException as exc:
             if not run_finished:
@@ -594,6 +595,8 @@ def run(
             "intent_report_path": intent["path"],
             "intent_report_sha256": intent["sha256"],
             "moved": moved,
+            "final_doctor_issue_count": len(final_issues),
+            "final_doctor_first_issue": final_issues[0] if final_issues else None,
         }
         if report_path is not None:
             result["report_path"] = str(report_path)
@@ -601,6 +604,8 @@ def run(
                 report_path,
                 result=result,
                 state_db=state_db,
+                # The report reads this run's own index, not the project one.
+                index_path=_index_targets(house, state_db)[1],
             )
         return result
 
@@ -840,6 +845,7 @@ def main(argv=None):
                     report_target,
                     result=failure,
                     state_db=args.state_db,
+            index_path=_index_targets(args.house, args.state_db)[1],
                 )
             except BaseException as report_exc:
                 print(
@@ -852,6 +858,7 @@ def main(argv=None):
             report_target,
             result=result,
             state_db=args.state_db,
+            index_path=_index_targets(args.house, args.state_db)[1],
         )
     print(json.dumps(
         result,

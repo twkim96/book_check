@@ -94,7 +94,15 @@ def build_requeue_plan(
                        f.size, f.mtime_ns, f.dev, f.ino, f.ctime_ns,
                        f.assignment_state, f.variant_id, f.protected,
                        f.current_fingerprint_id,
-                       CASE WHEN r.file_id IS NULL THEN 0 ELSE 1 END AS representative
+                       CASE WHEN r.file_id IS NULL THEN 0 ELSE 1 END AS representative,
+                       (SELECT COUNT(*) FROM review_items AS qr
+                 LEFT JOIN files AS qc ON qc.file_id = qr.candidate_file_id
+                 LEFT JOIN files AS qf ON qf.file_id = qr.reference_file_id
+                 WHERE qr.state IN ('pending', 'deferred')
+                   AND (qr.candidate_file_id = f.file_id OR qr.reference_file_id = f.file_id)
+                   AND (qr.queue_path IS NOT NULL
+                        OR (qc.active = 1 AND qc.source = 'queue')
+                        OR (qf.active = 1 AND qf.source = 'queue'))) AS open_queue_reviews
                 FROM files AS f
                 LEFT JOIN representatives AS r ON r.file_id = f.file_id
                 WHERE f.active = 1 AND f.source = 'house'
@@ -123,6 +131,8 @@ def build_requeue_plan(
                 or row["representative"]
             ):
                 blocked.append("managed_or_protected_source")
+            if row["open_queue_reviews"]:
+                blocked.append("open_queue_review")
         if candidate["source_protected"]:
             blocked.append("protected_source_diff")
         if not _under_root(source, house_dir):
@@ -296,7 +306,7 @@ def apply_requeue_plan(
                         progress(index, plan["item_count"], item)
             finally:
                 conn.close()
-        except (Exception, KeyboardInterrupt) as exc:
+        except BaseException as exc:  # incl. SystemExit: never leave the run active
             conn = decision_store.connect_state_db(state_db)
             try:
                 decision_store.finish_actual_run(

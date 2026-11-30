@@ -659,6 +659,58 @@ def house_review_move(
         return {"operation_id": operation_id, "destination": str(destination)}
 
 
+EPUB_SPINE_TEXT_MIN_CHARS = 50_000
+
+
+def _spine_evidence_allows_coordinate_override(classification, evidence):
+    """Allow only the strongest EPUB proof to bridge filename coordinate syntax.
+
+    The auditor has already required the same declared edition before emitting
+    this evidence, and the mutation path recalculates it immediately before the
+    move.  Keeping the exception here means ordinary text/metadata relations
+    retain the global fail-closed coordinate boundary.
+    """
+    if classification != "epub_equivalent" or not isinstance(evidence, dict):
+        return False
+    if evidence.get("epub_equivalence_mode") != "spine_text":
+        return False
+    left_hash = evidence.get("left_spine_text_sha256")
+    right_hash = evidence.get("right_spine_text_sha256")
+    if not left_hash or left_hash != right_hash:
+        return False
+    try:
+        left_chars = int(evidence.get("left_spine_text_chars", 0))
+        right_chars = int(evidence.get("right_spine_text_chars", 0))
+    except (TypeError, ValueError):
+        return False
+    return (
+        left_chars >= EPUB_SPINE_TEXT_MIN_CHARS
+        and right_chars >= EPUB_SPINE_TEXT_MIN_CHARS
+        and bool(evidence.get("epub_identifier_overlap"))
+    )
+
+
+def _strong_coordinates_allowed(discard, keep, discard_name, keep_name, classification, review):
+    if classify_dedup_coordinate_relation(
+        discard_name, keep_name,
+        left_span_ambiguous=bool(discard["span_ambiguous"]),
+        right_span_ambiguous=bool(keep["span_ambiguous"]),
+    ) is not None:
+        return True
+    if decision_store.coordinates_compatible(
+        decision_store.coordinate_fields_from_name(discard_name),
+        decision_store.coordinate_fields_from_name(keep_name),
+    ):
+        return True
+    if review is None:
+        return False
+    try:
+        evidence = json.loads(review["evidence_json"] or "{}")
+    except (TypeError, ValueError):
+        return False
+    return _spine_evidence_allows_coordinate_override(classification, evidence)
+
+
 def apply_strong_equivalent_quarantine(
     conn,
     *,
@@ -692,19 +744,22 @@ def apply_strong_equivalent_quarantine(
     if (discard["variant_id"] is not None and keep["variant_id"] is not None
             and discard["variant_id"] != keep["variant_id"]):
         raise RuntimeError("strong-equivalent endpoints belong to different managed variants")
+    if discard["variant_id"] is not None and not (
+        keep["representative"] and keep["variant_id"] == discard["variant_id"]
+    ):
+        # A managed member is consumed only toward its own representative.
+        raise RuntimeError("strong-equivalent managed discard needs its variant representative as keep")
     if keep["assignment_state"] == "legacy_unresolved":
         raise RuntimeError("strong-equivalent keep is an unresolved legacy marker copy")
-    # Same pairwise rule as the auditor's component veto: strong bodies may
-    # bridge nested spans, never explicit sibling volumes or disjoint ranges.
-    if not decision_store.coordinates_compatible(
-        decision_store.coordinate_fields_from_name(discard_name),
-        decision_store.coordinate_fields_from_name(keep_name),
-    ):
-        raise RuntimeError("strong-equivalent coordinates conflict")
-
     review = conn.execute(
         "SELECT * FROM review_items WHERE review_id = ?", (review_id,)
     ).fetchone()
+    # Same pairwise rule as the planners (auditor component veto, house
+    # cleanup plan): strong bodies may bridge nested spans and a proven
+    # cross-unit/aggregate relation, or an EPUB spine-text proof; never
+    # explicit sibling volumes or disjoint ranges.
+    if not _strong_coordinates_allowed(discard, keep, discard_name, keep_name, classification, review):
+        raise RuntimeError("strong-equivalent coordinates conflict")
     if (
         review is None
         or review["classification"] != classification
@@ -1193,8 +1248,14 @@ def exact_pair_refusal(conn, source_file_id, keep_file_id):
     keep = _file_state(conn, keep_file_id)
     for row in (source, keep):
         path = Path(row["canonical_path"])
-        if not path.is_file() or path.is_symlink():
+        if not path.is_file() or path.is_symlink() or decision_store._symlink_component(path) is not None:
             return "not_a_regular_file"
+    if human_veto_reason(conn, source_file_id, keep_file_id):
+        return "human_veto"
+    if source["raw_sha256"] and len(_managed_representative_identities_for_raw_sha(
+        conn, source["raw_sha256"], source["size"],
+    )) > 1:
+        return "multiple_managed_representatives"
     if source["protected"] or source["representative"]:
         return "protected_source"
     if keep["assignment_state"] not in {

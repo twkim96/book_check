@@ -681,8 +681,8 @@ def dashboard_snapshot(config: LibraryServerConfig, runner: JobRunner) -> dict:
         next_actions.append({
             "code": "quarantine_human_review",
             "label": f"격리 정리 사람 확인 {quarantine_human_review:,}건",
-            "detail": "격리 정리 파이프라인이 사람 확인(human_review·blocked)으로 남긴 항목입니다.",
-            "href": "/review/queue",
+            "detail": "격리 정리 파이프라인이 사람 확인(human_review·blocked)으로 남긴 항목입니다. 격리 보관함에서 파일을 확인하고 운영 가이드의 격리 정리 절차로 처리합니다.",
+            "href": "/catalog?tab=quarantine",
             "severity": "warning",
         })
     if no_ok_titles:

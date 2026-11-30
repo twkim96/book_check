@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from stat import S_ISREG
 import re
 from collections.abc import Mapping
 
@@ -37,7 +38,7 @@ def _snapshot(conn, row, *, allow_inactive=False):
             raise ValueError('file and fingerprint identity disagree')
         if f['active'] or allow_inactive:
             stat = os.stat(f['canonical_path'], follow_symlinks=False)
-            if not os.path.isfile(f['canonical_path']) or [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns] != identity[1:]:
+            if not S_ISREG(stat.st_mode) or [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns] != identity[1:]:
                 raise ValueError('file identity is stale')
         elif not allow_inactive:
             raise ValueError('inactive review file')

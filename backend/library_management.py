@@ -1278,5 +1278,6 @@ def apply_purge(
         if post_issues:
             # The bytes are gone either way; the job reports it for review.
             result["_job_state"] = "needs_review"
+            result["_job_message"] = "영구 삭제는 반영됐지만 Doctor 검토가 필요합니다"
             result["doctor_first_issue"] = post_issues[0]["kind"]
         return result

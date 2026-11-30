@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
-from normalizer import NORMALIZER_VERSION, extract_core_title  # noqa: E402
+from normalizer import NORMALIZER_VERSION, analyze_name, extract_core_title  # noqa: E402
 
 
 CASES = [
@@ -64,6 +64,17 @@ CASES = [
     "외계인 1-100 완.txt",
     "작품 1-100 外 1-3.txt",
     "작품 1-300 에필로그 포함.txt",
+    # Span/unit/volume fields, not just the core title.
+    "작품 1-300 에필로그 포함 외전 1-5.txt",
+    "외계인 1 100 완 외전 1-5.txt",
+    "작품 1%EA%B6%8C.txt",
+    "1-100 外 1 10 완.txt",
+    "Lv2부터 시작하는 작품 01권.epub",
+    "작품 16.6부대 1-10.txt",
+    "작품 2권합완.txt",
+    "작품 1부완벽 1-20.txt",
+    "작품 3권합의.epub",
+    "작품 1부작용 1-30.txt",
 ]
 
 READABLE_EXPECTATIONS = {
@@ -77,7 +88,7 @@ READABLE_EXPECTATIONS = {
 
 
 script = """
-import { NORMALIZER_VERSION, extractCoreTitle, extractReadableTitle } from './extension/normalizer.js';
+import { NORMALIZER_VERSION, analyzeTitle, extractCoreTitle, extractReadableTitle } from './extension/normalizer.js';
 let input = '';
 process.stdin.on('data', chunk => input += chunk);
 process.stdin.on('end', () => {
@@ -86,6 +97,7 @@ process.stdin.on('end', () => {
     version: NORMALIZER_VERSION,
     cores: names.map(name => extractCoreTitle(name)),
     readables: names.map(name => extractReadableTitle(name)),
+    fields: names.map(name => { const a = analyzeTitle(name); return [a.effectiveMax, a.unit, a.startNumber, a.endNumber, a.volumeNumber, a.spanAmbiguous, a.complete, a.isSideStory]; }),
   }));
 });
 """
@@ -112,6 +124,23 @@ mismatches = [
 if mismatches:
     for name, python_core, js_core in mismatches:
         print(f"MISMATCH {name!r}\n  python={python_core!r}\n  chrome={js_core!r}")
+    raise SystemExit(1)
+def python_fields(name):
+    info = analyze_name(name)
+    volume = info["volume_number"]
+    return [info["effective_max"], info["unit"], info.get("start_number"),
+            info.get("end_number"), list(volume) if volume is not None else None,
+            bool(info["span_ambiguous"]), bool(info["complete"]), bool(info["is_side_story"])]
+
+
+field_mismatches = [
+    (name, python_fields(name), js_fields)
+    for name, js_fields in zip(CASES, payload["fields"])
+    if python_fields(name) != js_fields
+]
+if field_mismatches:
+    for name, python_value, js_value in field_mismatches:
+        print(f"FIELD MISMATCH {name!r}\n  python={python_value!r}\n  chrome={js_value!r}")
     raise SystemExit(1)
 readable_mismatches = [
     (name, READABLE_EXPECTATIONS[name], js_readable)

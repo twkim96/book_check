@@ -2523,7 +2523,7 @@ def _process_items_with_lock_held(
         result["volume_staging_recovery"] = volume_staging_recovery
         metrics = result.setdefault("performance_metrics", {})
         metrics["activation_seconds"] = activation_seconds
-    except (Exception, KeyboardInterrupt) as exc:
+    except BaseException as exc:  # incl. SystemExit: never leave the run active
         emit_folderling_event(
             event_callback,
             "workflow_failed",
@@ -2556,7 +2556,7 @@ def _process_items_with_lock_held(
                 allowed_active_run_id=actual_run_id,
                 check_integrity=not reuse_final_integrity,
             )
-        except (Exception, KeyboardInterrupt) as exc:
+        except BaseException as exc:  # incl. SystemExit: never leave the run active
             # The run must not stay 'active' when the final Doctor itself fails.
             decision_store.finish_actual_run(
                 conn, actual_run_id, success=False,

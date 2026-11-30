@@ -300,6 +300,29 @@ def _generation_manifest_path(index_path):
     return Path(index_path).parent / INDEX_GENERATION_FILENAME
 
 
+def _index_coordinates(row, start_number, end_number):
+    """The one index projection of a file's canonical DB coordinate.
+
+    Shared by the full scan and the verified DB snapshot so both write the
+    same ``volume_number`` (a JSON list) for every coordinate kind.
+    """
+    kind = row["coordinate_kind"]
+
+    def rational(num, den):
+        if num is None:
+            return None
+        return num if int(den or 1) == 1 else num / den
+
+    if kind == "volume" and row["volume_num"] is not None:
+        volume = rational(row["volume_num"], row["volume_den"])
+        return [rational(row["part_num"], row["part_den"]), volume], volume, volume
+    if kind == "part" and row["part_num"] is not None:
+        return [rational(row["part_num"], row["part_den"]), None], start_number, end_number
+    if kind == "episode":
+        return None, row["episode_start"], row["episode_end"]
+    return None, start_number, end_number
+
+
 def validate_index_generation(index_path, file_list_path=None):
     """Validate an optional 1.3.7 generation manifest fail-closed when present."""
     index_path = Path(index_path)
@@ -599,31 +622,16 @@ def _build_verified_index_snapshot_from_state_db(
                 "disambig": row["disambig"],
                 "title_override": bool(row["title_override_json"]),
             })
+            volume_number, start_number, end_number = _index_coordinates(
+                row, analysis.get("start_number"), analysis.get("end_number"),
+            )
+            analysis.update({
+                "volume_number": volume_number,
+                "start_number": start_number,
+                "end_number": end_number,
+            })
             if row["coordinate_kind"] == "volume" and row["volume_num"] is not None:
-                part = (
-                    row["part_num"]
-                    if row["part_num"] is not None and int(row["part_den"] or 1) == 1
-                    else None
-                )
-                volume = (
-                    row["volume_num"]
-                    if int(row["volume_den"] or 1) == 1
-                    else row["volume_num"] / row["volume_den"]
-                )
-                analysis.update({
-                    # file_index.json is a JSON projection, so keep the same
-                    # list shape produced by a full scan after serialization.
-                    "volume_number": [part, volume],
-                    "start_number": volume,
-                    "end_number": volume,
-                    "span_ambiguous": False,
-                })
-            elif row["coordinate_kind"] == "episode":
-                analysis.update({
-                    "volume_number": None,
-                    "start_number": row["episode_start"],
-                    "end_number": row["episode_end"],
-                })
+                analysis["span_ambiguous"] = False
             projection = {
                 "file_id": row["file_id"],
                 "variant_id": row["variant_id"],
@@ -1024,26 +1032,9 @@ def get_file_entries(
                     # final contextual key.  Recording the transient raw-name
                     # key would create A->B->A chains on every warm rescan.
                     analysis_rekeys.append((previous_core, row["core_title"]))
-                volume_number = None
-                start_number = entry.get("start_number")
-                end_number = entry.get("end_number")
-                if row["coordinate_kind"] == "volume" and row["volume_num"] is not None:
-                    part = (
-                        row["part_num"]
-                        if row["part_num"] is not None and int(row["part_den"] or 1) == 1
-                        else None
-                    )
-                    volume = (
-                        row["volume_num"]
-                        if int(row["volume_den"] or 1) == 1
-                        else row["volume_num"] / row["volume_den"]
-                    )
-                    # Match the serialized full-scan index representation.
-                    volume_number = [part, volume]
-                    start_number = end_number = volume
-                elif row["coordinate_kind"] == "episode":
-                    start_number = row["episode_start"]
-                    end_number = row["episode_end"]
+                volume_number, start_number, end_number = _index_coordinates(
+                    row, entry.get("start_number"), entry.get("end_number"),
+                )
                 entry.update({
                     "core_title": row["core_title"],
                     "author": row["author"],

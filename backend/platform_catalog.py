@@ -1707,12 +1707,16 @@ def _validate_stat(
                 stat,
                 remote_url=_canonical_remote_url(stat.platform, str(stat.remote_id)),
             )
-    if stat.remote_url is not None and str(stat.remote_url).strip():
-        # Rendered as a link in the web UI: only a real https page may be stored.
-        if urlsplit(str(stat.remote_url).strip()).scheme != "https":
-            raise ValueError("remote_url must be an https URL")
         if require_metrics and not _has_metrics(stat):
             raise ValueError("ok platform stat requires at least one metric")
+    if stat.remote_url is not None and str(stat.remote_url).strip():
+        # Rendered as a link in the web UI: only a real https page may be stored.
+        parsed = urlsplit(str(stat.remote_url).strip())
+        if (
+            parsed.scheme != "https" or not parsed.hostname
+            or parsed.username or parsed.password
+        ):
+            raise ValueError("remote_url must be an https URL")
     if stat.cover_url is not None:
         cover_url = _normalize_cover_url(stat.cover_url)
         if cover_url is None:
@@ -2953,7 +2957,7 @@ def _lookup_kakao_metadata_remote(
         remote_title=detail_title,
         remote_author=author,
         synopsis=synopsis,
-        remote_url=f"https://page.kakao.com/content/{content_id}",
+        remote_url=f"https://page.kakao.com/content/{quote(content_id, safe='')}",
         cover_url=cover_url,
         genre=genre,
         tags=tags,

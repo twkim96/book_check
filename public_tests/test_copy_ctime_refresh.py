@@ -140,3 +140,29 @@ def test_pinned_hash_does_not_rehash_for_ctime_drift(tmp_path, monkeypatch, meta
     assert len(hashes) == 1
     assert evidence.sha256 == hashes[-1]
     assert evidence.ctime_ns == path.stat().st_ctime_ns
+
+
+def test_an_interrupt_right_after_the_final_link_leaves_no_copy_behind(tmp_path, monkeypatch):
+    import os
+
+    import pytest
+
+    import mutation_io
+
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"book bytes")
+    destination = tmp_path / "out" / "book.txt"
+    real_publish = mutation_io._publish_no_clobber
+
+    def link_then_interrupt(parent_fd, temporary_leaf, destination_leaf):
+        os.link(temporary_leaf, destination_leaf, src_dir_fd=parent_fd,
+                dst_dir_fd=parent_fd, follow_symlinks=False)
+        raise KeyboardInterrupt   # before the temporary name is unlinked
+
+    monkeypatch.setattr(mutation_io, "_publish_no_clobber", link_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        mutation_io.copy_no_clobber(source, destination)
+    assert not destination.exists()
+    assert list(destination.parent.iterdir()) == []
+    assert source.read_bytes() == b"book bytes"
+    assert real_publish is not None

@@ -795,13 +795,15 @@ class LibraryServiceRegistry:
                         for key in (
                             "identity_conflict", "unavailable", "stale_target",
                             "tombstoned",
-                            # Lookup errors are retried later, but a run whose
-                            # lookups failed must not report plain success.
-                            "error",
                         )
                     )
-                    statuses = dict(section.get("status_counts") or {})
-                    review_count += int(statuses.get("error", 0) or 0)
+                    # Lookup errors are retried later, but a run whose lookups
+                    # failed must not report plain success. The same error can
+                    # appear in both counters: count it once.
+                    review_count += max(
+                        int(counts.get("error", 0) or 0),
+                        int(dict(section.get("status_counts") or {}).get("error", 0) or 0),
+                    ) + int(dict(section.get("authenticated_novelpia_status_counts") or {}).get("error", 0) or 0)
                 completion = dict(result.get("metadata_completion") or {})
                 review_count += int(completion.get("pending_pairs") or 0)
                 review_count += int(completion.get("review_pairs") or 0)

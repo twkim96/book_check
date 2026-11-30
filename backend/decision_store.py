@@ -2032,12 +2032,17 @@ def prune_state_backups(
         return []
 
     candidates: list[tuple[int, Path]] = []
+    identities: dict[Path, tuple[int, int]] = {}
     for path in entries:
         if not _is_state_backup(path):
             continue
-        info = path.lstat()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue   # consumed by the archive tool meanwhile
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             continue
+        identities[path] = (info.st_dev, info.st_ino)
         candidates.append((info.st_mtime_ns, path))
 
     candidates.sort(key=lambda item: (item[0], item[1].name), reverse=True)
@@ -2055,13 +2060,14 @@ def prune_state_backups(
         directory_fd = os.open(backup_dir, flags)
         try:
             for path in doomed:
-                listed = path.lstat()
+                # Compare with the identity seen before the lock: the archive
+                # tool may have consumed (or replaced) the file meanwhile.
                 try:
                     current = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
                 except FileNotFoundError:
                     continue
                 if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
-                        or (current.st_dev, current.st_ino) != (listed.st_dev, listed.st_ino)):
+                        or (current.st_dev, current.st_ino) != identities[path]):
                     continue
                 os.unlink(path.name, dir_fd=directory_fd)
                 removed.append(path)
@@ -3378,7 +3384,8 @@ def doctor_issues(
                 stat = os.stat(path, follow_symlinks=False)
             except OSError:
                 stat = None
-            if (stat is not None and _S_ISLNK(stat.st_mode)) or _linked_parent(path.parent, parent_links):
+            if (stat is not None and _S_ISLNK(stat.st_mode)) or _linked_parent(
+                    _canonical_parent(path), parent_links):
                 # A managed file must be the pathname itself: a symlink (or a
                 # symlinked folder) can point outside the approved roots.
                 issues.append({"kind": "unsafe_file_path", "file_id": row["file_id"], "path": str(path)})
@@ -3620,13 +3627,22 @@ def _restore_committed_queue_file(conn: sqlite3.Connection, file_id: str, *, run
         assert_actual_run_path(actual_run, destination, "house_root")
     else:
         assert_actual_run_path(actual_run, destination, "temp_root")
-    if not queue_path.is_file() or destination.exists():
+    if (
+        queue_path.is_symlink() or not queue_path.is_file()
+        or destination.exists() or destination.is_symlink()
+    ):
         raise RuntimeError("queue restore paths are stale or destination already exists")
     if not _owned_operation_path(original, queue_path, "destination"):
         raise RuntimeError("queue restore identity mismatch")
-    stat = queue_path.stat()
+    stat = queue_path.lstat()
     if stat.st_size != file_row["size"] or stat.st_mtime_ns != file_row["mtime_ns"]:
         raise RuntimeError("queue restore snapshot is stale")
+    if run_id is not None:
+        from mutation_io import inspect_regular_file
+        # The fresh CLI run pinned this queue file in its manifest.
+        assert_manifest_source(
+            actual_run, queue_path, "temp_root", inspect_regular_file(queue_path), conn=conn,
+        )
     with transaction(conn):
         operation_id = create_operation(
             conn,
@@ -3843,6 +3859,10 @@ def _quarantine_decided_review(conn: sqlite3.Connection, review_id: int, *, run_
         raise RuntimeError("same_content discard snapshot is stale")
     if keep["source"] != "house":
         raise RuntimeError("same_content keep must be a house file")
+    if run_id is not None:
+        # The fresh CLI run pinned both files in its manifest: hold it to that.
+        assert_manifest_source(actual_run, source_path, source_root, source_evidence, conn=conn)
+        assert_manifest_source(actual_run, keep_path, keep_root, keep_evidence, conn=conn)
     if (
         keep_evidence.size != keep["size"]
         or keep_evidence.mtime_ns != keep["mtime_ns"]
@@ -3931,6 +3951,13 @@ _S_ISLNK = stat.S_ISLNK
 _S_ISREG = stat.S_ISREG
 
 
+def _canonical_parent(path: Path) -> Path:
+    """The parent with macOS's stable /var and /tmp aliases folded."""
+    from mutation_io import canonical_absolute_path
+
+    return canonical_absolute_path(path).parent
+
+
 def _linked_parent(directory: Path, cache: dict) -> bool:
     """Whether any ancestor directory is a symlink (memoized per Doctor run)."""
     chain = []
@@ -3953,7 +3980,11 @@ def _linked_parent(directory: Path, cache: dict) -> bool:
 
 
 def _symlink_component(path: os.PathLike | str):
-    current = Path(os.path.abspath(os.fspath(path)))
+    from mutation_io import canonical_absolute_path
+
+    # Fold only macOS's stable /var and /tmp aliases; a user symlink anywhere
+    # else is still reported.
+    current = canonical_absolute_path(path)
     for component in (current, *current.parents):
         if component.is_symlink():
             return component
@@ -4042,6 +4073,23 @@ def set_review_state(conn, review_id: int, state: str) -> None:
             """,
             (state, review_id),
         )
+
+
+def open_queue_review_count(conn: sqlite3.Connection, file_id: str) -> int:
+    """Open reviews of ``file_id`` that a physical queue file still waits on."""
+    return conn.execute(
+        """
+        SELECT COUNT(*) FROM review_items AS qr
+        LEFT JOIN files AS qc ON qc.file_id = qr.candidate_file_id
+        LEFT JOIN files AS qf ON qf.file_id = qr.reference_file_id
+        WHERE qr.state IN ('pending', 'deferred')
+          AND (qr.candidate_file_id = ? OR qr.reference_file_id = ?)
+          AND (qr.queue_path IS NOT NULL
+               OR (qc.active = 1 AND qc.source = 'queue')
+               OR (qf.active = 1 AND qf.source = 'queue'))
+        """,
+        (file_id, file_id),
+    ).fetchone()[0]
 
 
 def supersede_open_reviews_for_file(

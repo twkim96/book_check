@@ -673,3 +673,29 @@ def test_same_name_keep_prefers_the_larger_copy_over_the_shallower_path():
     assert run_house_cleanup_once._better_house_entry(small, large) is large
     twin = {**small, "path": "/h/ㄱ/같은 이름 1-3.txt"}
     assert run_house_cleanup_once._better_house_entry(twin, small) is small
+
+
+def test_plan_never_queues_a_managed_variant_member(tmp_path):
+    graph = _house_review_graph(
+        tmp_path,
+        {"관리 작품 1-3.txt": "관리 본문 " * 200, "관리 작품 다른 판 1-3.txt": "관리 본문 " * 190},
+        [("관리 작품 다른 판 1-3.txt", "관리 작품 1-3.txt", "near_identical")],
+    )
+    conn = graph["conn"]
+    try:
+        member = graph["rows"]["관리 작품 다른 판 1-3.txt"]["file_id"]
+        with decision_store.transaction(conn):
+            work = conn.execute("INSERT INTO works(display_title) VALUES ('관리')").lastrowid
+            variant = conn.execute(
+                "INSERT INTO variants(work_bucket_id, variant_kind) VALUES (?, 'base')", (work,)
+            ).lastrowid
+            conn.execute(
+                "UPDATE files SET variant_id = ?, assignment_state = 'managed', "
+                "assignment_origin = 'human_decision' WHERE file_id = ?",
+                (variant, member),
+            )
+        # house_review_move refuses managed members, so the plan must not
+        # schedule one (it would abort the batch mid-run).
+        assert run_house_cleanup_once.build_plan(conn, scope="all-pending") == []
+    finally:
+        conn.close()

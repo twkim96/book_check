@@ -194,6 +194,8 @@ def normalize_filename(name):
     # %00): a filename stays one path segment.
     name = _UNSAFE_NAME_CHARS_RE.sub(" ", name)
     name = name.replace("+", " ").replace("_", " ").strip()
+    # A decoded leading dot (`%2E...`) would make a hidden, unscanned file.
+    name = name.lstrip(". ")
     name = SOURCE_SITE_TAG_RE.sub(" ", name)
 
     base, ext = os.path.splitext(name)
@@ -903,14 +905,13 @@ def extract_volume_number(filename):
     # `N부작`은 'N부로 이루어진 시리즈 중 N번째' 의미로 part 번호로 사용한다.
     # 예: 베르나르 베르베르 '개미 1부작/2부작/3부작'은 각각 별개 책.
     complex_part = bool(
-        re.search(r"\d+\s*[~\-,]\s*\d+\s*부", base)
+        re.search(r"\d+\s*[~\-,]\s*\d+\s*부(?:(?![가-힣])|(?=완결|완(?![가-힣])|외전|외(?![가-힣])))", base)
         or re.search(r"\d+\s*부\s*[~\-,]?\s*\d+\s*부", base)
     )
-    match_part_works = re.search(r"(?<!\d)(\d+)\s*부작", base)
-    # `Lv2부터`·`1968부터`·`16.6부대`처럼 단위 뒤에 다른 낱말이 붙으면 좌표가
-    # 아니다. 붙여 쓸 수 있는 메타는 `완`·`외(전)`뿐이다.
-    part_matches = re.findall(r"(?<![\d.~\-,])(\d+)\s*부(?![가-힣])|(?<![\d.~\-,])(\d+)\s*부(?=[완외])", base)
-    part_matches = [left or right for left, right in part_matches]
+    match_part_works = re.search(r"(?<![\d.])(\d+)\s*부작(?:(?![가-힣])|(?=완))", base)
+    # `Lv2부터`·`1968부터`·`16.6부대`·`1부완벽`처럼 단위 뒤에 다른 낱말이 붙으면
+    # 좌표가 아니다. 붙여 쓸 수 있는 메타는 닫힌 토큰(`완`·`완결`·`외`·`외전`)뿐이다.
+    part_matches = re.findall(r"(?<![\d.~\-,])(\d+)\s*부(?:(?![가-힣])|(?=완결|완(?![가-힣])|외전|외(?![가-힣])))", base)
     if complex_part:
         part = None
     elif match_part_works:
@@ -925,7 +926,7 @@ def extract_volume_number(filename):
     masked = re.sub(rf"{number}\s*권\s*[~\-]\s*{number}\s*권", " ", base)
     masked = re.sub(rf"{number}\s*[~\-]\s*{number}\s*권", " ", masked)
     # `3권력자`처럼 권 뒤에 낱말이 이어지면 권 좌표가 아니다(`권완`·`권합`·`권외`·`권까지`는 메타).
-    match_vol = re.search(rf"(?<![\d.])({number})\s*권(?:(?![가-힣])|(?=[완합외까]))", masked)
+    match_vol = re.search(rf"(?<![\d.])({number})\s*권(?:(?![가-힣])|(?=완결|완(?![가-힣])|합완|합본|외전|외(?![가-힣])|까지))", masked)
     volume = None
     if match_vol:
         raw_volume = match_vol.group(1)

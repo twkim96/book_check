@@ -1380,3 +1380,67 @@ def test_cli_queue_restore_runs_under_its_own_fresh_actual_run(tmp_path):
         assert (house / "ㄷ" / "되돌림 작품 1-10.txt").is_file()
     finally:
         conn.close()
+
+
+def test_strong_quarantine_accepts_the_cross_unit_relation_the_planner_allows(tmp_path):
+    house, temp = tmp_path / "house", tmp_path / "temp"
+    house.mkdir()
+    temp.mkdir()
+    state_db = tmp_path / ".state" / "dedup.sqlite3"
+    body = "같은 본문\n" * 80
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        keep = _add_text(conn, house / "ㅌ" / "테스트 작품 1-20화.txt", "house", body)
+        discard = _add_text(conn, temp / "batch" / "테스트 작품 1권.txt", "temp", body)
+        review_id = _add_review(conn, discard, keep, "text_equivalent")
+    finally:
+        conn.close()
+    with mutation_lock_for_roots(house, temp, "test-strong-cross-unit"):
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            run_id = _approve(conn, state_db, house, temp)
+            result = dedup_mutations.apply_strong_equivalent_quarantine(
+                conn, review_id=review_id, discard_file_id=discard["file_id"],
+                keep_file_id=keep["file_id"], classification="text_equivalent",
+                quarantine_dir=temp / "trash_bin" / "strong_equivalent_duplicates", run_id=run_id,
+            )
+            decision_store.finish_actual_run(conn, run_id, success=True)
+        finally:
+            conn.close()
+    assert Path(result["dest_path"]).is_file()
+
+
+def test_a_fresh_restore_run_moves_only_files_its_manifest_pinned(tmp_path):
+    house, temp = tmp_path / "house", tmp_path / "temp"
+    house.mkdir()
+    temp.mkdir()
+    state_db = tmp_path / ".state" / "dedup.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        keep = _add_text(conn, temp / "batch" / "고정 작품 1-10 완.txt", "temp", "기준 본문\n" * 50)
+        moved = _add_text(conn, house / "ㄱ" / "고정 작품 1-10.txt", "house", "기존 본문\n" * 50)
+        other = _add_text(conn, house / "ㄱ" / "다른 작품 1-3.txt", "house", "다른 본문\n" * 50)
+        review_id = _add_review(conn, keep, moved, "longer_unresolved")
+    finally:
+        conn.close()
+    with mutation_lock_for_roots(house, temp, "test-manifest-pin"):
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            queue_run = _approve(conn, state_db, house, temp)
+            dedup_mutations.house_review_move(
+                conn, review_id=review_id, move_file_id=moved["file_id"], keep_file_id=keep["file_id"],
+                classification="longer_unresolved", queue_dir=temp / "trash_bin" / "warning", run_id=queue_run,
+            )
+            decision_store.finish_actual_run(conn, queue_run, success=True)
+            backup = decision_store.backup_state_db(conn, state_db.parent / "before-pin.sqlite3")
+            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house, temp_dir=temp)
+            # This run's manifest pins some other file, not the queued one.
+            run_id, _ = decision_store.prepare_actual_run(
+                state_db, house, temp, manifest_paths=[other["path"]] if "path" in other
+                else [str(house / "ㄱ" / "다른 작품 1-3.txt")],
+            )
+            with pytest.raises(RuntimeError, match="manifest"):
+                decision_store.restore_committed_queue_file(conn, moved["file_id"], run_id=run_id)
+            decision_store.finish_actual_run(conn, run_id, success=False, error="test")
+        finally:
+            conn.close()

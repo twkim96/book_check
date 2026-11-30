@@ -100,7 +100,9 @@ function parseUploadPayload(payload) {
           unit: entry.unit || null,
           complete: Boolean(entry.complete),
           // Coverage needs these: an ambiguous span must never read as covered.
-          span_ambiguous: entry.span_ambiguous === true,
+          // Same as background.js: an absent flag stays absent so an older v2
+          // index keeps its max_number fallback.
+          span_ambiguous: entry.span_ambiguous === undefined ? undefined : Boolean(entry.span_ambiguous),
           start_number: entry.start_number !== undefined ? entry.start_number : null,
           end_number: entry.end_number !== undefined ? entry.end_number : null,
         })),

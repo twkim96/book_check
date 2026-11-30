@@ -1101,7 +1101,9 @@ def quarantine_listing(
             # A purged operation no longer owns its path: a new file there is
             # listed (as untracked), not hidden behind the old record.
             linked_paths.add(resolved)
-        exists = path.is_file() and not path.is_symlink()
+        # A purged row owns nothing at its old path: never report a new
+        # file's size/time as the purged item's.
+        exists = not row["purged_at"] and path.is_file() and not path.is_symlink()
         item_state = "purged" if row["purged_at"] else "present" if exists else "missing"
         stat = path.stat() if exists else None
         items.append({

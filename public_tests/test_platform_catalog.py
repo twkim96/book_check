@@ -2620,3 +2620,17 @@ def test_a_failed_signed_in_chunk_keeps_the_public_metric_updates(tmp_path):
         ).fetchone()[0] == 150
     finally:
         conn.close()
+
+
+def test_a_non_ok_stat_with_a_link_needs_no_metrics():
+    import pytest
+
+    stat = platform_catalog._validate_stat(platform_catalog.PlatformStat(
+        "kakao", "not_found", remote_url="https://page.kakao.com/content/22",
+    ))
+    assert stat.status == "not_found"
+    for bad in ("https:", "https:///x", "https://user@page.kakao.com/content/22"):
+        with pytest.raises(ValueError, match="https"):
+            platform_catalog._validate_stat(platform_catalog.PlatformStat(
+                "kakao", "not_found", remote_url=bad,
+            ))

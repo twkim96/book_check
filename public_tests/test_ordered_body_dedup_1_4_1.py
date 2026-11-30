@@ -807,3 +807,33 @@ def test_text_readers_never_read_through_a_symlink(tmp_path):
     assert analysis.error == "not_regular" and analysis.read_bytes == 0
     edges = read_text_edges(link)
     assert edges.front == "" and edges.read_bytes == 0
+
+
+def test_special_coordinate_profiles_keep_the_general_boundaries():
+    from dedup_episode_relation import classify_dedup_coordinate_relation
+
+    # A side-story-only file is not a subset of a season total.
+    assert classify_dedup_coordinate_relation(
+        "테스트 작품 200 시즌1.txt", "테스트 작품 외전 1-50화.txt") is None
+    # The wider aggregate must cover the side stories the other declares.
+    assert classify_dedup_coordinate_relation(
+        "테스트 작품 100+외전5.txt", "테스트 작품 1-100화 외전 6-8화.txt") is None
+    relation = classify_dedup_coordinate_relation("테스트 작품 100+외전5.txt", "테스트 작품 1-100화.txt")
+    assert (relation.mode, relation.preferred_side) == ("aggregate_suffix_contained", "left")
+
+
+def test_hash_and_preview_helpers_refuse_a_symlink(tmp_path):
+    from deduplicator import calculate_hash
+    from text_preview import count_text_chars, read_text_preview
+
+    target = tmp_path / "outside 1-3.txt"
+    target.write_text("바깥 본문", encoding="utf-8")
+    link = tmp_path / "link 1-3.txt"
+    link.symlink_to(target)
+    assert calculate_hash(str(link)) is None
+    assert calculate_hash(str(target)) is not None
+    preview = read_text_preview(str(link))
+    assert "바깥 본문" not in str(preview)
+    loop = tmp_path / "loop 1-3.txt"
+    loop.symlink_to(loop)
+    assert analyze_text_file(loop, budget=ReadBudget(max_bytes=10_000)).error == "not_regular"

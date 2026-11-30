@@ -381,7 +381,7 @@ class JobRunner:
         if claimed is None:
             return
         try:
-            self.store.append_log(job_id, "job started")
+            _best_effort(self.store.append_log, job_id, "job started")
             result = handler(record["payload"], progress)
             terminal_state = str(result.pop("_job_state", "succeeded"))
             terminal_message = str(result.pop("_job_message", "작업 완료"))
@@ -396,7 +396,9 @@ class JobRunner:
                 result=result,
                 error=None,
             )
-            self.store.append_log(job_id, f"job {terminal_state}")
+            # The terminal state is already recorded: a log failure must not
+            # turn a finished job into a failed one.
+            _best_effort(self.store.append_log, job_id, f"job {terminal_state}")
         except JobNeedsReview as exc:
             _best_effort(self.store.append_log, job_id, f"job needs review: {exc}")
             _best_effort(self.store.append_event, job_id, {

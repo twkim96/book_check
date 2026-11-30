@@ -355,25 +355,38 @@ def _decode_tail(raw, encoding, whole_file=False):
     return text, False, None
 
 
+def _open_regular(path):
+    """Open a regular file for reading without following a symlink."""
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(f"not a regular file: {path}")
+        return os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
 def read_text_edges(path, preview_chars=DEFAULT_ANCHOR_CHARS, raw_bytes=64 * 1024):
     """primary dedup 전용 bounded 앞/뒤 preview. 전체 본문을 읽지 않는다."""
     if not _is_txt(path):
         return EdgePreview(str(path), 0, 0, None, "", "", True, "not_txt", 0)
     try:
         identity = os.stat(path, follow_symlinks=False)
-        resolved, size, mtime_ns = str(Path(path).resolve()), identity.st_size, identity.st_mtime_ns
     except OSError as exc:
         return EdgePreview(str(path), 0, 0, None, "", "", True, str(exc), 0)
+    size, mtime_ns = identity.st_size, identity.st_mtime_ns
     if not stat.S_ISREG(identity.st_mode):
-        # Never read through a symlink (or any non-regular file).
+        # Never read (or resolve) through a symlink or any non-regular file.
         return EdgePreview(str(path), size, mtime_ns, None, "", "", True, "not_regular", 0)
+    resolved = str(Path(path).resolve())
     key = (resolved, size, mtime_ns, identity.st_dev, identity.st_ino, preview_chars, raw_bytes)
     if key in _EDGE_CACHE:
         return _EDGE_CACHE[key]
 
     read_bytes = 0
     try:
-        with open(path, "rb") as stream:
+        with _open_regular(path) as stream:
             front_raw = stream.read(raw_bytes)
             read_bytes += len(front_raw)
             front_text, encoding, error = _decode_front(front_raw)
@@ -447,7 +460,7 @@ class TextAnalysisCache:
 def _read_chunks(path, budget, chunk_bytes):
     size = os.path.getsize(path)
     budget.reserve_pass(size)
-    with open(path, "rb") as stream:
+    with _open_regular(path) as stream:
         while True:
             raw = stream.read(chunk_bytes)
             if not raw:
@@ -466,7 +479,7 @@ def _validate_encoding(path, encoding, budget, chunk_bytes):
 def detect_text_encoding(path, budget=None, chunk_bytes=_CHUNK_BYTES):
     """전체 파일 strict decode로 BOM UTF-8/UTF-16, UTF-8, CP949를 판별한다."""
     budget = budget or ReadBudget()
-    with open(path, "rb") as stream:
+    with _open_regular(path) as stream:
         bom = stream.read(3)
     candidates = _encoding_candidates_for_sample(bom)
     errors = []
@@ -579,7 +592,7 @@ def normalized_text_fingerprint(
             front_length += len(piece)
         tail = (tail + text)[-anchor_chars:]
 
-    with open(path, "rb") as stream:
+    with _open_regular(path) as stream:
         while True:
             raw = stream.read(chunk_bytes)
             if not raw:
@@ -711,7 +724,7 @@ def lossless_legacy_text_fingerprint(
         return None
     budget.reserve_pass(size)
     raw = bytearray()
-    with open(path, "rb") as stream:
+    with _open_regular(path) as stream:
         while True:
             chunk = stream.read(_CHUNK_BYTES)
             if not chunk:
@@ -738,7 +751,9 @@ def analyze_text_file(
     budget = budget or ReadBudget()
     before = budget.read_bytes
     identity = os.stat(path, follow_symlinks=False)
-    resolved, size, mtime_ns = str(Path(path).resolve()), identity.st_size, identity.st_mtime_ns
+    size, mtime_ns = identity.st_size, identity.st_mtime_ns
+    # resolve() only after the regular-file check: a symlink loop would raise.
+    resolved = str(Path(path).resolve()) if stat.S_ISREG(identity.st_mode) else str(path)
     if not _is_txt(path):
         return TextAnalysis(resolved, size, mtime_ns, None, False, "not_txt", None, None, 0, "", "", "metadata_only", 0)
     if not stat.S_ISREG(identity.st_mode):
@@ -749,7 +764,7 @@ def analyze_text_file(
         return TextAnalysis(resolved, size, mtime_ns, None, False, "oversize", None, None, 0, "", "", "oversize_deferred", 0)
 
     try:
-        with open(path, "rb") as stream:
+        with _open_regular(path) as stream:
             bom = stream.read(3)
         candidates = _encoding_candidates_for_sample(bom)
         values = None
@@ -1150,7 +1165,7 @@ def read_text_preview(path, limit=300):
     # 최대 3바이트 + 공백 여유를 보고 limit * 8바이트 + 여유분을 읽는다.
     want_bytes = max(limit * 8, 4096)
     try:
-        with open(path, "rb") as f:
+        with _open_regular(path) as f:
             raw = f.read(want_bytes)
     except OSError:
         return ""
@@ -1170,7 +1185,7 @@ def count_text_chars(path):
 
     total = 0
     try:
-        with open(path, "rb") as f:
+        with _open_regular(path) as f:
             # 멀티바이트 문자가 청크 경계에서 잘리는 것을 피하려고 incremental decoder 사용.
             # 후보 인코딩을 먼저 정한 뒤 그 디코더로 끝까지 읽는다.
             head = f.read(_CHUNK_BYTES)

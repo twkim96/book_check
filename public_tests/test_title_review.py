@@ -587,3 +587,34 @@ def test_case_only_destination_collisions_block_the_batch_and_dot_names_are_reje
     )
     assert hidden["runnable"] is False
     assert any(reason.startswith("invalid_new_name:") for reason in hidden["blocked_reasons"])
+
+
+def test_a_file_whose_review_a_queue_file_waits_on_is_not_requeued(tmp_path):
+    state_db, house, temp, editable_id, _ = _fixture(tmp_path)
+    queued = temp / "trash_bin" / "warning" / "대기 사본 146.txt"
+    queued.parent.mkdir(parents=True)
+    queued.write_text("대기 본문", encoding="utf-8")
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with decision_store.transaction(conn):
+            row = decision_store.reconcile_file_metadata(conn, queued, source="queue")
+        _ensure_intake_fingerprint(conn, _file_state(conn, row["file_id"]))
+        _ensure_intake_fingerprint(conn, _file_state(conn, editable_id))
+        decision_store.add_review_item(
+            conn, candidate_file_id=row["file_id"], reference_file_id=editable_id,
+            classification="near_identical", queue_path=str(queued),
+        )
+    finally:
+        conn.close()
+    case = get_title_case(state_db, editable_id)
+    assert "open_queue_review" in case["blocked_reasons"]
+
+
+def test_a_title_literal_cannot_make_a_hidden_file(tmp_path):
+    state_db, house, temp, editable_id, _ = _fixture(tmp_path)
+    [case] = list_title_cases(state_db)["items"]
+    hidden = preview_title_change(
+        state_db, house_dir=house, temp_dir=temp, file_id=editable_id,
+        new_body="[[.숨은]] 작품 1-10", source_revision=case["source_revision"],
+    )
+    assert hidden["runnable"] is False

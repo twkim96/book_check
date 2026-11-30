@@ -67,6 +67,11 @@ class WalRecovery:
                 wal = _file_identity(self.wal) if self.wal_identity is not None else self.wal_identity
                 if main is _UNKNOWN or wal is _UNKNOWN:
                     return None
+                if self.wal_identity is _UNKNOWN:
+                    # The startup read failed; the first readable identity is
+                    # the baseline, not a disconnection.
+                    self.wal_identity = wal
+                    wal = self.wal_identity
                 if main != self.main_identity:
                     self.incident = {"code": "database_path_changed", "backup": "unavailable"}
                 elif self.wal_identity is not None and wal != self.wal_identity:

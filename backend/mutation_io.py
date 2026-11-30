@@ -1775,8 +1775,10 @@ def copy_no_clobber(source, destination, *, expected: FileEvidence | None = None
             os.close(destination_fd)
         if parent_fd is not None and temporary_identity is not None:
             leaves = [temporary_leaf] if temporary_leaf else []
-            if published:
-                leaves.append(destination_leaf)
+            # Also when publishing was cut short after the link but before
+            # ``published`` was set: the inode check below removes only our
+            # own copy, never a file someone else put at the final name.
+            leaves.append(destination_leaf)
             for leaf in leaves:
                 try:
                     current = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)

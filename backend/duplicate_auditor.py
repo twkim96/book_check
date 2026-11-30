@@ -3950,9 +3950,9 @@ def run_audit(args):
                 previous = preloaded_analyses.get(entry.path)
                 if previous and previous.content_signature_version == 1:
                     continue
-                if persistent is not None and entry.path not in persistent.fingerprint_ids:
-                    persistent.analysis(entry)
                 try:
+                    if persistent is not None and entry.path not in persistent.fingerprint_ids:
+                        persistent.analysis(entry)
                     # Same anchor/strength settings as candidate analysis, so a
                     # sweep fingerprint matches the one a candidate would make.
                     current = analyze_text_file(
@@ -3974,7 +3974,12 @@ def run_audit(args):
                     # Optional recall metadata is run-local on immutable old
                     # fingerprints; never rewrite historical evidence to add it.
                     if persistent is not None and entry.path in persistent.pending_identities:
-                        current = persistent.store_analysis(entry, current) or current
+                        try:
+                            current = persistent.store_analysis(entry, current) or current
+                        except (OSError, StaleInputDuringAnalysis):
+                            stop_reasons.append("stale_input")
+                            preloaded_analyses[entry.path] = _stale_analysis(entry)
+                            continue
                     preloaded_analyses[entry.path] = current
                 elif current.status in {"empty_text", "insufficient_text"}:
                     # Too little text for a content signature: nothing to

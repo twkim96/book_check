@@ -598,6 +598,9 @@ def _apply_relocations(state_db, house_dir, temp_dir, index_path, plans, progres
         index = {
             "index_updated": False, "house_index_synced": False,
             "warning": f"파일 이동은 완료됐지만 index 갱신에 실패했습니다: {exc}",
+            # Spec: a failed index refresh leaves the job needs_review.
+            "_job_state": "needs_review",
+            "_job_message": "파일 정리는 완료됐지만 index 갱신에 실패했습니다",
         }
     output = {
         "operations": results, "run_id": run_id, "manifest_path": manifest_path,
@@ -1509,7 +1512,7 @@ def recover_managed_folder_group(conn, group_id: int) -> str:
     return "failed"
 
 
-def _close_relocate_items(conn, group, state):
+def _close_relocate_items(conn, group, state, action=None):
     """Close the group's item journals with it.
 
     Item journals have no recovery of their own; left open they would keep
@@ -1519,7 +1522,7 @@ def _close_relocate_items(conn, group, state):
         "UPDATE operations SET state = ?, error = COALESCE(error, 'closed with its folder group'), "
         "updated_at = CURRENT_TIMESTAMP "
         "WHERE run_id = ? AND action = ? AND state IN ('planned','fs_done','db_done')",
-        (state, group["run_id"], MANAGED_FOLDER_ITEM_ACTION),
+        (state, group["run_id"], action or MANAGED_FOLDER_ITEM_ACTION),
     )
 
 
@@ -1811,6 +1814,9 @@ def recover_folder_quarantine_group(conn, group_id: int) -> str:
         else:
             target = "stale" if group["state"] == "planned" else "failed"
             with decision_store.transaction(conn):
+                # The items close with their group: dedup_recover never takes
+                # them one by one, and open they would block Doctor forever.
+                _close_relocate_items(conn, group, target, FOLDER_QUARANTINE_ITEM_ACTION)
                 decision_store.transition_operation_group(
                     conn, group_id, target, error="folder quarantine recovery identity mismatch"
                 )
@@ -1848,6 +1854,7 @@ def recover_folder_quarantine_group(conn, group_id: int) -> str:
             decision_store.transition_operation_group(conn, group_id, "committed")
         return "committed"
     with decision_store.transaction(conn):
+        _close_relocate_items(conn, group, "failed", FOLDER_QUARANTINE_ITEM_ACTION)
         decision_store.transition_operation_group(
             conn, group_id, "failed", error="folder quarantine db_done recovery mismatch"
         )
@@ -2108,7 +2115,9 @@ def apply_folder_quarantine(
             )
         except Exception as exc:
             index = {"index_updated": False, "house_index_synced": False,
-                     "warning": f"폴더 격리는 완료됐지만 index 갱신에 실패했습니다: {exc}"}
+                     "warning": f"폴더 격리는 완료됐지만 index 갱신에 실패했습니다: {exc}",
+                     "_job_state": "needs_review",
+                     "_job_message": "폴더 격리는 완료됐지만 index 갱신에 실패했습니다"}
         output = {**result, "run_id": run_id, "manifest_path": manifest_path,
                   "backup_path": str(backup), **index}
         if result["doctor_issues"]:
@@ -2356,6 +2365,8 @@ def apply_managed_folder_relocate(
                 "index_updated": False,
                 "house_index_synced": False,
                 "warning": f"폴더 이동은 완료됐지만 index 갱신에 실패했습니다: {exc}",
+                "_job_state": "needs_review",
+                "_job_message": "폴더 이동은 완료됐지만 index 갱신에 실패했습니다",
             }
         output = {
             **result,

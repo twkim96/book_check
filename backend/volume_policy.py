@@ -77,11 +77,11 @@ def coordinate_fields_from_name(name: str) -> dict:
     part_rational = canonical_rational(part)
 
     masked = re.sub(
-        r"\d+(?:\.\d+)?\s*(?:권\s*)?[-~]\s*\d+(?:\.\d+)?\s*권",
+        r"\d+(?:\.\d+)?\s*(?:권\s*)?[-~－～〜]\s*\d+(?:\.\d+)?\s*권",
         " ",
         stem,
     )
-    numeric_matches = re.findall(r"(?<![\d.])(\d+(?:\.\d+)?)\s*권(?:(?![가-힣])|(?=[완합외까]))", masked)
+    numeric_matches = re.findall(r"(?<![\d.])(\d+(?:\.\d+)?)\s*권(?:(?![가-힣])|(?=완결|완(?![가-힣])|합완|합본|외전|외(?![가-힣])|까지))", masked)
     volume_rational = canonical_rational(numeric_matches[0]) if len(numeric_matches) == 1 else None
     inferred_bare_volume = False
     if (
@@ -137,6 +137,9 @@ def coordinate_fields_from_name(name: str) -> dict:
         coordinate_kind = "volume"
     elif part_rational is not None:
         coordinate_kind = "part"
+    elif len(numeric_matches) > 1:
+        # Several volume tokens (e.g. `04.5권 05권`): no single coordinate.
+        coordinate_kind = None
     elif info["start_number"] is not None and info["end_number"] is not None:
         coordinate_kind = "episode"
     else:
@@ -153,7 +156,7 @@ def coordinate_fields_from_name(name: str) -> dict:
         "episode_start": None if has_book_coordinate else info["start_number"],
         "episode_end": None if has_book_coordinate else info["end_number"],
         "coordinate_raw": coordinate_raw or stem,
-        "span_ambiguous": 1 if info["span_ambiguous"] else 0,
+        "span_ambiguous": 1 if info["span_ambiguous"] or len(numeric_matches) > 1 else 0,
     }
 
 

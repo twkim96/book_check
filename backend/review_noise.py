@@ -85,8 +85,9 @@ def side_story_vs_numbered_epub_volume(left_name: str, right_name: str) -> bool:
     Strong body-equivalence classifications remain reviewable even when one
     filename contains ``외전``.
     """
-    left_path = Path(str(left_name))
-    right_path = Path(str(right_name))
+    # NFD (macOS) names must match the NFC regexes below.
+    left_path = Path(unicodedata.normalize("NFC", str(left_name)))
+    right_path = Path(unicodedata.normalize("NFC", str(right_name)))
     if left_path.suffix.casefold() != ".epub" or right_path.suffix.casefold() != ".epub":
         return False
     if _INCLUDES_SIDE_STORY.search(left_path.stem) or _INCLUDES_SIDE_STORY.search(right_path.stem):
@@ -114,8 +115,9 @@ def structurally_distinct_epub_books(left_name: str, right_name: str) -> bool:
     Both sides must expose a current, unambiguous coordinate; a missing or
     one-sided coordinate stays manual instead of being guessed away.
     """
-    left_path = Path(str(left_name))
-    right_path = Path(str(right_name))
+    # NFD (macOS) names must match the NFC regexes below.
+    left_path = Path(unicodedata.normalize("NFC", str(left_name)))
+    right_path = Path(unicodedata.normalize("NFC", str(right_name)))
     if left_path.suffix.casefold() != ".epub" or right_path.suffix.casefold() != ".epub":
         return False
     if _INCLUDES_SIDE_STORY.search(left_path.stem) or _INCLUDES_SIDE_STORY.search(right_path.stem):

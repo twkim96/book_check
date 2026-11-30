@@ -244,7 +244,9 @@ def _validate_purge_candidate(conn, row):
         source_owned = (
             revalidation["source_path"] == str(quarantine)
             and revalidation["file_id"] == row["file_id"]
-            and revalidation["source_dev"] == quarantine_evidence.dev
+            # Same custody rule as quarantine_custody_matches: an APFS remount
+            # may change only st_dev of the inactive quarantine copy; inode,
+            # size, mtime and SHA-256 stay strict.
             and revalidation["source_ino"] == quarantine_evidence.ino
             and revalidation["expected_size"] == quarantine_evidence.size
             and revalidation["expected_mtime_ns"] == quarantine_evidence.mtime_ns
@@ -580,6 +582,15 @@ def run(args):
             if args.operation_id is None and args.group_id is None:
                 operation_ids = _standalone_unfinished_operation_ids(conn)
             elif args.operation_id is not None:
+                if args.operation_id not in _standalone_unfinished_operation_ids(conn) and conn.execute(
+                    "SELECT 1 FROM operations AS o JOIN operation_groups AS g ON g.run_id = o.run_id "
+                    "WHERE o.operation_id = ? AND o.action = 'user_quarantine' "
+                    "AND g.action = 'user_folder_quarantine'",
+                    (args.operation_id,),
+                ).fetchone():
+                    raise RuntimeError(
+                        "folder quarantine items recover with their folder group (--group-id)"
+                    )
                 operation_ids = [args.operation_id]
             else:
                 operation_ids = []

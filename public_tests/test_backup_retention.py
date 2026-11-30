@@ -109,3 +109,27 @@ def test_payload_migration_evidence_is_permanently_retention_protected(tmp_path)
         assert rollback_named not in removed
     finally:
         conn.close()
+
+
+def test_retention_tolerates_a_backup_consumed_while_waiting_for_the_lock(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    state_db = tmp_path / "state" / "decisions.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    backup_dir = state_db.parent / "backups"
+    backup_dir.mkdir()
+    try:
+        automatic = [_automatic_backup(backup_dir, index) for index in range(5)]
+
+        @contextmanager
+        def lock_after_archive_consumed(_state_dir):
+            automatic[0].unlink()   # the archive tool took it before we got the lock
+            yield True
+
+        monkeypatch.setattr(decision_store, "_state_archive_lock_nowait", lock_after_archive_consumed)
+        removed = decision_store.prune_state_backups(conn, backup_dir, keep_latest=3)
+
+        assert removed == [automatic[1]]
+        assert [path.exists() for path in automatic] == [False, False, True, True, True]
+    finally:
+        conn.close()

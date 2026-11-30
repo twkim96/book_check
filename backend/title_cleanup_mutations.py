@@ -31,7 +31,9 @@ def requeue_unassigned_title_file(
     intake identity and runs the normal dedup pipeline without special cases.
     """
     # No resolve(): a symlinked component must reach the no-follow check below.
-    destination = Path(os.path.abspath(os.fspath(destination)))
+    from mutation_io import canonical_absolute_path
+
+    destination = canonical_absolute_path(destination)
     with mutation_lock(conn, f"{ACTION}:{run_id}", run_id=run_id):
         actual_run = decision_store.assert_active_actual_run(conn, run_id)
         source = _file_state(conn, file_id)
@@ -47,6 +49,10 @@ def requeue_unassigned_title_file(
                 "title cleanup automatic requeue only supports unassigned or "
                 "decision-required, "
                 "unprotected, non-representative files"
+            )
+        if decision_store.open_queue_review_count(conn, file_id):
+            raise RuntimeError(
+                "a physical queue file still waits on this file's open review"
             )
         source_path = Path(source["canonical_path"])
         decision_store.assert_actual_run_path(actual_run, source_path, "house_root")

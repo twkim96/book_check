@@ -248,6 +248,11 @@ def _restore_managed_queue(
             except BaseException as exc:
                 decision_store.finish_actual_run(conn, run_id, success=False, error=str(exc))
                 raise
+            issues = decision_store.doctor_issues(conn, allowed_active_run_id=run_id)
+            if issues:
+                decision_store.finish_actual_run(
+                    conn, run_id, success=False, error=f"doctor failed after restore: {issues[0]['kind']}")
+                raise RuntimeError(f"doctor failed after restore: {issues[0]['kind']}")
             decision_store.finish_actual_run(conn, run_id, success=True)
     finally:
         try:

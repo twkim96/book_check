@@ -97,6 +97,14 @@ def _base_select() -> str:
                fa.max_number, fa.effective_max, fa.unit, fa.complete,
                fa.updated_at AS analysis_updated_at,
                CASE WHEN r.file_id IS NULL THEN 0 ELSE 1 END AS representative,
+               (SELECT COUNT(*) FROM review_items AS qr
+                 LEFT JOIN files AS qc ON qc.file_id = qr.candidate_file_id
+                 LEFT JOIN files AS qf ON qf.file_id = qr.reference_file_id
+                 WHERE qr.state IN ('pending', 'deferred')
+                   AND (qr.candidate_file_id = f.file_id OR qr.reference_file_id = f.file_id)
+                   AND (qr.queue_path IS NOT NULL
+                        OR (qc.active = 1 AND qc.source = 'queue')
+                        OR (qf.active = 1 AND qf.source = 'queue'))) AS open_queue_reviews,
                series.status AS series_status,
                kakao.status AS kakao_status,
                novelpia.status AS novelpia_status
@@ -166,6 +174,9 @@ def _edit_blockers(row: Mapping[str, object]) -> list[str]:
         blockers.append("protected_file")
     if row["representative"]:
         blockers.append("representative_file")
+    if row["open_queue_reviews"]:
+        # Re-intake would close the review its physical queue file waits on.
+        blockers.append("open_queue_review")
     return blockers
 
 
@@ -288,6 +299,9 @@ def _validated_new_body(value: object, extension: str) -> str:
     if extension and body.lower().endswith(extension.lower()):
         raise ValueError("확장자는 입력하지 마세요. 기존 확장자가 자동 보존됩니다")
     materialized = body + extension
+    if materialize_title_markup(materialized).lstrip().startswith("."):
+        # `[[.hidden]]` would still produce a hidden, unscanned file.
+        raise ValueError("새 파일명은 점(.)으로 시작할 수 없습니다")
     if len(os.fsencode(materialized)) > 255:
         raise ValueError("새 파일명이 파일시스템 제한인 255바이트를 초과합니다")
     return body
@@ -606,7 +620,7 @@ def apply_title_plan(
                         progress(index, plan["item_count"], item["candidate_name"])
             finally:
                 conn.close()
-        except (Exception, KeyboardInterrupt) as exc:
+        except BaseException as exc:  # incl. SystemExit: never leave the run active
             conn = decision_store.connect_state_db(state_db)
             try:
                 decision_store.finish_actual_run(conn, run_id, success=False, error=str(exc))

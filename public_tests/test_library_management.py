@@ -603,6 +603,22 @@ def test_user_approved_revalidation_binds_old_quarantine_to_current_keep(tmp_pat
     assert refreshed["apply_available"] is True
     assert refreshed["items"][0]["keep_path"] == str(paths[1])
 
+    # An APFS remount later changes only st_dev of the inactive quarantine copy.
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with decision_store.transaction(conn):
+            conn.execute(
+                "UPDATE operations SET source_dev = source_dev + 1 "
+                "WHERE action = 'user_approved_purge_revalidation'"
+            )
+            conn.execute("UPDATE operations SET destination_dev = destination_dev + 1 WHERE operation_id = ?",
+                         (quarantined["operation_id"],))
+            conn.execute("UPDATE files SET dev = dev + 1 WHERE file_id = ?", (ids[0],))
+    finally:
+        conn.close()
+    drifted = purge_preview(state_db, operation_ids=[quarantined["operation_id"]])
+    assert drifted["apply_available"] is True, drifted
+
 
 def test_interrupted_restore_rolls_bytes_back_to_quarantine(tmp_path, monkeypatch):
     state_db, house, temp, index, paths, ids = _fixture(tmp_path)

@@ -361,13 +361,22 @@ def classify_dedup_coordinate_relation(
     special = _special_coordinate_profiles(left_name, right_name)
     if special is not None:
         mode, left, right = special
-        if mode == "season_total_contained" and (left_span_ambiguous or right_span_ambiguous):
-            # The season profile is read from the name alone; an ambiguous
-            # declared span must not be turned into a directed relation.
-            return None
+        if mode in {"season_total_contained", "aggregate_suffix_contained"}:
+            if left_span_ambiguous or right_span_ambiguous:
+                # These profiles are read from the name alone; an ambiguous
+                # declared span must not be turned into a directed relation.
+                return None
+            if left.primary_role != "main" or right.primary_role != "main":
+                # Same boundary as the general path: a side-story-only file
+                # is not a subset of a main-story range.
+                return None
         if left.total_count == right.total_count:
             return DedupCoordinateRelation(mode, None, left, right)
         preferred = "left" if left.total_count > right.total_count else "right"
+        wider, narrower = (left, right) if preferred == "left" else (right, left)
+        if not _ranges_cover(wider.side_ranges, narrower.side_ranges):
+            # The narrower file declares side stories the wider one lacks.
+            return None
         return DedupCoordinateRelation(mode, preferred, left, right)
 
     left = episode_profile(left_name, span_ambiguous=left_span_ambiguous)

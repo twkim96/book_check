@@ -597,3 +597,36 @@ def test_decoded_separators_never_split_a_filename():
     assert normalize_filename("작품%20제목.txt") == "작품 제목.txt"
     with pytest.raises(ValueError, match="unsafe intake filename"):
         folderling.move_to_house("/x/a.txt", "/x", "/x/_최근", "ㄴ/작품.txt", None, "temp")
+
+
+def test_only_closed_meta_tokens_may_follow_a_unit():
+    from normalizer import extract_volume_number
+    from volume_policy import coordinate_fields_from_name
+
+    for name in ("작품 1부완벽.txt", "작품 2부외교.txt", "작품 3권합의.epub",
+                 "작품 2권외국.epub", "작품 1부작용.txt", "작품 2.5부작.txt"):
+        assert extract_volume_number(name) is None, name
+    assert extract_volume_number("작품 2권완결.txt") == (None, 2)
+    assert extract_volume_number("작품 2부외전.txt") == (2, None)
+    several = coordinate_fields_from_name("작품명 04.5권 05권 (작가).epub")
+    assert (several["coordinate_kind"], several["span_ambiguous"]) == (None, 1)
+    assert coordinate_fields_from_name("작품 1－5권.epub")["coordinate_kind"] != "volume"
+
+
+def test_an_unreadable_wal_at_startup_is_not_a_disconnection(tmp_path):
+    import library_wal_recovery
+
+    state_db = tmp_path / "state.sqlite3"
+    state_db.write_bytes(b"db")
+    wal = tmp_path / "state.sqlite3-wal"
+    wal.write_bytes(b"wal")
+    recovery = library_wal_recovery.WalRecovery(state_db, object(), None, tmp_path, tmp_path)
+    recovery.wal_identity = library_wal_recovery._UNKNOWN   # the startup lstat failed
+    assert recovery.status() is None
+    assert recovery.wal_identity == (wal.stat().st_dev, wal.stat().st_ino)
+
+
+def test_a_decoded_leading_dot_never_hides_an_intake_file():
+    from normalizer import normalize_filename
+
+    assert normalize_filename("%2E작품 1-3.txt") == "작품 1-3.txt"

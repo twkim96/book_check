@@ -559,3 +559,18 @@ def test_index_generation_rejects_a_symlinked_surface(tmp_path):
     index.symlink_to(elsewhere)
     with pytest.raises(scanner.IndexSnapshotStale, match="symlink"):
         scanner.validate_index_generation(index)
+
+
+def test_a_fresh_full_scan_validates_for_part_and_numbered_side_story_files(tmp_path):
+    house = tmp_path / "house"
+    folder = house / "ㅈ"
+    folder.mkdir(parents=True)
+    for name in ("작품A 2부.txt", "작품A 1부 1-6권 완.txt", "작품B 2부작.epub", "작품C 외전 1 (작가).epub"):
+        (folder / name).write_text("본문", encoding="utf-8")
+    state_db = tmp_path / ".dedup_state" / "dedup_decisions.sqlite3"
+    decision_store.initialize_state_db(state_db).close()
+    file_list = tmp_path / "file_list.json"
+    index = tmp_path / "file_index.json"
+    assert generate_file_list([str(house)], str(file_list), str(index), state_db_path=str(state_db))
+    # Without rewriting the index from the DB first.
+    assert validate_index_snapshot(house, index, state_db)["valid"] is True
