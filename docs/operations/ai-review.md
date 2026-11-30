@@ -12,11 +12,14 @@
 | 2. 격리 정리 | 격리가 충분히 쌓였을 때 사용자 요청 | 처분되지 않은 격리 operation 전체. 증분 회수(`recall`, 미구현)는 구현되면 기본으로 켜고 이번 입고 범위로 제한한다 | 읽기 전 분류에서 걸러진 항목만 읽고 판정한다. 승인된 목록을 영구 삭제·교체·복원한다. |
 | 3. 정기 sweep | 비정기. 탐지 규칙·정책 버전이 바뀌었을 때나 긴 간격으로 | 활성 서재 전체 쌍과 AI 판정이 없는 `user_approved_discard` 폴더 격리 | 1단계가 후보로 만들지 않은 관계(제목 독립·다른 core·과거 정책) 중 유효한 이전 판정이 없는 쌍과, 2단계가 영구 삭제를 미룬 폴더 승인 격리를 판정한다. |
 
-3단계 결과는 즉시 처분하지 않는다. 중복으로 판정된 쌍은 승인 뒤 관리형 격리로 보내 2단계와 같은 정리 절차를 거친다. 아래 절차를 자동화할 큐·근거·판정 기록 도구와 DB 관계는 [격리 정리 파이프라인 재설계](../design/quarantine-review-pipeline.md)에 있다. `queue`·`packet`·`assess`·`plan`·`apply`가 구현됐다. 판정 기록 이후 명령은 운영 DB가 schema 20으로 변환된 뒤에 쓰고, 변환 전에는 `queue`·`packet`만 쓴다. 증분 회수(`recall`)와 정기 sweep은 아직 없다.
+3단계 결과는 즉시 처분하지 않는다. 중복으로 판정된 쌍은 승인 뒤 관리형 격리로 보내 2단계와 같은 정리 절차를 거친다. 아래 절차를 자동화할 큐·근거·판정 기록 도구와 DB 관계는 [격리 정리 파이프라인 재설계](../design/quarantine-review-pipeline.md)에 있다. `queue`·`packet`·`assess`·`plan`·`apply`가 구현됐다. 판정 기록 이후 명령은 운영 DB가 schema 20으로 변환된 뒤에 쓰고, 변환 전에는 `queue`·`packet`만 쓴다. 3단계 후보 inventory(`sweep`)와 쌍 packet(`pair-packet`)이 구현됐다. 내용 지도 cache가 먼저 채워져 있어야 한다([3단계 설계](../design/stage3-sweep.md)). 3단계의 판정 기록·실행과 증분 회수(`recall`)는 아직 없다.
 
 ```bash
 PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py --db <snapshot.sqlite3> queue --compute --output <비공개 경로>/queue.json
 PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py --db <snapshot.sqlite3> packet --op <operation_id> --compute --output <비공개 경로>/packet.json
+PYTHONPATH=backend .venv/bin/python backend/content_map.py coverage
+PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py --db <snapshot.sqlite3> sweep --output <비공개 경로>/sweep.json
+PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py --db <snapshot.sqlite3> pair-packet --left <file_id> --right <file_id> --output <비공개 경로>/pair.json
 ```
 
 ```bash
@@ -26,7 +29,7 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py plan --batch <b
 PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py apply --plan <비공개 경로>/plan.json --confirm-count <N> --confirm-plan-sha256 <SHA>
 ```
 
-명령별 쓰기 범위: `queue`·`packet`·`plan`은 읽기 전용이다(`mode=ro`·`query_only`). 서버가 떠 있어도 DB 파일과 `-wal`을 바꾸지 않지만 긴 작업은 backup API 사본을 쓴다. `assess`는 DB에만 쓴다(root lock, batch당 backup 1회). `apply`는 관리형 경로를 통해 파일과 DB를 바꾼다. `--db`를 생략하면 운영 DB를 대상으로 한다. 출력에는 개인 경로·본문 발췌가 있으므로 비공개 감사 영역에만 저장한다. 분류·발췌 규칙은 [재설계의 구현 세부](../design/quarantine-review-pipeline.md#구현된-queuepacket의-세부-규칙)를 따른다.
+명령별 쓰기 범위: `queue`·`packet`·`sweep`·`pair-packet`·`plan`은 읽기 전용이다(`mode=ro`·`query_only`). 서버가 떠 있어도 DB 파일과 `-wal`을 바꾸지 않지만 긴 작업은 backup API 사본을 쓴다. `assess`는 DB에만 쓴다(root lock, batch당 backup 1회). `apply`는 관리형 경로를 통해 파일과 DB를 바꾼다. `--db`를 생략하면 운영 DB를 대상으로 한다. 출력에는 개인 경로·본문 발췌가 있으므로 비공개 감사 영역에만 저장한다. 분류·발췌 규칙은 [재설계의 구현 세부](../design/quarantine-review-pipeline.md#구현된-queuepacket의-세부-규칙)를 따른다.
 
 ## 격리 정리 절차 (2단계)
 

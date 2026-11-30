@@ -1,6 +1,6 @@
 # 3단계 정기 sweep과 합본 절차 (1.6.0 설계)
 
-> 상태: **부분 구현.** 버전 정립(1.6.0·`backend/policy_manifest.py`·normalizer 1.3.4)과 내용 지도 cache·보강(`backend/content_map.py`, 회귀 `public_tests/test_content_map.py`)이 구현됐다. sweep 이후는 미구현이다. 운영 주기는 [AI 직접 검토 운영](../operations/ai-review.md#운영-주기), 격리·판정 DB 관계는 [격리 정리 파이프라인](quarantine-review-pipeline.md), 합본의 원문 구간 규칙은 [중복 판정](../SPEC/duplicate-policy.md)과 [상보적 누락과 합본 후보](../operations/ai-review.md#상보적-누락과-합본-후보)가 기준이다. 진행은 [TODO](../TODO.md#보류된-설계와-계측)에서 관리한다.
+> 상태: **부분 구현.** 버전 정립(1.6.0·`backend/policy_manifest.py`·normalizer 1.3.4)과 내용 지도 cache·보강(`backend/content_map.py`, 회귀 `public_tests/test_content_map.py`)이 구현됐다. `sweep`·`pair-packet`(`backend/stage3_sweep.py`, 회귀 `public_tests/test_stage3_sweep.py`)도 구현됐다. `file_pair` 판정·실행, 합본, watermark·`recall`은 미구현이다. 운영 주기는 [AI 직접 검토 운영](../operations/ai-review.md#운영-주기), 격리·판정 DB 관계는 [격리 정리 파이프라인](quarantine-review-pipeline.md), 합본의 원문 구간 규칙은 [중복 판정](../SPEC/duplicate-policy.md)과 [상보적 누락과 합본 후보](../operations/ai-review.md#상보적-누락과-합본-후보)가 기준이다. 진행은 [TODO](../TODO.md#보류된-설계와-계측)에서 관리한다.
 
 ## 목표
 
@@ -59,7 +59,16 @@
   - `needs_ai`: 그 밖의 쌍과 사유(단방향, 상보적 누락 의심, 형식 차이, 관계 충돌, 오표제)
   - `blocked`: 읽기 실패·identity 변경
 - 쌍이 같은 파일을 공유하면 연결 성분으로 묶어 AI가 성분 단위로 본다. 성분 안의 모든 쌍에 사람 보존 판정 veto를 적용한다(house 정리의 `groups_compatible`과 같은 규칙).
-- `packet --pair A,B`는 2단계 packet과 같은 형식의 차이 구간 발췌를 낸다.
+- `pair-packet --left A --right B`는 지도의 양방향 gap(정규화 좌표)을 원문 줄로 역매핑해 발췌한다(앞뒤 문맥·직전 회차 제목, 문자 상한). 읽기 직전 양쪽 raw SHA를 fingerprint와 대조한다. TXT 쌍만 발췌하고 EPUB은 `ai_review_tools.py`로 넘긴다.
+
+#### 구현된 분류 세부 (stage3-sweep-1)
+
+- 대상은 활성 house의 TXT·EPUB이다. 제목 후보는 `file_analysis.core_title`(NFC·casefold)이 같은 파일 묶음이며, 64개를 넘는 묶음은 건너뛰고 `title_group_overflow`로 센다. raw 동일한 활성 사본은 지도 하나를 공유하므로 `content` 출처로 직접 짝짓는다.
+- 분류 순서: 지도 없음 → `blocked`(`map_missing:left|right`) / 패치 이후 사람 decision → `human_decided` / 같은 쌍의 비-legacy `file_pair` 판정이 양쪽 raw SHA와 판정 정책 주 버전까지 같음 → `assessed`(다르면 `assessment_stale` 사유) / 양방향 coverage 5% 미만 → `no_relation` / 형식이 다름 → `format_preserved` / 정규화 동일 또는 양방향 95% 이상이고 보호 사유·상보적 누락 없음 → `auto_one_copy` / 그 밖 → `needs_ai`.
+- `needs_ai` 사유: 보호 사유(`protected`·`representative`·`variant_mismatch`·`managed_variant`·`coordinate_conflict`·`legacy_relation`), 관계(`complementary`·`same_body`·`containment`·`partial_overlap`), 출처(`legacy_rejudge`·`title_independent`).
+- `auto_one_copy`와 `needs_ai` 쌍은 파일을 공유하면 같은 `component`로 묶는다. 실행 계획은 성분 안의 모든 쌍에 사람 판정 veto를 다시 적용한다.
+- inventory는 `auto_one_copy`·`needs_ai` 쌍(양쪽 file ID·raw SHA·분류)과 3단계로 미룬 격리 operation의 2단계 inventory이며, 그 SHA가 `inventory_sha256`이다. 출력에 정책 묶음(`policy`)과 적용 범위(`coverage`: 활성·지도 있음·없음, 회수 통계)를 남긴다.
+- 2026-12-01 운영 사본(지도 75개 표본 cache) 실행: 활성 대상 20,008개, 제목 후보 16,263쌍(대부분 같은 작품의 다른 권), 묶음 초과 1개, 3단계로 미룬 격리 25건, 지도가 없어 전부 `blocked`. 약 3초. 전체 지도 보강 전에는 분류 수치가 의미 없다.
 
 ## 4. 판정 기록과 실행 (`assess`·`plan`·`apply`의 `file_pair` 확장)
 

@@ -1313,7 +1313,7 @@ def _write_output(payload, output):
 
 
 def main(argv=None):
-    from project_paths import FILE_INDEX, HOUSE_DIR, STATE_DB, TEMP_DIR
+    from project_paths import CONTENT_MAP_DB, FILE_INDEX, HOUSE_DIR, STATE_DB, TEMP_DIR
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", default=str(STATE_DB), help="state DB (a backup-API snapshot is preferred)")
@@ -1331,6 +1331,19 @@ def main(argv=None):
     packet_parser.add_argument("--context-lines", type=int, default=3)
     packet_parser.add_argument("--max-excerpt-chars", type=int, default=2_000)
     packet_parser.add_argument("--output", help="new file to write (never overwritten)")
+    sweep_parser = sub.add_parser("sweep", help="stage 3 candidate inventory over the whole house (read-only)")
+    sweep_parser.add_argument("--cache", default=str(CONTENT_MAP_DB), help="content map cache")
+    sweep_parser.add_argument("--max-title-group", type=int, default=64)
+    sweep_parser.add_argument("--no-hash", action="store_true", help="do not hash quarantined files")
+    sweep_parser.add_argument("--summary", action="store_true", help="omit per-pair detail")
+    sweep_parser.add_argument("--output", help="new file to write (never overwritten)")
+    pair_parser = sub.add_parser("pair-packet", help="bounded AI packet for one file pair (read-only)")
+    pair_parser.add_argument("--cache", default=str(CONTENT_MAP_DB))
+    pair_parser.add_argument("--left", required=True)
+    pair_parser.add_argument("--right", required=True)
+    pair_parser.add_argument("--context-lines", type=int, default=3)
+    pair_parser.add_argument("--max-excerpt-chars", type=int, default=2_000)
+    pair_parser.add_argument("--output", help="new file to write (never overwritten)")
     for name, helptext in (
         ("assess", "record an AI verdict batch (DB only, one backup)"),
         ("plan", "read-only execution list for a batch"),
@@ -1371,6 +1384,21 @@ def main(argv=None):
                     confirm_plan_sha256=args.confirm_plan_sha256)
             _write_output(payload, getattr(args, "output", None))
             return 0 if payload.get("status", "succeeded") == "succeeded" else 1
+        if args.command in ("sweep", "pair-packet"):
+            import stage3_sweep
+            if args.command == "sweep":
+                payload = stage3_sweep.sweep_report(
+                    args.db, args.cache, max_title_group=args.max_title_group,
+                    hash_quarantine=not args.no_hash)
+                if args.summary:
+                    payload.pop("pairs")
+                    payload.pop("quarantine_ops")
+            else:
+                payload = stage3_sweep.pair_packet(
+                    args.db, args.cache, args.left, args.right,
+                    context_lines=args.context_lines, max_excerpt_chars=args.max_excerpt_chars)
+            _write_output(payload, args.output)
+            return 0
         if args.command == "queue":
             payload = queue_report(args.db, hash_files=not args.no_hash, compute_copy_selection=args.compute)
             if args.summary:
