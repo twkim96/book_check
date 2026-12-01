@@ -1425,8 +1425,14 @@ def inspect_epub_spine_text(
     text_sink=None,
     structure_sink=None,
     markup_sink=None,
+    tolerant=False,
 ):
     """Hash exact visible text in OPF spine order and return package identity.
+
+    ``tolerant`` (content maps only, never duplicate proof) skips a spine item
+    whose member is missing, a spine reference to no manifest item, a
+    non-document spine item and a manifest item without or with a repeated
+    id, and reports each in the structure's ``problems`` instead of failing.
 
     ``text_sink``, when given, receives each spine item's normalized visible
     text in reading order, one call per spine item (empty text included), so
@@ -1528,12 +1534,17 @@ def inspect_epub_spine_text(
                 if _epub_xml_local(package.tag) != "package":
                     raise RuntimeError("EPUB OPF root is not package")
                 manifest = {}
+                problems = []
                 for element in package.iter():
                     if _epub_xml_local(element.tag) != "item":
                         continue
                     item_id = str(element.attrib.get("id") or "")
                     if not item_id or item_id in manifest:
-                        raise RuntimeError("EPUB manifest contains a missing/duplicate id")
+                        if not tolerant:
+                            raise RuntimeError("EPUB manifest contains a missing/duplicate id")
+                        problems.append({"kind": "manifest_id", "id": item_id,
+                                         "href": str(element.attrib.get("href") or "")})
+                        continue
                     manifest[item_id] = (
                         _epub_href_member(opf_name, element.attrib.get("href")),
                         str(element.attrib.get("media-type") or "").casefold(),
@@ -1543,6 +1554,9 @@ def inspect_epub_spine_text(
                     for element in package.iter()
                     if _epub_xml_local(element.tag) == "itemref"
                 ]
+                if tolerant and any(not item_id for item_id in spine_ids):
+                    problems.append({"kind": "spine_idref", "count": sum(1 for i in spine_ids if not i)})
+                    spine_ids = [item_id for item_id in spine_ids if item_id]
                 if not spine_ids or any(not item_id for item_id in spine_ids):
                     raise RuntimeError("EPUB spine is empty or malformed")
 
@@ -1550,8 +1564,12 @@ def inspect_epub_spine_text(
                 continuous_digest = hashlib.sha256()
                 text_chars = 0
                 spine_count = 0
+                read_spine = []
                 for item_id in spine_ids:
                     if item_id not in manifest:
+                        if tolerant:
+                            problems.append({"kind": "spine_unknown_item", "id": item_id})
+                            continue
                         raise RuntimeError("EPUB spine references a missing manifest item")
                     member_name, media_type = manifest[item_id]
                     if media_type not in {"application/xhtml+xml", "text/html"} and not (
@@ -1559,7 +1577,14 @@ def inspect_epub_spine_text(
                         or member_name.casefold().endswith(".html")
                         or member_name.casefold().endswith(".htm")
                     ):
+                        if tolerant:
+                            problems.append({"kind": "spine_non_document", "id": item_id, "href": member_name})
+                            continue
                         raise RuntimeError("EPUB spine contains a non-document item")
+                    if tolerant and member_name not in info_by_name:
+                        problems.append({"kind": "spine_member_missing", "id": item_id, "href": member_name})
+                        continue
+                    read_spine.append(item_id)
                     markup = read_member(member_name, structural_limit=int(max_spine_member_bytes))
                     if markup_sink is not None:
                         markup_sink(member_name, markup)
@@ -1576,6 +1601,8 @@ def inspect_epub_spine_text(
                     continuous_digest.update(encoded)
                     text_chars += len(visible)
                     spine_count += 1
+                if not read_spine:
+                    raise RuntimeError("EPUB spine has no readable document")
 
                 if structure_sink is not None:
                     structure_sink({
@@ -1585,7 +1612,8 @@ def inspect_epub_spine_text(
                              "size": info_by_name[member].file_size if member in info_by_name else None}
                             for item_id, (member, media) in sorted(manifest.items())
                         ],
-                        "spine": [{"idref": item_id, "href": manifest[item_id][0]} for item_id in spine_ids],
+                        "spine": [{"idref": item_id, "href": manifest[item_id][0]} for item_id in read_spine],
+                        "problems": problems,
                         "member_count": len(names),
                         "members": sorted(names),
                     })

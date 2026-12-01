@@ -21,6 +21,8 @@
 | 분권 정리 | 서로 다른 권·범위는 같은 작품의 권으로 묶는다. 합본과 그 안의 단권은 한쪽으로 정리한다 |
 | 둘 다 유지 | 정말 다른 작품, 또는 실질적으로 다른 판본(다른 결말·삽화판 등)만. 관계 기록 |
 
+"한 벌"은 **같은 파일 형식 안에서**다(2026-12-01 사용자 결정). 확장자가 다르면(TXT·EPUB·PDF 등) 같은 책이어도 모두 남긴다. sweep은 이런 쌍을 `format_preserved`로 분류하고 판정·처분하지 않으며, 미해소로 세지 않는다.
+
 네온 최종 리뷰(2026-12-01) 뒤의 상태:
 
 - 분권 정리: sweep이 `--house`로 분권 후보(`volume_cases`)를 보여 주고, `sweep-assess`가 AI의 분권 묶음 계획(`volume_case_id`)을 받아 기존 분권 경로(`volume_review.apply_volume_plan`)로 실행한다(4장).
@@ -68,6 +70,7 @@
 - **auditor 연결.** 1단계 auditor는 cache가 있으면 지도에서 제목 독립 후보를 얻고(`global_content_signatures` 이유), `--content-recall-sweep`은 지도가 있는 파일을 다시 읽지 않는다(결함 12).
 - **명령.** `content_map.py backfill [--workers N] [--limit N] [--paths-file F] [--max-read-bytes N] [--retry-failed]`, `content_map.py coverage`(파일을 읽지 않는 적용 범위 보고, cache가 없으면 만들지 않음), `content_map.py reindex`. 상태 DB는 `mode=ro`로 한 번 읽는다. 동시 실행은 cache 옆 lock 파일로 막는다. 보고·sweep·auditor는 cache를 읽기 전용으로 연다.
 - **네온 리뷰 보완(2026-12-01).** 보강 대상은 fingerprint 상태와 관계없이 모든 활성 파일이고(`raw_only`·`decode_lossy` 포함, 경로가 여럿이면 모두 시도), 읽지 못한 파일은 `unmappable`로 세어 쌍을 AI로 넘긴다. CR만 쓰는 줄바꿈도 줄로 나눈다. EPUB 지도는 package 메타데이터(제목·작가·언어 등), spine 항목별 제목·참조 자산과 없는 참조(`missing_assets`, `missing_asset_count`)를 함께 저장한다. 지도는 `CONTENT_PROFILE_ID`(청크·추출·회차 표지 규칙)가 맞을 때만 쓴다. 순서 비교는 반복 청크마다 최대 8곳을 보는 가장 무거운 순서 사슬이라, 앞부분의 반복 서장이 본문 일치를 가리지 않는다. auditor는 자기 상태 DB 옆의 cache만 읽고 cache가 손상돼도 회수 없이 계속한다.
+- **운영 사본 리허설 보완(2026-12-01).** 가볍게 손상된 TXT(`lossless_legacy_text`, 인코딩 `lossless:<codec>`)는 fingerprint와 같은 방식(풀 수 없는 바이트를 escape로 보존)으로 읽고, 청크에서는 손상 바이트를 U+FFFD로 바꾸며 정규화 위치를 `damage`(개수, 앞 200곳)에 남긴다. fingerprint 대조는 기존 lossless digest로 한다. fingerprint 없는 파일도 엄격 판별이 실패하면 같은 방식을 시도한다. 손상 본문이 걸린 쌍(raw가 다를 때)은 자동 처분하지 않고 `damaged_text`로 AI에 넘긴다. EPUB 지도는 관대한 읽기(`inspect_epub_spine_text(tolerant=True)`)로 없는 spine 문서·manifest id 중복·문서가 아닌 spine 항목을 건너뛰고 `problems`·`problem_count`에 남긴다. 중복 증명용 읽기는 계속 엄격하다.
 
 #### 저장하지 않기로 한 것 (2026-12-01)
 

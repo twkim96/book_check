@@ -53,7 +53,7 @@ def test_every_fingerprint_status_is_a_target_and_failures_are_unmappable(tmp_pa
     good = tmp_path / "raw.txt"
     good.write_text(_scene("본문", 400), encoding="utf-8")
     bad = tmp_path / "bad.txt"
-    bad.write_bytes(_scene("앞", 50).encode("utf-8") + b"\xff\xfe\n")
+    bad.write_bytes(bytes(range(0x80, 0x100)) * 40)   # beyond any lossless reading
     state = tmp_path / "state.sqlite3"
     raw_sha = __import__("hashlib").sha256(good.read_bytes()).hexdigest()
     bad_sha = __import__("hashlib").sha256(bad.read_bytes()).hexdigest()
@@ -135,6 +135,59 @@ def test_repeated_prologue_does_not_capture_the_body_match():
         chunker.feed(text)
         side["chunks"] = chunker.finish()
     assert content_map.compare_maps(source, target)["coverage_ppm"] >= 990_000
+
+
+def test_a_lightly_damaged_text_maps_the_way_its_fingerprint_read_it(tmp_path):
+    from test_content_map import _state_db
+    from text_preview import lossless_legacy_text_fingerprint
+
+    body = _scene("손상", 400).encode("cp949")
+    damaged = tmp_path / "damaged.txt"
+    damaged.write_bytes(body[:3000] + b"\xc9\n" + body[3000:])     # one stray lead byte
+    unfingerprinted = tmp_path / "new.txt"
+    unfingerprinted.write_bytes(body[:5000] + b"\xc9\n" + body[5000:])
+    legacy = lossless_legacy_text_fingerprint(damaged)
+    assert legacy and legacy["encoding"] == "cp949"
+    state = tmp_path / "state.sqlite3"
+    _state_db(state, [(damaged, (legacy["raw_sha256"], legacy["normalized_sha256"], "lossless:cp949",
+                                 "lossless_legacy_text")), (unfingerprinted, None)])
+    stats = content_map.backfill(state, tmp_path / "maps.sqlite3")
+    assert stats["built"] == 2 and not stats["failed"], stats
+    conn = content_map.connect_cache(tmp_path / "maps.sqlite3", create=False)
+    try:
+        loaded = content_map.load_map(conn, legacy["raw_sha256"])
+        features = content_map.load_features(conn, legacy["raw_sha256"])
+    finally:
+        conn.close()
+    assert loaded["encoding"] == "lossless:cp949"
+    assert features["damage"]["count"] == 1 and features["anchors"]
+
+
+def test_a_broken_epub_package_maps_with_its_problems_but_never_proves(tmp_path):
+    from mutation_io import inspect_epub_spine_text
+
+    path = tmp_path / "broken.epub"
+    container = (b"<?xml version='1.0'?><container xmlns='urn:oasis:names:tc:opendocument:xmlns:container'>"
+                 b"<rootfiles><rootfile full-path='OEBPS/content.opf' "
+                 b"media-type='application/oebps-package+xml'/></rootfiles></container>")
+    opf = ("<?xml version='1.0' encoding='utf-8'?><package version='2.0' unique-identifier='id' "
+           "xmlns='http://www.idpf.org/2007/opf' xmlns:dc='http://purl.org/dc/elements/1.1/'>"
+           "<metadata><dc:identifier id='id'>urn:x</dc:identifier></metadata><manifest>"
+           "<item id='c' href='cover.xhtml' media-type='application/xhtml+xml'/>"
+           "<item id='a' href='a.xhtml' media-type='application/xhtml+xml'/>"
+           "<item id='a' href='dup.xhtml' media-type='application/xhtml+xml'/></manifest>"
+           "<spine><itemref idref='c'/><itemref idref='a'/></spine></package>").encode("utf-8")
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("META-INF/container.xml", container)
+        archive.writestr("OEBPS/content.opf", opf)
+        archive.writestr("OEBPS/a.xhtml", ("<html><body><p>" + "본문 문장이다. " * 300
+                                           + "</p></body></html>").encode("utf-8"))
+    with pytest.raises(RuntimeError):
+        inspect_epub_spine_text(path)            # duplicate proof stays strict
+    epub = content_map.build_epub_map(path).features["epub"]
+    assert [item["href"] for item in epub["spine"]] == ["OEBPS/a.xhtml"]
+    assert {p["kind"] for p in epub["problems"]} == {"manifest_id", "spine_member_missing"}
+    assert epub["problem_count"] == 2
 
 
 def test_cache_opens_read_only_and_reporting_never_creates_it(tmp_path):

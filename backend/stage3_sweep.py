@@ -377,8 +377,13 @@ def classify_pair(library, maps, left, right, sources):
     # book), carries no earlier AI or human opinion, neither file awaits a
     # decision, and neither side has a substantial passage the other lacks.
     unique_side = forward["gap_chars"] >= 2000 or reverse["gap_chars"] >= 2000
+    # A damaged text (lossless map: undecodable bytes) is not proof of the
+    # same body; which copy keeps the readable characters is the AI's call.
+    damaged = a["fp_raw_sha256"] != b["fp_raw_sha256"] and any(
+        str(m.get("encoding") or "").startswith("lossless:") for m in (left_map, right_map))
     needs_reading = (
-        "title" not in sources
+        damaged
+        or "title" not in sources
         or {"legacy_decision", "legacy_review"} & set(sources)
         or {a["assignment_state"], b["assignment_state"]} & {"legacy_unresolved", "decision_required"}
         or unique_side
@@ -390,6 +395,8 @@ def classify_pair(library, maps, left, right, sources):
     reasons = list(guards)
     if unique_side and not comparison["complementary"]:
         reasons.append("unique_passage")
+    if damaged:
+        reasons.append("damaged_text")
     if {a["assignment_state"], b["assignment_state"]} & {"legacy_unresolved", "decision_required"}:
         reasons.append("awaiting_decision")
     if same_body and not provable:

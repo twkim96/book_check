@@ -238,18 +238,32 @@ class _Batcher:
             self.parts, self.count = [], 0
 
 
-def _txt_lines(path, encoding, chunker):
+MAX_DAMAGE_POSITIONS = 200
+_ESCAPED = re.compile("[\udc80-\udcff]")
+
+
+def _txt_lines(path, encoding, chunker, *, lossless=False):
     """Line-exact read: raw SHA, chunks, anchors and chapter marks in one pass.
 
     In UTF-8 and CP949 a newline byte is never part of another character and
     NFC never composes across a newline, so per-line strict decode, NFC and
     whitespace removal yield exactly the fingerprint's normalized stream (the
     caller still checks the normalized SHA against the fingerprint).
+
+    ``lossless`` reads a lightly damaged text the way its fingerprint did
+    (``lossless_legacy_text``: undecodable bytes kept as escape code points).
+    The chunks see each damaged byte as U+FFFD and its normalized position is
+    recorded; the escape-preserving stream is hashed in the fingerprint's own
+    digest domain so the caller can match the fingerprint.
     """
     import unicodedata
 
     from copy_selection import _is_chapter
-    from text_preview import _WHITESPACE_RE, _open_regular
+    from text_preview import LOSSLESS_LEGACY_DIGEST_DOMAIN, _WHITESPACE_RE, _open_regular
+
+    errors = "surrogateescape" if lossless else "strict"
+    lossless_hasher = hashlib.sha256(LOSSLESS_LEGACY_DIGEST_DOMAIN) if lossless else None
+    damage = {"count": 0, "positions": []}
 
     raw_hasher = hashlib.sha256()
     batch = _Batcher(chunker)
@@ -273,8 +287,8 @@ def _txt_lines(path, encoding, chunker):
         for raw_line in lines(stream):
             line_no += 1
             try:
-                text = raw_line.decode(encoding, errors="strict") if (first or encoding != "utf-8-sig") \
-                    else raw_line.decode("utf-8", errors="strict")
+                text = raw_line.decode(encoding, errors=errors) if (first or encoding != "utf-8-sig") \
+                    else raw_line.decode("utf-8", errors=errors)
             except UnicodeDecodeError as exc:
                 raise ContentMapError(
                     f"decode_error:{encoding}:line {line_no}:byte {raw_offset + exc.start}") from exc
@@ -282,6 +296,13 @@ def _txt_lines(path, encoding, chunker):
                 text = text.lstrip("\ufeff")
                 first = False
             token = _WHITESPACE_RE.sub("", unicodedata.normalize("NFC", text))
+            if lossless and token:
+                lossless_hasher.update(token.encode("utf-8", errors="surrogatepass"))
+                for found in _ESCAPED.finditer(token):
+                    damage["count"] += 1
+                    if len(damage["positions"]) < MAX_DAMAGE_POSITIONS:
+                        damage["positions"].append([norm_offset + found.start(), line_no])
+                token = _ESCAPED.sub("\ufffd", token)
             if token:
                 if norm_offset >= next_anchor:
                     anchors.append((norm_offset, raw_offset, line_no))
@@ -292,7 +313,33 @@ def _txt_lines(path, encoding, chunker):
                 norm_offset += len(token)
             raw_offset += len(raw_line)
     batch.flush()
+    if lossless:
+        return raw_hasher.hexdigest(), raw_offset, anchors, chapters, lossless_hasher.hexdigest(), damage
     return raw_hasher.hexdigest(), raw_offset, anchors, chapters
+
+
+def _lossless_utf16(path, codec, chunker):
+    """A lossless UTF-16 text (odd trailing byte): bounded in-memory read, no anchors."""
+    import unicodedata
+
+    from text_preview import _WHITESPACE_RE, lossless_legacy_text_fingerprint
+
+    result = lossless_legacy_text_fingerprint(path)
+    if result is None or result["encoding"] != codec:
+        raise ContentMapError(f"lossless_unreadable:{codec}")
+    raw = Path(path).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != result["raw_sha256"]:
+        raise ContentMapError("source changed during read")
+    payload = raw[2:]
+    trailing = payload[-1:] if len(payload) % 2 else b""
+    text = (payload[:-1] if trailing else payload).decode(codec, errors="strict")
+    if trailing:
+        text += chr(0xDC00 + trailing[0])
+    text = _WHITESPACE_RE.sub("", unicodedata.normalize("NFC", text).lstrip("\ufeff"))
+    damage = {"count": len(_ESCAPED.findall(text)),
+              "positions": [[m.start(), None] for m in _ESCAPED.finditer(text)][:MAX_DAMAGE_POSITIONS]}
+    chunker.feed(_ESCAPED.sub("\ufffd", text))
+    return result["raw_sha256"], len(raw), result["normalized_sha256"], damage
 
 
 def build_txt_map(path, *, encoding, expected_raw_sha256=None,
@@ -302,7 +349,21 @@ def build_txt_map(path, *, encoding, expected_raw_sha256=None,
         raise ContentMapError("not a regular file")
     chunker = Chunker()
     features = {"profile": CONTENT_PROFILE_ID}
-    if encoding in LINE_ENCODINGS:
+    lossless_sha = None
+    if encoding.startswith("lossless:"):
+        # A lightly damaged text, read as its fingerprint read it.
+        codec = encoding.split(":", 1)[1]
+        if codec in LINE_ENCODINGS:
+            raw_sha, read_bytes, anchors, chapters, lossless_sha, damage = _txt_lines(
+                path, codec, chunker, lossless=True)
+            features.update(anchors=b"".join(_ANCHOR.pack(*a) for a in anchors), chapters=chapters)
+        elif codec in ("utf-16-le", "utf-16-be"):
+            raw_sha, read_bytes, lossless_sha, damage = _lossless_utf16(path, codec, chunker)
+            features.update(anchors=b"", chapters=[], anchors_unsupported=codec)
+        else:
+            raise ContentMapError(f"unsupported lossless encoding: {codec}")
+        features["damage"] = damage
+    elif encoding in LINE_ENCODINGS:
         raw_sha, read_bytes, anchors, chapters = _txt_lines(path, encoding, chunker)
         features.update(anchors=b"".join(_ANCHOR.pack(*a) for a in anchors), chapters=chapters)
     else:
@@ -319,7 +380,7 @@ def build_txt_map(path, *, encoding, expected_raw_sha256=None,
         raise ContentMapError("source changed during read")
     if expected_raw_sha256 and raw_sha != expected_raw_sha256:
         raise ContentMapError("raw sha differs from fingerprint")
-    if expected_normalized_sha256 and chunker.normalized_sha256 != expected_normalized_sha256:
+    if expected_normalized_sha256 and (lossless_sha or chunker.normalized_sha256) != expected_normalized_sha256:
         raise ContentMapError("normalized sha differs from fingerprint")
     return BuiltMap(raw_sha, "txt", encoding, chunker.normalized_sha256, chunker.length,
                     tuple(chunks), read_bytes, _identity(after), features)
@@ -365,8 +426,11 @@ def build_epub_map(path, *, expected_raw_sha256=None) -> BuiltMap:
         batch.add(text)
 
     structure = {}
+    # Tolerant: a broken package (a missing cover page, a repeated manifest
+    # id) still maps; what was skipped is kept in ``problems`` for the reader.
     evidence = inspect_epub_spine_text(path, text_sink=sink, structure_sink=structure.update,
-                                       markup_sink=lambda member, raw: markups.append((member, raw)))
+                                       markup_sink=lambda member, raw: markups.append((member, raw)),
+                                       tolerant=True)
     batch.flush()
     chunks = chunker.finish()
     raw_sha = evidence.file_evidence.sha256
@@ -383,6 +447,7 @@ def build_epub_map(path, *, expected_raw_sha256=None) -> BuiltMap:
                          "metadata": {"titles": list(evidence.titles), "creators": list(evidence.creators),
                                       "publishers": list(evidence.publishers), "dates": list(evidence.dates)},
                          "missing_asset_count": sum(len(item["missing_assets"]) for item in spine),
+                         "problem_count": len(structure.get("problems") or ()),
                          "text_sha256": evidence.text_sha256}}
     file_evidence = evidence.file_evidence
     return BuiltMap(raw_sha, "epub", None, chunker.normalized_sha256, chunker.length,
@@ -587,7 +652,7 @@ def load_map(conn, raw_sha256):
     if len(chunks) != row["chunk_count"] or sum(n for _h, n in chunks) != row["normalized_length"]:
         raise ContentMapError(f"content map shape mismatch: {raw_sha256}")
     return {"map_id": row["map_id"], "raw_sha256": raw_sha256, "kind": row["kind"],
-            "normalized_sha256": row["normalized_sha256"],
+            "encoding": row["encoding"], "normalized_sha256": row["normalized_sha256"],
             "normalized_length": row["normalized_length"], "chunks": chunks}
 
 
@@ -872,7 +937,9 @@ def _targets(state_db, *, include_paths=None):
             skipped[reason] = skipped.get(reason, 0) + 1
             continue
         kind = suffix[1:]
-        ok = row["status"] == ("ok" if kind == "txt" else "epub_content")
+        ok = row["status"] == ("ok" if kind == "txt" else "epub_content") or (
+            kind == "txt" and row["status"] == "lossless_legacy_text"
+            and str(row["encoding"] or "").startswith("lossless:"))
         key = row["raw_sha256"] or f"path:{path}"
         if key in tasks:
             tasks[key]["paths"].append(path)
@@ -891,7 +958,15 @@ def _prepare_task(task):
 
         encoding, error = detect_text_encoding(task["path"])
         if encoding is None:
-            raise ContentMapError(f"no strict encoding: {error}")
+            # A lightly damaged text without a usable fingerprint: read it
+            # the way the fingerprint would (escaped bytes, damage recorded).
+            from text_preview import lossless_legacy_text_fingerprint
+
+            legacy = lossless_legacy_text_fingerprint(task["path"])
+            if legacy is None:
+                raise ContentMapError(f"no strict encoding: {error}")
+            return {**task, "encoding": "lossless:" + legacy["encoding"],
+                    "normalized_sha256": legacy["normalized_sha256"]}
         task = {**task, "encoding": encoding}
     return task
 
