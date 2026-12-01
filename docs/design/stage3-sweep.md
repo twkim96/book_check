@@ -1,6 +1,6 @@
 # 3단계 정기 sweep과 합본 절차 (1.6.0 설계)
 
-> 상태: **부분 구현.** 버전 정립(1.6.0·`backend/policy_manifest.py`·normalizer 1.3.4)과 내용 지도 cache·보강(`backend/content_map.py`, 회귀 `public_tests/test_content_map.py`)이 구현됐다. `sweep`·`pair-packet`(`backend/stage3_sweep.py`, 회귀 `public_tests/test_stage3_sweep.py`)도 구현됐다. `file_pair` 판정·실행, 합본, watermark·`recall`은 미구현이다. 운영 주기는 [AI 직접 검토 운영](../operations/ai-review.md#운영-주기), 격리·판정 DB 관계는 [격리 정리 파이프라인](quarantine-review-pipeline.md), 합본의 원문 구간 규칙은 [중복 판정](../SPEC/duplicate-policy.md)과 [상보적 누락과 합본 후보](../operations/ai-review.md#상보적-누락과-합본-후보)가 기준이다. 진행은 [TODO](../TODO.md#보류된-설계와-계측)에서 관리한다.
+> 상태: **부분 구현.** 버전 정립(1.6.0·`backend/policy_manifest.py`·normalizer 1.3.4)과 내용 지도 cache·보강(`backend/content_map.py`, 회귀 `public_tests/test_content_map.py`)이 구현됐다. `sweep`·`pair-packet`(`backend/stage3_sweep.py`, 회귀 `public_tests/test_stage3_sweep.py`)도 구현됐다. `file_pair` 판정·실행(`backend/stage3_cleanup.py`, 회귀 `public_tests/test_stage3_cleanup.py`)도 구현됐다. 합본과 watermark·`recall`은 미구현이다. 운영 주기는 [AI 직접 검토 운영](../operations/ai-review.md#운영-주기), 격리·판정 DB 관계는 [격리 정리 파이프라인](quarantine-review-pipeline.md), 합본의 원문 구간 규칙은 [중복 판정](../SPEC/duplicate-policy.md)과 [상보적 누락과 합본 후보](../operations/ai-review.md#상보적-누락과-합본-후보)가 기준이다. 진행은 [TODO](../TODO.md#보류된-설계와-계측)에서 관리한다.
 
 ## 목표
 
@@ -87,6 +87,22 @@
 
 - 패치 이전 관계를 뒤집는 판정은 `apply_decision`의 supersede로 같은 batch 승인에 포함한다(결정 사항 6).
 - 격리 대상이 보호·대표·managed 판본이면 기존 관리형 미리보기가 거부하므로 계획 단계에서 `preview:` 사유로 차단한다.
+
+#### 구현된 판정·실행 세부 (stage3-cleanup-1)
+
+명령은 `quarantine_review.py sweep-assess`·`sweep-plan`·`sweep-apply`다.
+
+- **`sweep-assess --batch FILE`** (DB만): 입력은 `{"kind": "sweep_assessments", "inventory_sha256", "assessments": [...]}`. 쌍 판정은 `left_file_id`·`right_file_id`·양쪽 `*_raw_sha256`·`verdict`·`reason`·`preferred_file_id`(`one_copy_ok`는 필수)·`read_ranges`·선택 `evidence_path`/`evidence_sha256`이고, 3단계로 미룬 격리 판정은 2단계 형식(`operation_id`…)이다. root lock 아래에서 sweep을 다시 계산해 inventory SHA가 같아야 하고, 쌍은 `needs_ai`·`auto_one_copy`여야 한다. 하나라도 어긋나면 batch 전체를 거부한다. 통과하면 DB backup 1회 뒤 `periodic_sweep` batch(범위에 정책 묶음 ID·탐지 ID·sweep 수·판정받지 않은 `auto_one_copy` 쌍 목록)와 판정을 한 transaction에 쓴다. 쌍 판정의 정책은 `sweep-1.0`, 격리 판정은 2단계가 실행하므로 `quarantine-cleanup-1.0`이다.
+- **`sweep-plan --batch ID`** (읽기 전용): 판정 쌍과 batch의 자동 쌍마다 양쪽 파일이 활성 house이고 fingerprint·실제 바이트·identity가 판정 때와 같은지 다시 해시한다. 패치 이후 사람 decision이 생긴 쌍은 막는다.
+  - 자동 쌍은 TXT ordered-body 규칙(양방향 95%·copy_selection `policy_default`·`prefer_copy`·정규화 동일)을 파일로 다시 증명하고, keep은 copy_selection의 선호 쪽, 없으면 기존 house 보관본 선택 규칙으로 정한다. 증명이 안 되면 `ordered_body_proof_failed`로 막는다(다음 sweep에서 AI 대상). EPUB 쌍은 자동으로 다루지 않는다.
+  - 버릴 쪽이 보호·대표·managed 판본이면 막는다(`discard_protected`·`discard_managed_member`).
+  - 쌍 사이 규칙: 한 파일은 한 번만 격리(`discard_twice`), 다른 항목이 격리하는 파일을 keep으로 쓰지 않음(`keep_discarded_in_plan`), 같은 keep으로 모이는 파일들 사이에 패치 이후 사람 관계가 있으면 그 keep의 격리 전부(`human_veto_in_group`), 격리되는 파일의 관계 기록(`file_discarded_in_plan`).
+  - 관리형 미리보기(`quarantine_preview`·`relationship_preview`)의 SHA를 항목에 고정한다. 같은 관계가 이미 있으면 `already`, 대표를 바꾸는 격리는 막는다.
+  - 3단계로 미룬 격리 판정은 같은 batch의 2단계 계획(`operations`)으로 넣는다. 실행 SHA는 격리·관계 목록과 2단계 계획 SHA를 함께 고정한다.
+- **`sweep-apply --plan FILE --confirm-count N --confirm-plan-sha256 SHA`**: 파일 SHA·확인 값·현재 계획 SHA가 모두 같아야 시작한다. 관계 → 쌍 격리 → 2단계 계획 순서로 기존 관리형 경로에 위임한다.
+  - 관계는 `apply_relationship`이 `actor=user_approval`·batch·판정 ID로 기록한다. 사람 판정이 아니므로 다음 sweep이 다시 판단할 수 있고, 같은 바이트의 판정은 재사용된다.
+  - 격리는 `apply_quarantine`이 `trash_bin/sweep_one_copy`로 옮긴다. item은 같은 commit에서 `cleared`(`user_approval:sweep:<batch>:<근거>`)로 생기고, 영구 삭제는 다음 2단계 정리(`plan --include-cleared`)가 맡는다. index는 격리마다가 아니라 끝에 한 번 갱신한다.
+  - 중간 실패는 그 지점에서 멈추고 batch를 열어 둔다. 성공하면 batch를 닫고 결과를 남긴다.
 
 ## 5. 합본 절차 (`merge`)
 

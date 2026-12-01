@@ -47,7 +47,7 @@ def _write_epub(path, body):
 def library(tmp_path):
     house = tmp_path / "house"
     house.mkdir()
-    base = _scene("본편", 1500)
+    base = _scene("본편", 3500)
     lines = base.splitlines(keepends=True)
     part1, part2, part3, part4 = (_scene(name, 600) for name in ("가", "나", "다", "라"))
     texts = {

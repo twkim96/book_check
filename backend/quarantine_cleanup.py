@@ -318,7 +318,9 @@ def _block(plan, entry, state, reasons):
 
 def _load_batch(conn, batch_id):
     batch = conn.execute("SELECT * FROM review_batches WHERE batch_id = ?", (batch_id,)).fetchone()
-    if batch is None or batch["kind"] != "quarantine_cleanup":
+    # A stage-3 sweep batch also judges deferred quarantine operations; its
+    # plan embeds this stage-2 plan for them (stage3_cleanup).
+    if batch is None or batch["kind"] not in ("quarantine_cleanup", "periodic_sweep"):
         raise QuarantineReviewError(f"unknown cleanup batch: {batch_id}")
     if batch["finished_at"] is not None:
         raise QuarantineReviewError(f"cleanup batch already finished: {batch_id}; assess a new batch")
@@ -635,6 +637,28 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
     if current["plan_sha256"] != submitted["plan_sha256"]:
         raise QuarantineReviewError("state changed since the plan was made; build a new plan")
     batch_id = submitted["batch_id"]
+    done, error = execute_plan(state_db, submitted, house_dir=house_dir, temp_dir=temp_dir,
+                               index_path=index_path, progress=progress)
+    summary = _batch_summary(state_db, batch_id, submitted, done, error)
+    if error is None:
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            with decision_store.transaction(conn):
+                quarantine_pipeline.finish_batch(conn, batch_id, result=summary)
+        finally:
+            conn.close()
+    return summary
+
+
+def execute_plan(state_db, submitted, *, house_dir, temp_dir, index_path, progress=None):
+    """Run a verified plan's managed steps; return what was done and the first error.
+
+    The caller has already matched the plan against a fresh one; each managed
+    step still re-checks its entries from inside its own root lock.
+    """
+    import library_management
+
+    batch_id = submitted["batch_id"]
     done = {"resumed": [], "replaced": [], "restored": [], "purged": []}
     error = None
 
@@ -706,15 +730,7 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
                 progress("purge", len(done["purged"]))
     except Exception as exc:  # each managed step is atomic and journaled
         error = f"{type(exc).__name__}: {exc}"
-    summary = _batch_summary(state_db, batch_id, submitted, done, error)
-    if error is None:
-        conn = decision_store.connect_state_db(state_db)
-        try:
-            with decision_store.transaction(conn):
-                quarantine_pipeline.finish_batch(conn, batch_id, result=summary)
-        finally:
-            conn.close()
-    return summary
+    return done, error
 
 
 def _batch_summary(state_db, batch_id, plan, done, error):

@@ -1337,6 +1337,23 @@ def main(argv=None):
     sweep_parser.add_argument("--no-hash", action="store_true", help="do not hash quarantined files")
     sweep_parser.add_argument("--summary", action="store_true", help="omit per-pair detail")
     sweep_parser.add_argument("--output", help="new file to write (never overwritten)")
+    sweep_assess = sub.add_parser("sweep-assess", help="record a sweep batch of verdicts (DB only)")
+    sweep_assess.add_argument("--cache", default=str(CONTENT_MAP_DB))
+    sweep_assess.add_argument("--batch", required=True, help="sweep_assessments JSON file")
+    sweep_assess.add_argument("--house", default=str(HOUSE_DIR))
+    sweep_assess.add_argument("--temp", default=str(TEMP_DIR))
+    sweep_plan = sub.add_parser("sweep-plan", help="execution list for a sweep batch (read-only)")
+    sweep_plan.add_argument("--batch", required=True, help="sweep batch ID")
+    sweep_plan.add_argument("--house", default=str(HOUSE_DIR))
+    sweep_plan.add_argument("--temp", default=str(TEMP_DIR))
+    sweep_plan.add_argument("--output", help="new file to write (never overwritten)")
+    sweep_apply = sub.add_parser("sweep-apply", help="execute a confirmed sweep plan (managed paths)")
+    sweep_apply.add_argument("--plan", required=True)
+    sweep_apply.add_argument("--house", default=str(HOUSE_DIR))
+    sweep_apply.add_argument("--temp", default=str(TEMP_DIR))
+    sweep_apply.add_argument("--index", default=str(FILE_INDEX))
+    sweep_apply.add_argument("--confirm-count", type=int, required=True)
+    sweep_apply.add_argument("--confirm-plan-sha256", required=True)
     pair_parser = sub.add_parser("pair-packet", help="bounded AI packet for one file pair (read-only)")
     pair_parser.add_argument("--cache", default=str(CONTENT_MAP_DB))
     pair_parser.add_argument("--left", required=True)
@@ -1379,6 +1396,21 @@ def main(argv=None):
                     args.db, args.batch, house_dir=Path(args.house), include_cleared=args.include_cleared)
             else:
                 payload = quarantine_cleanup.apply(
+                    args.db, args.plan, house_dir=Path(args.house), temp_dir=Path(args.temp),
+                    index_path=Path(args.index), confirm_count=args.confirm_count,
+                    confirm_plan_sha256=args.confirm_plan_sha256)
+            _write_output(payload, getattr(args, "output", None))
+            return 0 if payload.get("status", "succeeded") == "succeeded" else 1
+        if args.command in ("sweep-assess", "sweep-plan", "sweep-apply"):
+            import stage3_cleanup
+            if args.command == "sweep-assess":
+                payload = stage3_cleanup.assess(args.db, args.cache, args.batch,
+                                                house_dir=Path(args.house), temp_dir=Path(args.temp))
+            elif args.command == "sweep-plan":
+                payload = stage3_cleanup.build_plan(args.db, args.batch, house_dir=Path(args.house),
+                                                    temp_dir=Path(args.temp))
+            else:
+                payload = stage3_cleanup.apply(
                     args.db, args.plan, house_dir=Path(args.house), temp_dir=Path(args.temp),
                     index_path=Path(args.index), confirm_count=args.confirm_count,
                     confirm_plan_sha256=args.confirm_plan_sha256)

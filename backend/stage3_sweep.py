@@ -244,10 +244,14 @@ def classify_pair(library, maps, left, right, sources):
     guards = _guards(library, left, right)
     same_body = comparison["normalized_equal"] or (
         forward["coverage_ppm"] >= HIGH_COVERAGE_PPM and reverse["coverage_ppm"] >= HIGH_COVERAGE_PPM)
-    if same_body and not guards and not comparison["complementary"]:
+    # Automatic handling re-proves the pair with the TXT ordered-body rule at
+    # plan time; an EPUB pair (reading assets, spine) is always read by the AI.
+    if same_body and not guards and not comparison["complementary"] and a["ext"] == ".txt":
         entry["category"] = "auto_one_copy"
         return entry
     reasons = list(guards)
+    if a["ext"] == ".epub":
+        reasons.append("epub")
     if comparison["complementary"]:
         reasons.append("complementary")
     elif same_body:

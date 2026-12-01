@@ -196,7 +196,16 @@ def apply_relationship(
     state_db: Path, *, house_dir: Path, temp_dir: Path,
     left_file_id: str, right_file_id: str, verdict: str,
     variant_kind: str, note: str, confirm_count: int, confirm_plan_sha256: str,
+    approval: Mapping[str, object] | None = None,
 ) -> dict:
+    """Record a relation the user confirmed.
+
+    ``approval`` marks a relation from an approved sweep plan (batch
+    approval of an AI opinion, ``actor=user_approval``) instead of a direct
+    human decision; later sweeps may judge it again (decision 6).
+    """
+    evidence_actor = _approval_evidence(approval)
+    source = "stage3_sweep" if approval else "library_ui"
     with mutation_lock_for_roots(house_dir, temp_dir, "library-relationship-1.3.2"):
         plan = relationship_preview(
             state_db, left_file_id=left_file_id, right_file_id=right_file_id,
@@ -228,7 +237,7 @@ def apply_relationship(
                     ):
                         raise RuntimeError("relationship fingerprint changed")
                     evidence = json.dumps({
-                        "actor": "local_user", "source": "library_ui",
+                        **evidence_actor, "source": source,
                         "plan_sha256": plan["plan_sha256"],
                     }, ensure_ascii=False, sort_keys=True)
                     left_fp, right_fp = left["current_fingerprint_id"], right["current_fingerprint_id"]
@@ -271,7 +280,7 @@ def apply_relationship(
                 conn.execute(
                     "UPDATE decisions SET evidence_json = ? WHERE decision_id = ?",
                     (json.dumps({
-                        "actor": "local_user", "source": "library_ui",
+                        **evidence_actor, "source": source,
                         "plan_sha256": plan["plan_sha256"], "mode": plan["mode"],
                     }, ensure_ascii=False, sort_keys=True), decision_id),
                 )
@@ -302,10 +311,15 @@ def cancel_relationship(state_db: Path, *, house_dir: Path, temp_dir: Path, deci
             conn.close()
 
 
+QUARANTINE_SUBDIRS = ("user_approved_discard", "sweep_one_copy")
+
+
 def quarantine_preview(
     state_db: Path, *, temp_dir: Path, source_file_id: str,
-    keep_file_id: str | None = None,
+    keep_file_id: str | None = None, destination_subdir: str = "user_approved_discard",
 ) -> dict:
+    if destination_subdir not in QUARANTINE_SUBDIRS:
+        raise ValueError("unknown quarantine folder")
     conn = decision_store.connect_state_db_readonly(state_db)
     try:
         source = _file_row(conn, source_file_id)
@@ -368,7 +382,7 @@ def quarantine_preview(
                         (source["work_bucket_id"], source_file_id),
                     ).fetchone()[0]
                     retired_work = active_work_files == 0
-        destination_root = Path(temp_dir).resolve() / "trash_bin" / "user_approved_discard"
+        destination_root = Path(temp_dir).resolve() / "trash_bin" / destination_subdir
         payload = {
             "source_file_id": source_file_id, "source_fingerprint_id": source["current_fingerprint_id"],
             "source_path": source["canonical_path"], "keep_file_id": keep_file_id,
@@ -408,12 +422,22 @@ def apply_quarantine(
     state_db: Path, *, house_dir: Path, temp_dir: Path, index_path: Path,
     source_file_id: str, keep_file_id: str | None,
     confirm_count: int, confirm_plan_sha256: str, progress=None,
+    destination_subdir: str = "user_approved_discard",
+    item_state: Mapping[str, object] | None = None,
+    quarantine_evidence: Mapping[str, object] | None = None,
+    refresh_index: bool = True,
 ) -> dict:
+    """Quarantine one house file the user confirmed.
+
+    ``item_state`` carries an approved sweep plan's state for the new
+    quarantine item (``cleared`` by ``user_approval`` with its batch and
+    assessment) so the commit does not record it as a direct human discard.
+    """
     from library_review import _refresh_review_index
     with mutation_lock_for_roots(house_dir, temp_dir, "user-quarantine-1.3.2"):
         plan = quarantine_preview(
             state_db, temp_dir=temp_dir, source_file_id=source_file_id,
-            keep_file_id=keep_file_id,
+            keep_file_id=keep_file_id, destination_subdir=destination_subdir,
         )
         if not plan["apply_available"]:
             raise RuntimeError("quarantine plan is blocked: " + ",".join(plan["blocked_reasons"]))
@@ -450,6 +474,8 @@ def apply_quarantine(
                     conn, source_file_id=source_file_id, keep_file_id=keep_file_id,
                     replacement_file_id=(plan["replacement_representative"] or {}).get("file_id"),
                     quarantine_dir=plan["destination_root"], run_id=run_id,
+                    quarantine_evidence=dict(quarantine_evidence) if quarantine_evidence else None,
+                    quarantine_item_state=dict(item_state) if item_state else None,
                 )
                 decision_store.finish_actual_run(conn, run_id, success=True)
             finally:
@@ -463,6 +489,10 @@ def apply_quarantine(
             raise
         if progress:
             progress(1, 1, plan["source"]["name"])
+        if not refresh_index:
+            # A batch caller refreshes the index once after all its steps.
+            return _after_mutation(state_db, {**result, "run_id": run_id, "manifest_path": manifest_path,
+                                              "backup_path": str(backup), "index_deferred": True})
         try:
             index = _refresh_review_index(
                 state_db=state_db, house_dir=house_dir, index_path=index_path,
