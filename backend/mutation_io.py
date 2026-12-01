@@ -1424,6 +1424,7 @@ def inspect_epub_spine_text(
     budget=None,
     text_sink=None,
     structure_sink=None,
+    markup_sink=None,
 ):
     """Hash exact visible text in OPF spine order and return package identity.
 
@@ -1431,7 +1432,8 @@ def inspect_epub_spine_text(
     text in reading order, one call per spine item (empty text included), so
     the content map uses the same normalization. ``structure_sink`` receives
     the manifest, spine and per-member CRC32/size from the archive directory
-    (no extra decompression).
+    (no extra decompression). ``markup_sink(member_name, raw)`` receives each
+    spine document's markup (already read for the text) for reference scans.
 
     This deliberately ignores images, CSS and archive layout, so callers must
     also require matching stable package identifiers before treating the hash
@@ -1558,9 +1560,10 @@ def inspect_epub_spine_text(
                         or member_name.casefold().endswith(".htm")
                     ):
                         raise RuntimeError("EPUB spine contains a non-document item")
-                    visible = _normalized_epub_visible_text(read_member(
-                        member_name, structural_limit=int(max_spine_member_bytes)
-                    ))
+                    markup = read_member(member_name, structural_limit=int(max_spine_member_bytes))
+                    if markup_sink is not None:
+                        markup_sink(member_name, markup)
+                    visible = _normalized_epub_visible_text(markup)
                     if text_sink is not None:
                         text_sink(visible)
                     encoded = visible.encode("utf-8")
@@ -1584,6 +1587,7 @@ def inspect_epub_spine_text(
                         ],
                         "spine": [{"idref": item_id, "href": manifest[item_id][0]} for item_id in spine_ids],
                         "member_count": len(names),
+                        "members": sorted(names),
                     })
                 identifiers = tuple(sorted({
                     _epub_identifier_key(value)

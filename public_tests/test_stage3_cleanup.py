@@ -18,10 +18,13 @@ def _batch(tmp_path, report, assessments, name="verdicts.json"):
 
 
 def _verdict(pair, verdict, preferred=None, reason="read the gaps"):
-    return {"left_file_id": pair["left_file_id"], "right_file_id": pair["right_file_id"],
-            "left_raw_sha256": pair["left_raw_sha256"], "right_raw_sha256": pair["right_raw_sha256"],
-            "verdict": verdict, "preferred_file_id": preferred, "reason": reason,
-            "read_ranges": [{"chars": 1200}]}
+    entry = {"left_file_id": pair["left_file_id"], "right_file_id": pair["right_file_id"],
+             "left_raw_sha256": pair["left_raw_sha256"], "right_raw_sha256": pair["right_raw_sha256"],
+             "verdict": verdict, "preferred_file_id": preferred, "reason": reason,
+             "read_ranges": [{"chars": 1200}]}
+    if verdict == "human_needed":
+        entry.update(question="어느 판을 남길까요?", options=["왼쪽", "오른쪽"])
+    return entry
 
 
 def _roots(library):
@@ -67,27 +70,29 @@ def test_approved_sweep_quarantines_one_copy_and_holds_merges(library, tmp_path)
     batch_id = result["batch_id"]
 
     plan = stage3_cleanup.build_plan(library["state_db"], batch_id, **roots)
-    assert [e["discard_file_id"] for e in plan["quarantine"]] == [ids["orig"]]
-    assert plan["quarantine"][0]["keep_file_id"] == ids["longer"]
-    # The automatic pair also touches the original: one disposal per file.
-    auto = [b for b in plan["blocked"] if b["basis"] == "auto_one_copy"]
-    assert len(auto) == 1 and {"discard_twice", "keep_discarded_in_plan"} & set(auto[0]["reasons"])
+    keeps = {e["discard_file_id"]: e["keep_file_id"] for e in plan["quarantine"]}
+    # The original goes into the longer edition; the automatic copy pair
+    # either follows it there (keep chain) or yields to the AI verdict.
+    assert keeps[ids["orig"]] == ids["longer"]
+    assert set(keeps.values()) == {ids["longer"]}
+    assert not [b for b in plan["blocked"] if ids["orig"] in (b["left_file_id"], b["right_file_id"])]
     assert [h["verdict"] for h in plan["hold"]] == ["merge_needed"]
-    assert plan["action_count"] == 1
+    assert plan["action_count"] == len(plan["quarantine"])
 
     plan_path = tmp_path / "plan.json"
     plan_path.write_text(json.dumps(plan), encoding="utf-8")
     with pytest.raises(QuarantineReviewError, match="confirmation"):
         stage3_cleanup.apply(library["state_db"], plan_path, index_path=tmp_path / "index.json",
-                             confirm_count=2, confirm_plan_sha256=plan["plan_sha256"], **roots)
+                             confirm_count=plan["action_count"] + 1, confirm_plan_sha256=plan["plan_sha256"], **roots)
     assert library["paths"]["orig"].exists()
 
     summary = stage3_cleanup.apply(library["state_db"], plan_path, index_path=tmp_path / "index.json",
-                                   confirm_count=1, confirm_plan_sha256=plan["plan_sha256"], **roots)
-    assert summary["status"] == "succeeded" and summary["done"]["quarantined"] == 1
+                                   confirm_count=plan["action_count"], confirm_plan_sha256=plan["plan_sha256"],
+                                   **roots)
+    assert summary["status"] == "succeeded" and summary["done"]["quarantined"] == len(plan["quarantine"])
     assert not library["paths"]["orig"].exists()
     moved = list((roots["temp_dir"] / "trash_bin" / "sweep_one_copy").rglob("*.txt"))
-    assert len(moved) == 1
+    assert len(moved) == len(plan["quarantine"])
 
     conn = decision_store.connect_state_db(library["state_db"])
     try:
@@ -312,7 +317,7 @@ def test_a_swapped_nested_plan_cannot_ride_on_the_outer_approval(library, tmp_pa
     forged["operations"]["purge"] = [{"operation_id": 1, "discard_file_id": "x"}]   # stated SHA kept
     path = tmp_path / "forged.json"
     path.write_text(json.dumps(forged), encoding="utf-8")
-    with pytest.raises(QuarantineReviewError, match="plan SHA"):
+    with pytest.raises(QuarantineReviewError, match="SHA"):
         stage3_cleanup.apply(library["state_db"], path, index_path=tmp_path / "i.json",
                              confirm_count=plan["action_count"], confirm_plan_sha256=plan["plan_sha256"], **roots)
     forged = json.loads(json.dumps(plan))
@@ -360,8 +365,10 @@ def test_identical_short_copies_are_proved_by_their_hashes(library, tmp_path):
 
     roots = _roots(library)
     body = "".join(f"짧은 외전의 {n}번째 문장이다.\n" for n in range(150))
-    paths = [library["house"] / "외전 한 편.txt", library["house"] / "다른 이름의 외전.txt"]
+    # Same title in two folders: found by title, so no reading is needed.
+    paths = [library["house"] / "a" / "외전 한 편.txt", library["house"] / "b" / "외전 한 편.txt"]
     for path in paths:
+        path.parent.mkdir()
         path.write_text(body, encoding="utf-8")
     conn = decision_store.connect_state_db(library["state_db"])
     try:

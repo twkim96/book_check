@@ -1895,7 +1895,7 @@ def record_user_approved_purge_revalidation(
         ).fetchone()
         if (
             group is None
-            or group["action"] != "quarantine_cleanup_1_4_4_revalidation"
+            or group["action"] not in decision_store.PURGE_REVALIDATION_GROUP_ACTIONS
             or group["state"] != "planned"
         ):
             raise RuntimeError("purge revalidation requires its approved plan group")

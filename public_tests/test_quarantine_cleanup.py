@@ -153,7 +153,7 @@ def test_plan_apply_purges_restores_with_relation_and_finishes_batch(tmp_path):
     summary = _apply(state_db, plan, path, house, temp, tmp_path)
 
     assert summary["status"] == "succeeded", summary["error"]
-    assert summary["done"] == {"resumed": 0, "replaced": 0, "restored": 1, "purged": 1}
+    assert summary["done"] == {"resumed": 0, "replaced": 0, "restored": 1, "purged": 1, "revalidated": 0}
     assert summary["false_positive_count"] == 1 and summary["auto_cleared_count"] == 1
     assert summary["ai_read_pairs"] == 3
     assert not Path(paths["exact"]).exists()
@@ -349,15 +349,32 @@ def test_chained_keeps_and_managed_rejections_are_blocked_in_the_plan(tmp_path):
     state_db, ids, ops, paths, house, temp = _setup(tmp_path)
     result = _assess(tmp_path, state_db, house, temp, {
         ops["chained"]: "one_copy_ok", ops["old_keep"]: "one_copy_ok"})
-    plan, _ = _plan(tmp_path, state_db, house, result["batch_id"])
+    plan, path = _plan(tmp_path, state_db, house, result["batch_id"])
 
     blocked = {e["operation_id"]: e["blocked_reasons"] for e in plan["blocked"]}
     # old_keep is still the keep of the unresolved chained item, even though
     # chained is itself a purge candidate.
     assert f"keep_of_unresolved:{ops['chained']}" in blocked[ops["old_keep"]]
-    # chained defers to an inactive recorded keep: the managed purge would refuse it.
-    assert any(r.startswith("preview:") for r in blocked[ops["chained"]])
+    # chained defers to an inactive recorded keep. Its verdict is against the
+    # current keep, so the plan binds it there first, then purges it (no
+    # quarantine is left behind because its keep was replaced).
+    assert ops["chained"] not in blocked
+    moved = [e for e in plan["revalidate_purge"] if e["operation_id"] == ops["chained"]]
+    assert moved and moved[0]["keep_file_id"] == ids["new_keep"]
     assert [e["operation_id"] for e in plan["purge"]] == [ops["exact"]]
+    summary = _apply(state_db, plan, path, house, temp, tmp_path)
+    assert summary["status"] == "succeeded", summary
+    assert summary["done"]["revalidated"] == 1 and summary["done"]["purged"] == 2
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        assert conn.execute("SELECT state FROM quarantine_items WHERE operation_id = ?",
+                            (ops["chained"],)).fetchone()[0] == "purged"
+        group = conn.execute("SELECT action, state FROM operation_groups WHERE action = "
+                             "'stage2_lineage_revalidation'").fetchone()
+        assert tuple(group) == ("stage2_lineage_revalidation", "committed")
+        assert not decision_store.doctor_issues(conn)
+    finally:
+        conn.close()
 
 
 def test_auto_clear_that_no_longer_holds_is_not_purged(tmp_path):

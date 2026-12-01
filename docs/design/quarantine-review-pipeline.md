@@ -1,6 +1,6 @@
 # 격리 정리 파이프라인 재설계
 
-> 상태: **부분 구현.** `queue`·`packet`, schema 20 테이블·migrator(backfill 포함), writer 연결, `assess`·`plan`·`apply`가 구현됐다. 운영 DB는 2026-12-01 schema 20으로 변환했다. `recall`·`sweep`과 review_routing 호환은 미구현이며 설계는 [3단계 sweep과 합본](stage3-sweep.md)에 있다. 변환 절차는 [상태 유지보수](../operations/state-maintenance.md#schema-19--20-격리-정리-파이프라인)에 있다. 운영 주기와 오늘 사용할 절차는 [AI 직접 검토 운영](../operations/ai-review.md#운영-주기)에 있고, 이 문서는 그 절차를 받칠 DB 관계와 도구를 정의한다. 구현·인수 여부는 [TODO](../TODO.md#보류된-설계와-계측)에서 관리한다.
+> 상태: **부분 구현.** `queue`·`packet`, schema 20 테이블·migrator(backfill 포함), writer 연결, `assess`·`plan`·`apply`가 구현됐다. 운영 DB는 2026-12-01 schema 20으로 변환했다. `recall`·`sweep`은 `codex/stage3-sweep`에 구현됐고(실데이터 적용 전) 설계는 [3단계 sweep과 합본](stage3-sweep.md)에 있다. review_routing 호환은 미구현이다. 변환 절차는 [상태 유지보수](../operations/state-maintenance.md#schema-19--20-격리-정리-파이프라인)에 있다. 운영 주기와 오늘 사용할 절차는 [AI 직접 검토 운영](../operations/ai-review.md#운영-주기)에 있고, 이 문서는 그 절차를 받칠 DB 관계와 도구를 정의한다. 구현·인수 여부는 [TODO](../TODO.md#보류된-설계와-계측)에서 관리한다.
 
 ## 왜 바꾸나
 
@@ -143,6 +143,8 @@ copy_selection v2는 이동 직전에 이미 계산되므로 추가로 파일을
   - 교체: `library_management.apply_preferred_copy`(기존 `preferred_copy_preview`·`_restore_quarantine_file`·`user_quarantine`의 조합)를 부른다. 교체 의도(`quarantine_intents`, kind `replacement`)는 root lock·미리보기·재검증·Doctor를 통과한 뒤, 복원 operation을 만드는 transaction에서 그 operation ID와 함께 기록된다. 첫 이동 전에 실패하면 의도가 남지 않는다. 밀려난 보관본의 승인 상태도 격리 operation 생성과 같은 transaction에서 의도로 남기므로, 복구 경로가 commit을 재개해도 `cleared`·`user_approval`·batch가 유지된다. 밀려난 보관본은 `trash_bin/replaced_after_ai_audit`에 보존된다. 그 item은 격리 commit과 같은 transaction에서 바로 `cleared`(`actor=user_approval`, 이 batch)로 생기고, 방향이 반대인 원래 판정을 붙이지 않는다. 관계 decision은 만들지 않는다.
   - 복원: `apply_restore(approval=...)`. decision `evidence_json`에 `actor=user_approval`, `assessment_id`, `batch_id`, `cleanup_plan_sha256`을 남긴다. 활성 distinct/variant 관계는 1단계 auditor의 `active_distinct_decision_for_pair` 검사로 같은 쌍의 자동 격리를 막는다.
   - 영구 삭제: `purge_preview`/`apply_purge`(200개 단위). 계획이 청크별 미리보기 SHA(`purge_preview_sha256`)를 고정하고, 실행 직전 미리보기가 같아야 한다.
+  - **승인 항목과 계보 재검증(2026-12-01 네온 리뷰)**: `user_approval:sweep:`·`user_approval:merge:`·`user_approval:replaced_by_preferred_copy`로 정리된 항목은 사용자가 batch 승인한 처분이다. 계보가 그대로(keep이 활성)이면 `approved_cleared`로 분류돼 다시 읽지 않고, 판정 없는 `cleared`에 걸리는 `prior_ai_hold`도 적용하지 않는다. 단 자동 쌍(`:auto_one_copy`)으로 정리됐는데 지금 `discard_unique_material`이면 막는다. keep이 뒤에 다시 격리돼 계보가 이어진 항목은 그 근거(현재 바이트의 판정, 사람 폐기, 합본 승인)가 있으면 `revalidate_purge`로 현재 keep에 다시 묶은 뒤(`user_approved_purge_revalidation`, group `stage2_lineage_revalidation`) 같은 실행에서 영구 삭제하고, 근거가 없으면 `lineage_needs_verdict`로 막아 AI 판정을 받게 한다. 재검증은 200개 단위로 묶어 실행한다.
+  - 사후 상태: 관리형 단계가 `needs_review`를 돌려주거나 최종 Doctor·index 갱신이 실패하면 batch 결과는 `needs_review`이고 문제 목록을 남긴다.
   - 중간 실패는 그 지점에서 멈추고 실패 요약을 반환하며 batch는 열어 둔다. 성공하면 batch를 닫고 결과(대상 수, 자동 정리 수, AI가 읽은 쌍·문자 수, 오탐 수, 보류·차단 수)를 `result_json`에 남긴다.
 - **2026-11-29 운영 DB 사본 dry run**(파일 무변경): 빈 판정 batch로 `assess` → 자동 정리 5건. `plan --include-cleared` → 영구 삭제 28건(약 111MB; `user_approved_discard` 폴더 근거 23건, 기계 근거 5건), 차단 2건(두 건 모두 device drift와 사람 관계 충돌). 폴더 근거 23건은 `cleared`지만 결정 사항 5에 따라 3단계 sweep 판정 전까지 영구 삭제하지 않는다. 같은 사본에서 다시 만든 계획: 영구 삭제 5건(약 32MB, 기계 근거), `sweep_deferred` 23건, 차단 2건(위와 같은 두 건).
 

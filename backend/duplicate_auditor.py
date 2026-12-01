@@ -1074,7 +1074,8 @@ def generate_fingerprint_candidates(entries, analyses, config):
     for left_path, right_path, _evidence in recalled:
         add(by_path[left_path], by_path[right_path], "global_content_signatures")
     # Whole-body content maps, where built, recall without reading files.
-    mapped_pairs, map_stats = _content_map_recall(eligible, analyses)
+    mapped_pairs, map_stats = _content_map_recall(
+        eligible, analyses, content_map_cache_for(getattr(config, "state_db", None)))
     coverage.update({"content_map_" + key: value for key, value in map_stats.items()})
     for left_path, right_path in mapped_pairs:
         add(by_path[left_path], by_path[right_path], "global_content_signatures")
@@ -1161,22 +1162,48 @@ def _entry_is_current(entry):
     return _stat_identity(current) == _entry_identity(entry)
 
 
-def _content_map_shas(raw_shas, cache_path=None):
-    """Raw SHAs that already have a current content map (read-only)."""
-    import content_map
+def content_map_cache_for(state_db=None):
+    """The content map cache that belongs to this state DB (beside it).
+
+    A rehearsal or test against another state DB never reads the project's
+    cache; without a state DB the project default is used.
+    """
     from project_paths import CONTENT_MAP_DB
 
-    path = Path(cache_path or CONTENT_MAP_DB)
-    if not path.is_file() or not raw_shas:
+    return Path(state_db).parent / "content_maps.sqlite3" if state_db else Path(CONTENT_MAP_DB)
+
+
+def _open_content_maps(cache_path):
+    import content_map
+
+    if not Path(cache_path).is_file():
+        return None
+    try:
+        conn = content_map.connect_cache(cache_path, create=False)   # read-only, schema checked
+        if not content_map.index_is_current(conn):
+            conn.close()
+            return None
+        return conn
+    except (content_map.ContentMapError, sqlite3.Error):
+        return None
+
+
+def _content_map_shas(raw_shas, cache_path):
+    """Raw SHAs that already have a current content map: {sha: map_id} (read-only)."""
+    import content_map
+
+    if not raw_shas:
         return {}
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    conn = _open_content_maps(cache_path)
+    if conn is None:
+        return {}
     try:
         found, shas = {}, sorted(set(raw_shas))
         for start in range(0, len(shas), 500):
             part = shas[start:start + 500]
             found.update((sha, map_id) for map_id, sha in conn.execute(
-                f"SELECT map_id, raw_sha256 FROM maps WHERE map_version = ? AND raw_sha256 IN "
-                f"({','.join('?' * len(part))})", (content_map.MAP_VERSION, *part)))
+                f"SELECT map_id, raw_sha256 FROM maps WHERE map_version = ? AND profile = ? AND raw_sha256 IN "
+                f"({','.join('?' * len(part))})", (content_map.MAP_VERSION, content_map.CONTENT_PROFILE_ID, *part)))
         return found
     except sqlite3.Error:
         return {}
@@ -1184,25 +1211,40 @@ def _content_map_shas(raw_shas, cache_path=None):
         conn.close()
 
 
-def _content_map_recall(eligible, analyses, cache_path=None):
-    """Title-independent candidate pairs from content maps, as path pairs."""
-    import content_map
-    from project_paths import CONTENT_MAP_DB
+def _content_map_recall(eligible, analyses, cache_path):
+    """Title-independent candidate pairs from content maps, as path pairs.
 
-    by_sha = {}
+    When the run has temp (incoming) files, only pairs touching them are
+    recalled: house-to-house relations are the stage-3 sweep's job.
+    Any cache problem disables this recall for the run (reported), never the audit.
+    """
+    import content_map
+
+    by_sha, temp_shas = {}, set()
     for entry in eligible:
         analysis = analyses.get(entry.path)
         if (entry.ext in (".txt", ".epub") and analysis is not None and analysis.raw_sha256
                 and _analysis_matches_current(entry, analysis)):
             by_sha.setdefault(analysis.raw_sha256, []).append(entry.path)
+            if entry.source != "house":
+                temp_shas.add(analysis.raw_sha256)
     map_of = _content_map_shas(by_sha, cache_path)
     stats = {"files": sum(len(by_sha[sha]) for sha in map_of), "pairs": 0}
     if len(map_of) < 2:
         return [], stats
     sha_of = {map_id: sha for sha, map_id in map_of.items()}
-    conn = sqlite3.connect(f"file:{Path(cache_path or CONTENT_MAP_DB)}?mode=ro", uri=True)
+    delta = {map_id for map_id, sha in sha_of.items() if sha in temp_shas} if temp_shas else None
+    if delta is not None and not delta:
+        return [], stats
+    conn = _open_content_maps(cache_path)
+    if conn is None:
+        stats["unavailable"] = True
+        return [], stats
     try:
-        found, recall_stats = content_map.recall_pairs(conn, active_map_ids=set(sha_of))
+        found, recall_stats = content_map.recall_pairs(conn, active_map_ids=set(sha_of), delta_map_ids=delta)
+    except (content_map.ContentMapError, sqlite3.Error) as exc:
+        stats["error"] = type(exc).__name__
+        return [], stats
     finally:
         conn.close()
     pairs = set()
@@ -4020,8 +4062,9 @@ def run_audit(args):
         if getattr(args, "content_recall_sweep", False) and not args.metadata_only:
             # A file whose current bytes already have a content map is
             # recalled from the map; reading it again would add nothing.
-            mapped_shas = _content_map_shas([
-                a.raw_sha256 for a in preloaded_analyses.values() if a is not None and a.raw_sha256])
+            mapped_shas = _content_map_shas(
+                [a.raw_sha256 for a in preloaded_analyses.values() if a is not None and a.raw_sha256],
+                content_map_cache_for(getattr(args, "state_db", None)))
             for entry in sorted(entries, key=_endpoint):
                 if entry.ext != ".txt":
                     continue

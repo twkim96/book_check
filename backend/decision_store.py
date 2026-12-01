@@ -179,6 +179,15 @@ class _StateIntegrityReceipt:
         self.secret = _STATE_INTEGRITY_RECEIPT_SECRET
 
 
+# Operation groups whose ``user_approved_purge_revalidation`` children bind a
+# live quarantine to a current active keep for a later purge: the 1.4.4
+# cleanup tool, and the stage-2 plan for quarantines whose recorded keep was
+# itself replaced after an approved verdict against the current keep.
+PURGE_REVALIDATION_GROUP_ACTIONS = frozenset({
+    "quarantine_cleanup_1_4_4_revalidation",
+    "stage2_lineage_revalidation",
+})
+
 _ALLOWED_OPERATION_TRANSITIONS = {
     "planned": {"fs_done", "rolled_back", "stale", "failed"},
     "fs_done": {"db_done", "rolled_back", "failed"},
@@ -4879,6 +4888,19 @@ def decision_correction_problem(conn, decision_id: int):
         (*variants, *pair),
     ).fetchone()[0]:
         return "decision identities are shared with other files"
+    # The executor re-decides on the decision's review row, which must still
+    # describe the files' current bytes.
+    review = conn.execute(
+        "SELECT left_fingerprint_id, right_fingerprint_id, candidate_file_id, reference_file_id "
+        "FROM review_items WHERE decision_id = ? ORDER BY review_id DESC LIMIT 1", (decision_id,)
+    ).fetchone()
+    if review is None:
+        return "decision provenance review is missing"
+    current = dict(conn.execute(
+        f"SELECT file_id, current_fingerprint_id FROM files WHERE file_id IN ({placeholders})", pair).fetchall())
+    if (current.get(review["candidate_file_id"]) != review["left_fingerprint_id"]
+            or current.get(review["reference_file_id"]) != review["right_fingerprint_id"]):
+        return "decision review fingerprints changed"
     return None
 
 

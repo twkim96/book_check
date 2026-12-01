@@ -285,7 +285,7 @@ def _validate_purge_candidate(conn, row):
         if (
             not source_owned
             or revalidation["group_action"]
-            != "quarantine_cleanup_1_4_4_revalidation"
+            not in decision_store.PURGE_REVALIDATION_GROUP_ACTIONS
             or revalidation["group_state"] != "committed"
             or not revalidation["group_plan_sha256"]
             or not revalidation["keep_active"]

@@ -1634,6 +1634,7 @@ CONTAINER_GROUP_ACTIONS = frozenset({
     "manual_house_cleanup_restore",
     "volume_false_series_restore",
     "quarantine_cleanup_1_4_4_revalidation",
+    "stage2_lineage_revalidation",
 })
 
 

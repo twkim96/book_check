@@ -491,16 +491,18 @@ def _record_committed_quarantine(conn, op, quarantine_evidence, item_state=None)
     evidence_sha256 = record_evidence(conn, row)
     if not item_state:
         item_state = _item_state_intent(conn, op["operation_id"])
+    assessment_id = None
     if item_state:
         # The caller already holds the user's approval for this commit (e.g.
         # the copy displaced by an approved preferred-copy replacement).
         state, reason = item_state["state"], item_state["reason"]
         actor, batch_id = item_state.get("actor", "writer"), item_state.get("batch_id")
+        assessment_id = item_state.get("assessment_id")
     else:
         state, reason = initial_state(op, writer=True)
         reason, actor, batch_id = f"writer:{reason}", "writer", None
     insert_item(conn, op["operation_id"], state, reason=reason, actor=actor, batch_id=batch_id,
-                current_keep_file_id=op["keep_file_id"], lineage=[])
+                current_keep_file_id=op["keep_file_id"], lineage=[], last_assessment_id=assessment_id)
     # Items that deferred to the file just quarantined now defer to its keep.
     if op["keep_file_id"]:
         conn.execute(

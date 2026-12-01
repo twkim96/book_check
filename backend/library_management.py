@@ -180,10 +180,16 @@ def relationship_preview(
         if existing and existing["verdict"] == verdict:
             blockers.append("same_active_decision")
         elif existing:
-            # The executor (correct_decision) only resets an isolated pair.
+            # The executor (correct_decision) only resets an isolated pair
+            # whose review row still matches the current bytes.
             problem = decision_store.decision_correction_problem(conn, existing["decision_id"])
             if problem:
                 blockers.append("correction_not_isolated")
+        elif left["assignment_state"] == "managed" and right["assignment_state"] == "managed":
+            # Two managed files: the executor accepts only a verdict that
+            # agrees with their existing work/variant identities.
+            if not decision_store._managed_relationship_matches(conn, left, right, verdict):
+                blockers.append("managed_identity_conflict")
         return {
             "version": "1.3.2", "kind": "relationship", "item_count": 2,
             "left": _public_file(left), "right": _public_file(right),
@@ -195,6 +201,72 @@ def relationship_preview(
         }
     finally:
         conn.close()
+
+
+def _record_relationship(conn, plan, *, left_file_id, right_file_id, verdict, variant_kind, note,
+                         evidence_actor, source, final_evidence):
+    """Write one previewed relation (new or a correction) with its provenance."""
+    existing = plan["existing_decision"]
+    if existing:
+        decision_id = decision_store.correct_decision(
+            conn, decision_id=existing["decision_id"], verdict=verdict,
+            variant_kind=variant_kind, note=note.strip() or None,
+            evidence_json=final_evidence,
+        )
+    else:
+        with decision_store.transaction(conn):
+            left = decision_store._active_file_with_fingerprint(conn, left_file_id)
+            right = decision_store._active_file_with_fingerprint(conn, right_file_id)
+            if (
+                left["current_fingerprint_id"] != plan["left"]["current_fingerprint_id"]
+                or right["current_fingerprint_id"] != plan["right"]["current_fingerprint_id"]
+            ):
+                raise RuntimeError("relationship fingerprint changed")
+            evidence = json.dumps({
+                **evidence_actor, "source": source,
+                "plan_sha256": plan["plan_sha256"],
+            }, ensure_ascii=False, sort_keys=True)
+            left_fp, right_fp = left["current_fingerprint_id"], right["current_fingerprint_id"]
+            # An auditor review may already be open for this pair:
+            # decide on it (one open review per pair is enforced).
+            open_review = conn.execute(
+                """
+                SELECT review_id, candidate_file_id, reference_file_id FROM review_items
+                WHERE state IN ('pending', 'deferred')
+                  AND ((candidate_file_id = ? AND reference_file_id = ?
+                        AND left_fingerprint_id = ? AND right_fingerprint_id = ?)
+                    OR (candidate_file_id = ? AND reference_file_id = ?
+                        AND left_fingerprint_id = ? AND right_fingerprint_id = ?))
+                ORDER BY review_id LIMIT 1
+                """,
+                (left_file_id, right_file_id, left_fp, right_fp,
+                 right_file_id, left_file_id, right_fp, left_fp),
+            ).fetchone()
+            if open_review is not None:
+                review_id = open_review["review_id"]
+                candidate_id, reference_id = open_review["candidate_file_id"], open_review["reference_file_id"]
+            else:
+                review_id = conn.execute(
+                    """
+                    INSERT INTO review_items(
+                        candidate_file_id, reference_file_id,
+                        left_fingerprint_id, right_fingerprint_id,
+                        classification, state, evidence_json
+                    ) VALUES (?, ?, ?, ?, 'user_pair_review', 'pending', ?)
+                    """,
+                    (left_file_id, right_file_id, left_fp, right_fp, evidence),
+                ).lastrowid
+                candidate_id, reference_id = left_file_id, right_file_id
+            decision_id = decision_store.apply_decision(
+                conn, review_id=review_id, candidate_file_id=candidate_id,
+                reference_file_id=reference_id, verdict=verdict,
+                variant_kind=variant_kind, note=note.strip() or None,
+            )
+            # Same transaction: the decision never exists without its
+            # actor (an approval must not read as a human decision).
+            conn.execute("UPDATE decisions SET evidence_json = ? WHERE decision_id = ?",
+                         (final_evidence, decision_id))
+    return decision_id
 
 
 def apply_relationship(
@@ -234,66 +306,10 @@ def apply_relationship(
             if issues:
                 raise RuntimeError(f"doctor failed before relationship decision: {issues[0]['kind']}")
             backup = decision_store.backup_state_db(conn, _backup_path(state_db, "relationship_decision"))
-            existing = plan["existing_decision"]
-            if existing:
-                decision_id = decision_store.correct_decision(
-                    conn, decision_id=existing["decision_id"], verdict=verdict,
-                    variant_kind=variant_kind, note=note.strip() or None,
-                    evidence_json=final_evidence,
-                )
-            else:
-                with decision_store.transaction(conn):
-                    left = decision_store._active_file_with_fingerprint(conn, left_file_id)
-                    right = decision_store._active_file_with_fingerprint(conn, right_file_id)
-                    if (
-                        left["current_fingerprint_id"] != plan["left"]["current_fingerprint_id"]
-                        or right["current_fingerprint_id"] != plan["right"]["current_fingerprint_id"]
-                    ):
-                        raise RuntimeError("relationship fingerprint changed")
-                    evidence = json.dumps({
-                        **evidence_actor, "source": source,
-                        "plan_sha256": plan["plan_sha256"],
-                    }, ensure_ascii=False, sort_keys=True)
-                    left_fp, right_fp = left["current_fingerprint_id"], right["current_fingerprint_id"]
-                    # An auditor review may already be open for this pair:
-                    # decide on it (one open review per pair is enforced).
-                    open_review = conn.execute(
-                        """
-                        SELECT review_id, candidate_file_id, reference_file_id FROM review_items
-                        WHERE state IN ('pending', 'deferred')
-                          AND ((candidate_file_id = ? AND reference_file_id = ?
-                                AND left_fingerprint_id = ? AND right_fingerprint_id = ?)
-                            OR (candidate_file_id = ? AND reference_file_id = ?
-                                AND left_fingerprint_id = ? AND right_fingerprint_id = ?))
-                        ORDER BY review_id LIMIT 1
-                        """,
-                        (left_file_id, right_file_id, left_fp, right_fp,
-                         right_file_id, left_file_id, right_fp, left_fp),
-                    ).fetchone()
-                    if open_review is not None:
-                        review_id = open_review["review_id"]
-                        candidate_id, reference_id = open_review["candidate_file_id"], open_review["reference_file_id"]
-                    else:
-                        review_id = conn.execute(
-                            """
-                            INSERT INTO review_items(
-                                candidate_file_id, reference_file_id,
-                                left_fingerprint_id, right_fingerprint_id,
-                                classification, state, evidence_json
-                            ) VALUES (?, ?, ?, ?, 'user_pair_review', 'pending', ?)
-                            """,
-                            (left_file_id, right_file_id, left_fp, right_fp, evidence),
-                        ).lastrowid
-                        candidate_id, reference_id = left_file_id, right_file_id
-                    decision_id = decision_store.apply_decision(
-                        conn, review_id=review_id, candidate_file_id=candidate_id,
-                        reference_file_id=reference_id, verdict=verdict,
-                        variant_kind=variant_kind, note=note.strip() or None,
-                    )
-                    # Same transaction: the decision never exists without its
-                    # actor (an approval must not read as a human decision).
-                    conn.execute("UPDATE decisions SET evidence_json = ? WHERE decision_id = ?",
-                                 (final_evidence, decision_id))
+            decision_id = _record_relationship(
+                conn, plan, left_file_id=left_file_id, right_file_id=right_file_id, verdict=verdict,
+                variant_kind=variant_kind, note=note, evidence_actor=evidence_actor, source=source,
+                final_evidence=final_evidence)
             remaining = decision_store.doctor_issues(conn)
             if remaining:
                 raise RuntimeError(f"doctor failed after relationship decision: {remaining[0]['kind']}")
@@ -521,6 +537,186 @@ def apply_quarantine(
                     "retired_variant": plan["retired_variant"], "retired_work": plan["retired_work"],
                     "replacement_representative": plan["replacement_representative"],
                 }, **index})
+
+
+def apply_relationships(
+    state_db: Path, *, house_dir: Path, temp_dir: Path, entries: Sequence[Mapping[str, object]],
+    revalidate=None,
+) -> dict:
+    """Record many confirmed relations under one lock, one Doctor pass each
+    side and one DB backup (a batch caller such as an approved sweep).
+
+    Each entry: left_file_id, right_file_id, verdict, variant_kind, note,
+    confirm_plan_sha256, approval. Every preview is re-checked before any
+    write; one mismatch writes nothing.
+    """
+    if not entries:
+        return {"decision_ids": [], "backup_path": None}
+    with mutation_lock_for_roots(house_dir, temp_dir, "library-relationships-batch"):
+        plans = []
+        for entry in entries:
+            plan = relationship_preview(
+                state_db, left_file_id=entry["left_file_id"], right_file_id=entry["right_file_id"],
+                verdict=entry["verdict"], variant_kind=entry.get("variant_kind", "other"), note=entry.get("note", ""),
+            )
+            if not plan["apply_available"]:
+                raise RuntimeError("relationship plan is blocked: " + ",".join(plan["blocked_reasons"]))
+            if entry["confirm_plan_sha256"] != plan["plan_sha256"]:
+                raise RuntimeError("relationship confirmation is stale")
+            if revalidate is not None:
+                revalidate(entry, plan)
+            plans.append(plan)
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            issues = decision_store.doctor_issues(conn)
+            if issues:
+                raise RuntimeError(f"doctor failed before relationship decisions: {issues[0]['kind']}")
+            backup = decision_store.backup_state_db(conn, _backup_path(state_db, "relationship_batch"))
+            decision_ids = []
+            for entry, plan in zip(entries, plans):
+                evidence_actor = _approval_evidence(entry.get("approval"))
+                source = "stage3_sweep" if entry.get("approval") else "library_ui"
+                final_evidence = json.dumps({
+                    **evidence_actor, "source": source,
+                    "plan_sha256": plan["plan_sha256"], "mode": plan["mode"],
+                }, ensure_ascii=False, sort_keys=True)
+                decision_ids.append(_record_relationship(
+                    conn, plan, left_file_id=entry["left_file_id"], right_file_id=entry["right_file_id"],
+                    verdict=entry["verdict"], variant_kind=entry.get("variant_kind", "other"),
+                    note=entry.get("note", ""), evidence_actor=evidence_actor, source=source,
+                    final_evidence=final_evidence))
+            remaining = decision_store.doctor_issues(conn)
+            if remaining:
+                raise RuntimeError(f"doctor failed after relationship decisions: {remaining[0]['kind']}")
+            return {"decision_ids": decision_ids, "backup_path": str(backup)}
+        finally:
+            conn.close()
+
+
+def apply_quarantines(
+    state_db: Path, *, house_dir: Path, temp_dir: Path, entries: Sequence[Mapping[str, object]],
+    destination_subdir: str = "user_approved_discard", revalidate=None,
+) -> dict:
+    """Quarantine many confirmed house files under one lock, one Doctor pass
+    each side, one DB backup and one actual run (each move still has its own
+    ``user_quarantine`` journal). The index is left to the caller.
+
+    Each entry: source_file_id, keep_file_id, confirm_plan_sha256, and
+    optionally item_state and quarantine_evidence. Every preview is
+    re-checked before any move; one mismatch moves nothing.
+    """
+    if not entries:
+        return {"results": [], "run_id": None, "backup_path": None}
+    with mutation_lock_for_roots(house_dir, temp_dir, "user-quarantine-batch"):
+        plans = []
+        for entry in entries:
+            plan = quarantine_preview(
+                state_db, temp_dir=temp_dir, source_file_id=entry["source_file_id"],
+                keep_file_id=entry["keep_file_id"], destination_subdir=destination_subdir,
+            )
+            if not plan["apply_available"]:
+                raise RuntimeError("quarantine plan is blocked: " + ",".join(plan["blocked_reasons"]))
+            if entry["confirm_plan_sha256"] != plan["plan_sha256"]:
+                raise RuntimeError("quarantine confirmation is stale")
+            if revalidate is not None:
+                revalidate(entry, plan)
+            plans.append(plan)
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            issues = decision_store.doctor_issues(conn)
+            if issues:
+                raise RuntimeError(f"doctor failed before quarantine: {issues[0]['kind']}")
+            backup = decision_store.backup_state_db(conn, _backup_path(state_db, "user_quarantine_batch"))
+            paths, prepared = [], set()
+            for plan in plans:
+                for key in ("source", "keep", "replacement_representative"):
+                    item = plan[key]
+                    if item and item["file_id"] not in prepared:
+                        _prepare_current_fingerprint(conn, item["file_id"])
+                        prepared.add(item["file_id"])
+                        paths.append(item["canonical_path"])
+            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
+        finally:
+            conn.close()
+        run_id, manifest_path = decision_store.prepare_actual_run(
+            state_db, house_dir, temp_dir, manifest_paths=paths)
+        results = []
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            try:
+                for entry, plan in zip(entries, plans):
+                    ensure_directory_nofollow(plan["destination_root"])
+                    results.append(user_quarantine(
+                        conn, source_file_id=entry["source_file_id"], keep_file_id=entry["keep_file_id"],
+                        replacement_file_id=(plan["replacement_representative"] or {}).get("file_id"),
+                        quarantine_dir=plan["destination_root"], run_id=run_id,
+                        quarantine_evidence=dict(entry["quarantine_evidence"]) if entry.get("quarantine_evidence") else None,
+                        quarantine_item_state=dict(entry["item_state"]) if entry.get("item_state") else None,
+                    ))
+                decision_store.finish_actual_run(conn, run_id, success=True)
+            except BaseException as exc:
+                decision_store.finish_actual_run(conn, run_id, success=False, error=str(exc))
+                raise
+        finally:
+            conn.close()
+    return _after_mutation(state_db, {"results": results, "run_id": run_id, "manifest_path": manifest_path,
+                                      "backup_path": str(backup), "index_deferred": True})
+
+
+def apply_purge_revalidations(
+    state_db: Path, *, house_dir: Path, temp_dir: Path, entries: Sequence[Mapping[str, object]],
+    plan_sha256: str, revalidate=None,
+) -> dict:
+    """Bind live quarantines to their current active keep for a later purge.
+
+    For a quarantine whose recorded keep was itself replaced (lineage), an
+    approved verdict against the current keep is the content proof; this
+    records it as fresh owned evidence (``user_approved_purge_revalidation``
+    children of a ``stage2_lineage_revalidation`` group) without moving bytes.
+    Each entry: operation_id, keep_file_id, quarantine_path, keep_path.
+    """
+    from dedup_mutations import record_user_approved_purge_revalidation
+
+    if not entries:
+        return {"revalidated": [], "group_id": None}
+    with mutation_lock_for_roots(house_dir, temp_dir, "stage2-lineage-revalidation"):
+        if revalidate is not None:
+            revalidate(entries)
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            issues = decision_store.doctor_issues(conn)
+            if issues:
+                raise RuntimeError(f"doctor failed before purge revalidation: {issues[0]['kind']}")
+            backup = decision_store.backup_state_db(conn, _backup_path(state_db, "purge_revalidation"))
+            for entry in entries:
+                _prepare_current_fingerprint(conn, entry["keep_file_id"])
+            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
+        finally:
+            conn.close()
+        paths = sorted({p for e in entries for p in (e["quarantine_path"], e["keep_path"])})
+        run_id, manifest_path = decision_store.prepare_actual_run(state_db, house_dir, temp_dir, manifest_paths=paths)
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            try:
+                with decision_store.transaction(conn):
+                    group_id = decision_store.create_operation_group(
+                        conn, run_id=run_id, action="stage2_lineage_revalidation", plan_sha256=plan_sha256,
+                        item_count=len(entries), manifest_path=manifest_path,
+                        source_manifest_json=json.dumps(list(entries), sort_keys=True, ensure_ascii=False))
+                results = [record_user_approved_purge_revalidation(
+                    conn, origin_operation_id=entry["operation_id"], keep_file_id=entry["keep_file_id"],
+                    run_id=run_id, operation_group_id=group_id) for entry in entries]
+                with decision_store.transaction(conn):
+                    for state in ("fs_done", "db_done", "committed"):
+                        decision_store.transition_operation_group(conn, group_id, state)
+                decision_store.finish_actual_run(conn, run_id, success=True)
+            except BaseException as exc:
+                decision_store.finish_actual_run(conn, run_id, success=False, error=str(exc))
+                raise
+        finally:
+            conn.close()
+    return _after_mutation(state_db, {"revalidated": results, "group_id": group_id, "run_id": run_id,
+                                      "backup_path": str(backup)})
 
 
 def _after_mutation(state_db: Path, result: dict) -> dict:

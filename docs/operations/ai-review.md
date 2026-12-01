@@ -12,7 +12,7 @@
 | 2. 격리 정리 | 격리가 충분히 쌓였을 때 사용자 요청 | 처분되지 않은 격리 operation 전체. 증분 회수(`recall`, 미구현)는 구현되면 기본으로 켜고 이번 입고 범위로 제한한다 | 읽기 전 분류에서 걸러진 항목만 읽고 판정한다. 승인된 목록을 영구 삭제·교체·복원한다. |
 | 3. 정기 sweep | 비정기. 탐지 규칙·정책 버전이 바뀌었을 때나 긴 간격으로 | 활성 서재 전체 쌍과 AI 판정이 없는 `user_approved_discard` 폴더 격리 | 1단계가 후보로 만들지 않은 관계(제목 독립·다른 core·과거 정책) 중 유효한 이전 판정이 없는 쌍과, 2단계가 영구 삭제를 미룬 폴더 승인 격리를 판정한다. |
 
-3단계 결과는 즉시 처분하지 않는다. 중복으로 판정된 쌍은 승인 뒤 관리형 격리로 보내 2단계와 같은 정리 절차를 거친다. 아래 절차를 자동화할 큐·근거·판정 기록 도구와 DB 관계는 [격리 정리 파이프라인 재설계](../design/quarantine-review-pipeline.md)에 있다. `queue`·`packet`·`assess`·`plan`·`apply`가 구현됐다. 판정 기록 이후 명령은 운영 DB가 schema 20으로 변환된 뒤에 쓰고, 변환 전에는 `queue`·`packet`만 쓴다. 3단계 후보 inventory(`sweep`), 쌍 packet(`pair-packet`), 판정 기록·계획·실행(`sweep-assess`·`sweep-plan`·`sweep-apply`), 합본(`merge-build`·`merge-plan`·`merge-apply`)과 2단계 증분 회수(`sweep --recall`)가 구현됐다. 내용 지도 cache가 먼저 채워져 있어야 하고, 증분 회수는 현재 탐지 정책의 전체 sweep이 한 번 끝난 뒤에 쓴다([3단계 설계](../design/stage3-sweep.md)). 운영 데이터 적용 전 외부 리뷰가 남아 있다.
+3단계 결과는 즉시 처분하지 않는다. 중복으로 판정된 쌍은 승인 뒤 관리형 격리로 보내 2단계와 같은 정리 절차를 거친다. 아래 절차를 자동화할 큐·근거·판정 기록 도구와 DB 관계는 [격리 정리 파이프라인 재설계](../design/quarantine-review-pipeline.md)에 있다. `queue`·`packet`·`assess`·`plan`·`apply`가 구현됐다. 판정 기록 이후 명령은 운영 DB가 schema 20으로 변환된 뒤에 쓰고, 변환 전에는 `queue`·`packet`만 쓴다. 3단계 후보 inventory(`sweep`), 쌍 packet(`pair-packet`), 판정 기록·계획·실행(`sweep-assess`·`sweep-plan`·`sweep-apply`), 합본(`merge-build`·`merge-plan`·`merge-apply`)과 2단계 증분 회수(`sweep --recall`)가 구현됐다. 내용 지도 cache가 먼저 채워져 있어야 하고, 증분 회수는 현재 탐지 정책의 전체 sweep이 한 번 끝난 뒤에 쓴다([3단계 설계](../design/stage3-sweep.md)). 외부 리뷰(GPT Pro·네온)는 반영했고 운영 사본 리허설 전이다.
 
 ```bash
 PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py --db <snapshot.sqlite3> queue --compute --output <비공개 경로>/queue.json
@@ -74,7 +74,8 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py merge-apply --p
 | 판정 | 처리 | 재격리 방지 |
 | --- | --- | --- |
 | 보관 방향 오류(격리본이 더 온전함) | `preferred_copy`로 격리본을 복원하고 기존 보관본을 격리한다. | 한 사본만 남으므로 관계가 필요 없다. |
-| 둘 다 보존(같은 작품의 다른 판본·분권) | 관리형 house 복원과 `same_work_distinct_variant` 관계 | 활성 관계가 같은 쌍의 자동 격리를 막는다. |
+| 둘 다 보존(같은 작품의 실질적으로 다른 판본) | 관리형 house 복원과 `same_work_distinct_variant` 관계 | 활성 관계가 같은 쌍의 자동 격리를 막는다. |
+| 서로 다른 권·범위(분권) | 관계로 두지 않고 sweep의 분권 묶음 계획(`volume_case_id`)으로 같은 작품의 권으로 정리한다 | 분권 묶음이 같은 작품 안의 권으로 기록한다. |
 | 다른 작품 | 관리형 house 복원과 `distinct_work` 관계 | 위와 같다. |
 | 합본 필요 | 양쪽 원본을 보류하고 [합본 반영](review.md#검증한-합본의-서재-반영) 뒤 원본을 정리한다. | 합본 채택 전에는 원본을 처분하지 않는다. |
 | 다른 작품 혼입 | 해당 부분을 원문 그대로 분리한다([상보적 누락과 합본 후보](#상보적-누락과-합본-후보)). | 분리 결과는 새 입고로 처리한다. |
@@ -108,6 +109,23 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py merge-apply --p
 - **사람 검토**(`human_needed`)는 두 판 모두 가치가 있고 하나만 남길 취향 선택이 필요할 때만이다. 읽지 못했거나 기술적으로 막히면 `technical_unresolved`로 남기고 이유를 적는다.
 - 판정 이유(`reason`)에는 버리는 쪽에만 있던 차이가 무엇이었고 왜 버려도 되는지(예: "이전본에만 작가 후기 12줄")를 적는다. 읽은 범위(`read_ranges`)를 남긴다.
 - 파일 형식이 다른 사본(TXT와 EPUB), 명시적 형제 권, 패치 이후 사람 판정은 이 지침보다 기존 보호 정책이 우선한다.
+
+### 경계 사례 (2026-12-01 네온 리뷰 보완)
+
+| 상황 | 판정 |
+| --- | --- |
+| 인코딩·문장부호·NFC만 다른 같은 본문 | 버려도 되는 차이. `one_copy_ok`로 정상 문자가 더 온전한 쪽을 남긴다 |
+| 한쪽에 깨진 글자(`�`·물음표 치환·잘린 문장)가 있음 | 깨진 쪽이 가치 있는 내용을 잃은 것이다. 정상 쪽이 그 구간을 다 가지면 `one_copy_ok`(정상 쪽 유지), 깨진 구간을 정상 쪽이 갖지 못하면 `merge_needed`로 정상 구간을 채운다 |
+| 성인판과 전연령판(삭제·순화 장면) | 장면 자체가 다르면 실질적으로 다른 판본이다. 사용자가 한 판만 원한다는 기록이 없으면 `human_needed`(질문: 어느 판을 남길지) |
+| 연재본과 출간본(교정·개고) | 서사가 같고 교정·문장 다듬기 수준이면 더 정돈된 판(보통 출간본)만 남긴다. 결말·장면이 달라졌으면 `both_preserve_variant` |
+| 합본과 그 안의 단권 | 단권의 본문이 합본에 다 있으면 `one_copy_ok`(합본 유지). 단권에만 있는 외전·후기 서사가 가치 있으면 `merge_needed` |
+| 범위가 겹쳐 이어지는 두 사본(1~300화와 200~500화) | `merge_needed`. 겹치는 구간은 한 번만 넣는다(이어 붙이는 쪽 끝에 줄바꿈이 없으면 `join_newline`) |
+| 서로 겹치지 않는 권(1권과 2권) | 중복이 아니다. 둘 다 남는 것이 맞다. 쌍으로 올라오면 `both_preserve_variant`(이유에 "다른 권")로 하고, 묶여 있지 않으면 sweep의 분권 묶음 계획(`volume_case_id`)으로 같은 작품의 권으로 정리한다. 다른 작품이 아니므로 `distinct_work`는 쓰지 않는다 |
+| 부록(설정집·인물 소개·작가 Q&A) | 서사가 없어도 작품 정보로 읽을 가치가 있으면 가치 있는 내용이다. 몇 줄짜리 인사·공지면 버려도 된다 |
+| 같은 바이트·같은 본문이지만 제목이 다른 파일(오표제) | 본문 기준으로 판정하고, 남길 쪽의 제목이 틀렸으면 이유에 적는다 |
+
+- `human_needed`에는 사람에게 물을 **질문 한 줄**(`question`)과 **선택지 둘 이상**(`options`)이 필수다. 사람이 두 사본을 다시 읽지 않고 고를 수 있게 쓴다.
+- 합본 원본에 후기·인삿말처럼 합본에 넣지 않은 구간만 남으면, 합류 검토의 `disposable_spans`(줄 범위·종류·이유)로 지정한다. 지정 구간은 원본 크기의 10%까지이며, 그 밖의 줄은 모두 합본에 있어야 원본이 격리된다.
 
 ## 후보와 직접 읽기
 

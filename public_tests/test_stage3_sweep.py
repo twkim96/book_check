@@ -174,7 +174,9 @@ def test_a_valid_file_pair_verdict_is_reused_until_the_bytes_change(library):
     finally:
         conn.close()
     reused = _pair(stage3_sweep.sweep_report(library["state_db"], library["cache"]), ids, "orig", "longer")
-    assert reused["category"] == "assessed" and reused["verdict"] == "one_copy_ok"
+    # Not read again; both copies are still in the house, so the verdict is
+    # carried into the next plan rather than hidden (review finding).
+    assert reused["category"] == "approved_pending" and reused["verdict"] == "one_copy_ok"
 
 
 def test_pair_packet_locates_gaps_from_the_maps(library):

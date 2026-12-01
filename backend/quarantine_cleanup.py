@@ -253,7 +253,7 @@ def _restore_destination(source_path, keep_path, house_dir):
     return None, str(candidate)
 
 
-_ACTION_KEYS = ("resume_replace", "purge", "restore", "replace")
+_ACTION_KEYS = ("resume_replace", "purge", "restore", "replace", "revalidate_purge")
 
 
 def _action_count(plan):
@@ -314,6 +314,30 @@ def _note(entry):
 
 def _block(plan, entry, state, reasons):
     plan["blocked"].append({**entry, "state": state, "blocked_reasons": sorted(set(reasons))})
+
+
+def _assessment_matches(assessment, inv):
+    """The opinion is about the current discard and current keep bytes.
+
+    A stage-2 opinion names (discard, keep) in order under the cleanup policy;
+    a stage-3 file-pair opinion names the pair in either order under the
+    sweep policy and must prefer the current keep.
+    """
+    import policy_manifest
+
+    if assessment["subject_kind"] == "file_pair":
+        pair = {assessment["left_file_id"]: assessment["left_raw_sha256"],
+                assessment["right_file_id"]: assessment["right_raw_sha256"]}
+        return (pair == {inv["discard_file_id"]: inv["discard_raw_sha256"],
+                         inv["current_keep_file_id"]: inv["current_keep_raw_sha256"]}
+                and assessment["preferred_file_id"] == inv["current_keep_file_id"]
+                and policy_manifest.judgment_major(assessment["policy_version"])
+                == policy_manifest.judgment_major(policy_manifest.SWEEP_JUDGMENT_VERSION))
+    return (assessment["left_file_id"] == inv["discard_file_id"]
+            and assessment["left_raw_sha256"] == inv["discard_raw_sha256"]
+            and assessment["right_raw_sha256"] == inv["current_keep_raw_sha256"]
+            and assessment["right_file_id"] == inv["current_keep_file_id"]
+            and policy_major(assessment["policy_version"]) == policy_major(POLICY_VERSION))
 
 
 def _load_batch(conn, batch_id):
@@ -396,7 +420,7 @@ def build_plan(state_db, batch_id, *, house_dir, include_cleared=False):
         conn.close()
 
     plan = {"kind": "quarantine_cleanup_plan", "batch_id": batch_id, "include_cleared": bool(include_cleared),
-            "resume_replace": [], "purge": [], "restore": [], "replace": [], "hold": [], "human": [],
+            "resume_replace": [], "purge": [], "revalidate_purge": [], "restore": [], "replace": [], "hold": [], "human": [],
             "blocked": [], "sweep_deferred": [], "human_decided": [], "policy_version": POLICY_VERSION}
     for resume in resumes:
         _plan_resume(plan, resume, resume_files, resume_human)
@@ -415,13 +439,7 @@ def build_plan(state_db, batch_id, *, house_dir, include_cleared=False):
         blockers += [f"execution:{n}" for n in item.get("execution_notes", ())]
         # Post-patch human relations take precedence over every action (decision 6).
         blockers += [r for r in item["reasons"] if r in ("human_relation_conflict", "human_relation_linked")]
-        if assessment is not None and (
-            assessment["left_file_id"] != inv["discard_file_id"]
-            or assessment["left_raw_sha256"] != inv["discard_raw_sha256"]
-            or assessment["right_raw_sha256"] != inv["current_keep_raw_sha256"]
-            or assessment["right_file_id"] != inv["current_keep_file_id"]
-            or policy_major(assessment["policy_version"]) != policy_major(POLICY_VERSION)
-        ):
+        if assessment is not None and not _assessment_matches(assessment, inv):
             blockers.append("assessment_stale")
         if state == "cleared":
             reason = str(row["state_reason"] or "")
@@ -434,11 +452,27 @@ def build_plan(state_db, batch_id, *, house_dir, include_cleared=False):
             if assessment is None and reason == "queue:auto_clear" and item["category"] != "auto_clear":
                 # The machine proof that cleared it no longer holds.
                 blockers.append("auto_clear_stale")
-            # An old AI hold never outweighs a post-patch human discard.
-            if assessment is None and not reason.endswith("human_decision"):
+            approved = reason.startswith(quarantine_review.APPROVED_REASON_PREFIXES)
+            # An old AI hold never outweighs a post-patch human discard or a
+            # later approved stage-3 verdict on the same bytes.
+            if assessment is None and not reason.endswith("human_decision") and not approved:
                 blockers += [r for r in item["reasons"] if r == "prior_ai_hold"]
+            if approved and reason.endswith(":auto_one_copy") and "discard_unique_material" in item["reasons"]:
+                # Defensive: a machine-only disposal never removes unique text.
+                blockers.append("discard_unique_material")
+            moved = bool(item.get("lineage_depth"))
+            merged = reason.startswith("user_approval:merge:")   # containment proved against the merged copy
+            if moved and not blockers and not (assessment is not None or reason.endswith("human_decision") or merged):
+                # The recorded keep was replaced; purge needs a verdict
+                # against the current keep (the queue sends it to the AI).
+                blockers.append("lineage_needs_verdict")
             if blockers:
                 _block(plan, base, state, blockers)
+            elif moved:
+                plan["revalidate_purge"].append({
+                    **base, "basis": reason,
+                    "quarantine_path": (item.get("discard") or {}).get("path"),
+                    "keep_path": (item.get("current_keep") or {}).get("path")})
             else:
                 plan["purge"].append({**base, "basis": reason})
                 if reason.endswith("human_decision"):
@@ -481,8 +515,8 @@ def build_plan(state_db, batch_id, *, house_dir, include_cleared=False):
     plan["action_count"] = _action_count(plan)
     plan["purge_bytes"] = sum(entry["size"] or 0 for entry in plan["purge"])
     plan["counts"] = {key: len(plan[key]) for key in (
-        "resume_replace", "purge", "restore", "replace", "hold", "human", "blocked", "sweep_deferred",
-        "human_decided")}
+        "resume_replace", "purge", "revalidate_purge", "restore", "replace", "hold", "human", "blocked",
+        "sweep_deferred", "human_decided")}
     plan["plan_sha256"] = _actionable_sha(plan)
     plan["confirm"] = (
         f"--confirm-count {plan['action_count']} --confirm-plan-sha256 {plan['plan_sha256']}"
@@ -637,9 +671,12 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
     if current["plan_sha256"] != submitted["plan_sha256"]:
         raise QuarantineReviewError("state changed since the plan was made; build a new plan")
     batch_id = submitted["batch_id"]
-    done, error = execute_plan(state_db, submitted, house_dir=house_dir, temp_dir=temp_dir,
-                               index_path=index_path, progress=progress)
+    done, error, problems = execute_plan(state_db, submitted, house_dir=house_dir, temp_dir=temp_dir,
+                                         index_path=index_path, progress=progress)
     summary = _batch_summary(state_db, batch_id, submitted, done, error)
+    if problems and error is None:
+        summary["status"] = "needs_review"
+    summary["problems"] = problems
     if error is None:
         conn = decision_store.connect_state_db(state_db)
         try:
@@ -659,8 +696,13 @@ def execute_plan(state_db, submitted, *, house_dir, temp_dir, index_path, progre
     import library_management
 
     batch_id = submitted["batch_id"]
-    done = {"resumed": [], "replaced": [], "restored": [], "purged": []}
+    done = {"resumed": [], "replaced": [], "restored": [], "purged": [], "revalidated": []}
     error = None
+    problems = []
+
+    def note(result, step):
+        if isinstance(result, dict) and result.get("_job_state") == "needs_review":
+            problems.append(f"{step}:{result.get('_job_message')}")
 
     def check(key, entries):
         return lambda _managed_plan: _still_planned(state_db, house_dir, submitted, key, entries)
@@ -676,6 +718,7 @@ def execute_plan(state_db, submitted, *, house_dir, temp_dir, index_path, progre
                 adopted_file_id=entry["adopted_file_id"], adopted_sha256=entry["adopted_raw_sha256"],
                 displaced_item_state=displaced_state, revalidate=check("resume_replace", [entry]),
             )
+            note(result, "resume")
             done["resumed"].append({"operation_id": entry["operation_id"],
                                     "displaced_operation_id": result["displaced_operation_id"]})
         for entry in submitted["replace"]:
@@ -694,6 +737,7 @@ def execute_plan(state_db, submitted, *, house_dir, temp_dir, index_path, progre
                 # next plan of this batch.
                 replacement_intent={"entry": entry, "batch_id": batch_id},
             )
+            note(result, "replace")
             done["replaced"].append({"operation_id": entry["operation_id"], **{
                 k: result[k] for k in ("restore_operation_id", "displaced_operation_id", "run_id")}})
             if progress:
@@ -708,6 +752,7 @@ def execute_plan(state_db, submitted, *, house_dir, temp_dir, index_path, progre
                           "cleanup_plan_sha256": submitted["plan_sha256"]},
                 revalidate=check("restore", [entry]),
             )
+            note(result, "restore")
             done["restored"].append({"operation_id": entry["operation_id"],
                                      "decision_id": result.get("decision_id"), "run_id": result["run_id"]})
             if progress:
@@ -725,12 +770,36 @@ def execute_plan(state_db, submitted, *, house_dir, temp_dir, index_path, progre
                 confirm_count=preview["item_count"], confirm_plan_sha256=preview["plan_sha256"],
                 revalidate=check("purge", chunk),
             )
+            note(result, "purge")
             done["purged"].extend(item["operation_id"] for item in result["purged"])
             if progress:
                 progress("purge", len(done["purged"]))
+        # Quarantines whose recorded keep was replaced: bind each to its
+        # current keep (approved verdict on it), then purge with a fresh preview.
+        moved = list(submitted.get("revalidate_purge") or ())
+        for chunk in _purge_chunks(moved, library_management.MAX_PURGE_BATCH):
+            result = library_management.apply_purge_revalidations(
+                state_db, house_dir=house_dir, temp_dir=temp_dir,
+                entries=[{k: e[k] for k in ("operation_id", "keep_file_id", "quarantine_path", "keep_path")}
+                         for e in chunk],
+                plan_sha256=submitted["plan_sha256"],
+                revalidate=lambda _entries, chunk=chunk: _still_planned(
+                    state_db, house_dir, submitted, "revalidate_purge", chunk),
+            )
+            note(result, "revalidate")
+            done["revalidated"].extend(e["operation_id"] for e in chunk)
+            ids = [e["operation_id"] for e in chunk]
+            preview = library_management.purge_preview(state_db, operation_ids=ids)
+            if not preview["apply_available"]:
+                raise QuarantineReviewError("purge after revalidation blocked: " + ",".join(preview["blocked_reasons"]))
+            result = library_management.apply_purge(
+                state_db, house_dir=house_dir, temp_dir=temp_dir, operation_ids=ids,
+                confirm_count=preview["item_count"], confirm_plan_sha256=preview["plan_sha256"])
+            note(result, "purge")
+            done["purged"].extend(item["operation_id"] for item in result["purged"])
     except Exception as exc:  # each managed step is atomic and journaled
         error = f"{type(exc).__name__}: {exc}"
-    return done, error
+    return done, error, problems
 
 
 def _batch_summary(state_db, batch_id, plan, done, error):

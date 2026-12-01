@@ -38,6 +38,8 @@ SUPPORTED_SCHEMA_VERSIONS = (19, 20)
 QUARANTINE_ACTIONS = ("user_quarantine", "exact_quarantine", "human_quarantine")
 # Items cleared only because they sit in trash_bin/user_approved_discard.
 SWEEP_DEFERRED_REASON = "user_approved_discard_folder"
+# Item reasons written when an approved plan quarantined the copy.
+APPROVED_REASON_PREFIXES = ("user_approval:sweep:", "user_approval:merge:", "user_approval:replaced_by_preferred_copy")
 HUMAN_DECISION_REASON = "human_decision"
 DISPOSAL_ACTIONS = {
     "quarantine_purge": "purged",
@@ -1028,6 +1030,11 @@ def _build_item(conn, state, op, lineage, reviews, decisions, representatives, b
         # Decision 5: user-approved folder discards are read in the stage-3
         # sweep, not in stage 2.
         category = "sweep_deferred"
+    elif (item["state_hint"] == "cleared" and not item.get("lineage_depth")
+          and str(item.get("state_reason") or "").startswith(APPROVED_REASON_PREFIXES)):
+        # Quarantined by an approved stage-3 plan or merge: the verdict (or
+        # the merge's containment proof) was the read; no second AI pass.
+        category = "approved_cleared"
     elif reasons:
         category = "needs_ai"
     else:
@@ -1110,6 +1117,10 @@ def _read_text(path, encoding, max_bytes):
         raise QuarantineReviewError(f"file changed during read: {path}")
     raw = b"".join(chunks)
     encodings = [encoding] if encoding else []
+    # A byte order mark names its encoding (UTF-16 text is otherwise unreadable here).
+    for bom, name in ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")):
+        if raw.startswith(bom) and name not in encodings:
+            encodings.append(name)
     encodings += [e for e in ("utf-8", "cp949") if e not in encodings]
     for name in encodings:
         try:
@@ -1336,6 +1347,7 @@ def main(argv=None):
     sweep_parser.add_argument("--max-title-group", type=int, default=64)
     sweep_parser.add_argument("--no-hash", action="store_true", help="do not hash quarantined files")
     sweep_parser.add_argument("--summary", action="store_true", help="omit per-pair detail")
+    sweep_parser.add_argument("--house", default=str(HOUSE_DIR), help="house root (volume cases)")
     sweep_parser.add_argument("--recall", action="store_true",
                               help="stage-2 incremental recall: only files ingested after the watermark")
     sweep_parser.add_argument("--output", help="new file to write (never overwritten)")
@@ -1432,7 +1444,7 @@ def main(argv=None):
                     temp_dir=Path(args.temp), index_path=Path(args.index),
                     confirm_count=args.confirm_count, confirm_plan_sha256=args.confirm_plan_sha256)
             _write_output(payload, getattr(args, "output", None))
-            return 0
+            return 0 if payload.get("status", "succeeded") == "succeeded" else 1
         if args.command in ("sweep-assess", "sweep-plan", "sweep-apply"):
             import stage3_cleanup
             if args.command == "sweep-assess":
@@ -1453,7 +1465,7 @@ def main(argv=None):
             if args.command == "sweep":
                 payload = stage3_sweep.sweep_report(
                     args.db, args.cache, max_title_group=args.max_title_group,
-                    hash_quarantine=not args.no_hash, recall=args.recall)
+                    hash_quarantine=not args.no_hash, recall=args.recall, house_dir=Path(args.house))
                 if args.summary:
                     payload.pop("pairs")
                     payload.pop("quarantine_ops")

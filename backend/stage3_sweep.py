@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import unicodedata
 from pathlib import Path
 
@@ -53,6 +54,8 @@ CATEGORIES = (
     "no_relation",      # less than LOW coverage both ways
     "format_preserved", # TXT and EPUB copies are kept by policy
     "auto_one_copy",    # same body both ways, no guard: plan proves it on files
+    "approved_pending", # a verdict on these bytes awaits execution (carried, no new read)
+    "pending_followup", # merge / foreign / human verdict awaiting its own procedure
     "needs_ai",
 )
 
@@ -72,10 +75,11 @@ class _Library:
     def __init__(self, conn):
         self.files = {}
         rows = conn.execute(
-            "SELECT x.*, f.raw_sha256 AS fp_raw_sha256, f.status AS fp_status, "
-            "a.core_title AS analysis_core_title "
+            "SELECT x.*, f.raw_sha256 AS fp_raw_sha256, f.status AS fp_status, f.encoding AS fp_encoding, "
+            "a.core_title AS analysis_core_title, v.work_bucket_id AS work_bucket_id "
             "FROM files x LEFT JOIN fingerprints f ON f.fingerprint_id = x.current_fingerprint_id "
             "LEFT JOIN file_analysis a ON a.file_id = x.file_id "
+            "LEFT JOIN variants v ON v.variant_id = x.variant_id "
             "WHERE x.active = 1 AND x.source = 'house'"
         ).fetchall()
         for row in rows:
@@ -110,27 +114,78 @@ class _Library:
             pair = _canonical_pair(row["left_file_id"], row["right_file_id"])
             self.assessments[pair] = dict(row)   # the most recent one wins
 
+        # Title keys a person or a strong match tied to a work.
+        self.work_aliases = {}
+        for row in conn.execute("SELECT alias_key, work_bucket_id FROM work_aliases"):
+            key = _title_key(row["alias_key"])
+            if key:
+                self.work_aliases.setdefault(key, set()).add(row["work_bucket_id"])
+        self.unmappable = set()
+
     def raw_sha(self, file_id):
         return self.files[file_id]["fp_raw_sha256"]
 
+    def attach_cache(self, cache_conn):
+        """Resolve files without a fingerprint through the cache's identity memo,
+        and note which files the backfill could not map (recorded failure)."""
+        failures = {r[0] for r in cache_conn.execute(
+            "SELECT raw_sha256 FROM failures WHERE map_version = ?", (content_map.MAP_VERSION,))}
+        for row in self.files.values():
+            identity = None
+            if not row["fp_raw_sha256"]:
+                try:
+                    st = os.stat(row["canonical_path"], follow_symlinks=False)
+                    identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                except OSError:
+                    identity = None
+                if identity is not None:
+                    known = cache_conn.execute(
+                        "SELECT raw_sha256 FROM file_identities WHERE dev = ? AND ino = ? AND size = ? "
+                        "AND mtime_ns = ?", identity).fetchone()
+                    if known:
+                        row["fp_raw_sha256"] = known[0]
+            key = row["fp_raw_sha256"] or (content_map.identity_key(identity) if identity else None)
+            if key and key in failures:
+                self.unmappable.add(row["file_id"])
 
-def _title_pairs(library, max_group):
+
+MAX_GROUP_PAIRS = 5_000
+
+
+def _title_pairs(library, max_group, only_files=None):
+    """Pairs that share a title key, a managed work, or a work alias.
+
+    A large group (a long series) pairs only files whose coordinates are
+    compatible (the same volume or an overlapping range): different volumes
+    are not duplicates. Only a group still too large after that is overflow.
+    """
     groups = {}
     for file_id, row in library.files.items():
         key = _title_key(row["analysis_core_title"])
+        labels = set()
         if key:
-            groups.setdefault(key, []).append(file_id)
+            labels.add(("title", key))
+            labels.update(("work", work) for work in library.work_aliases.get(key, ()))
+        if row.get("work_bucket_id") is not None:
+            labels.add(("work", row["work_bucket_id"]))
+        for label in labels:
+            groups.setdefault(label, []).append(file_id)
     pairs, overflow = set(), 0
     for members in groups.values():
         if len(members) < 2:
             continue
-        if len(members) > max_group:
-            overflow += 1
+        members = sorted(set(members))
+        if only_files is not None and not only_files & set(members):
             continue
-        members.sort()
+        found = set()
         for i, left in enumerate(members):
             for right in members[i + 1:]:
-                pairs.add((left, right))
+                if len(members) <= max_group or coordinates_compatible(library.files[left], library.files[right]):
+                    found.add((left, right))
+        if len(found) > MAX_GROUP_PAIRS:
+            overflow += 1
+            continue
+        pairs |= found
     return pairs, overflow
 
 
@@ -171,29 +226,23 @@ def _content_pairs(library, cache_conn, only_files=None):
     return pairs, stats
 
 
+# Every committed way a file enters the house; recall covers them all.
+HOUSE_ENTRY_ACTIONS = ("house_ingest", "user_queue_accept", "user_queue_restore", "queue_restore",
+                       "user_quarantine_restore")
+
+
 def _ingest_marks(conn):
-    """Latest committed house_ingest operation per file, and the overall latest."""
+    """Latest committed house entry operation per file, and the overall latest."""
     rows = conn.execute(
-        "SELECT file_id, MAX(operation_id) FROM operations WHERE action = 'house_ingest' "
-        "AND state = 'committed' GROUP BY file_id").fetchall()
+        f"SELECT file_id, MAX(operation_id) FROM operations WHERE action IN "
+        f"({','.join('?' * len(HOUSE_ENTRY_ACTIONS))}) AND state = 'committed' GROUP BY file_id",
+        HOUSE_ENTRY_ACTIONS).fetchall()
     latest = max((row[1] for row in rows), default=0)
     return {row[0]: row[1] for row in rows}, latest
 
 
 def _watermarks(conn):
     return {row["scope"]: dict(row) for row in conn.execute("SELECT * FROM recall_watermarks")}
-
-
-def _stage1_pairs(conn, library):
-    """Pairs the stage-1 auditor already made a candidate of, on the current bytes."""
-    found = set()
-    for row in conn.execute(
-        "SELECT candidate_file_id, reference_file_id, left_fingerprint_id, right_fingerprint_id FROM review_items"
-    ):
-        a, b = library.files.get(row[0]), library.files.get(row[1])
-        if a and b and {a["current_fingerprint_id"], b["current_fingerprint_id"]} == {row[2], row[3]}:
-            found.add(_canonical_pair(row[0], row[1]))
-    return found
 
 
 def _legacy_review_pairs(conn, library):
@@ -257,19 +306,43 @@ def classify_pair(library, maps, left, right, sources):
     if human:
         entry.update(category="human_decided", decision_ids=[d["decision_id"] for d in human])
         return entry
-    left_map, right_map = maps.get(a["fp_raw_sha256"]), maps.get(b["fp_raw_sha256"])
-    if left_map is None or right_map is None:
-        entry["reasons"] = [f"map_missing:{side}" for side, m in (("left", left_map), ("right", right_map))
-                            if m is None]
-        entry["category"] = "blocked"
-        return entry
     prior = library.assessments.get((left, right))
     if prior and (
         {prior["left_file_id"]: prior["left_raw_sha256"], prior["right_file_id"]: prior["right_raw_sha256"]}
         == {left: a["fp_raw_sha256"], right: b["fp_raw_sha256"]}
         and policy_manifest.judgment_major(prior["policy_version"]) == judgment_major
     ):
-        entry.update(category="assessed", assessment_id=prior["assessment_id"], verdict=prior["verdict"])
+        # A verdict on these bytes exists. Both files are still active, so a
+        # disposal or relation it called for has not happened yet: carry it
+        # into the next plan instead of hiding the pair (no new AI read).
+        entry.update(assessment_id=prior["assessment_id"], verdict=prior["verdict"])
+        verdict = prior["verdict"]
+        if verdict in ("both_preserve_variant", "distinct_work") and any(
+                d["verdict"] == {"both_preserve_variant": "same_work_distinct_variant"}.get(verdict, verdict)
+                for d in decisions):
+            entry["category"] = "assessed"
+        elif verdict in ("one_copy_ok", "both_preserve_variant", "distinct_work"):
+            entry["category"] = "approved_pending"
+        else:
+            # merge_needed / foreign_insert / human_needed / technical_unresolved:
+            # decided, waiting on its own procedure.
+            entry["category"] = "pending_followup"
+        return entry
+    left_map, right_map = maps.get(a["fp_raw_sha256"]), maps.get(b["fp_raw_sha256"])
+    if left_map is None or right_map is None:
+        missing = [(side, fid) for side, fid, m in (("left", left, left_map), ("right", right, right_map))
+                   if m is None]
+        if all(fid in library.unmappable for _side, fid in missing):
+            # The backfill tried and could not map it (damaged text, broken
+            # EPUB): the AI reads the pair; it is not unfinished work.
+            reasons = {f"unmappable:{side}" for side, _fid in missing}
+            if {"legacy_decision", "legacy_review"} & set(sources):
+                reasons.add("legacy_rejudge")
+            entry["reasons"] = sorted(reasons)
+            entry["category"] = "needs_ai"
+        else:
+            entry["reasons"] = [f"map_missing:{side}" for side, _fid in missing]
+            entry["category"] = "blocked"
         return entry
     comparison = content_map.compare_pair(left_map, right_map)
     forward, reverse = comparison["forward"], comparison["reverse"]
@@ -299,11 +372,26 @@ def classify_pair(library, maps, left, right, sources):
     provable = comparison["normalized_equal"] or (
         min(forward["source_chars"], reverse["source_chars"]) >= ORDERED_BODY_MIN_SOURCE_CHARS)
     proof_failed = (left, right, a["fp_raw_sha256"], b["fp_raw_sha256"]) in library.auto_proof_failed
-    if (same_body and provable and not proof_failed and not guards
+    # Automatic disposal only where nothing calls for a reading: the pair was
+    # found by its title (not only by shared text, which may be a misnamed
+    # book), carries no earlier AI or human opinion, neither file awaits a
+    # decision, and neither side has a substantial passage the other lacks.
+    unique_side = forward["gap_chars"] >= 2000 or reverse["gap_chars"] >= 2000
+    needs_reading = (
+        "title" not in sources
+        or {"legacy_decision", "legacy_review"} & set(sources)
+        or {a["assignment_state"], b["assignment_state"]} & {"legacy_unresolved", "decision_required"}
+        or unique_side
+    )
+    if (same_body and provable and not proof_failed and not guards and not needs_reading
             and not comparison["complementary"] and a["ext"] == ".txt"):
         entry["category"] = "auto_one_copy"
         return entry
     reasons = list(guards)
+    if unique_side and not comparison["complementary"]:
+        reasons.append("unique_passage")
+    if {a["assignment_state"], b["assignment_state"]} & {"legacy_unresolved", "decision_required"}:
+        reasons.append("awaiting_decision")
     if same_body and not provable:
         reasons.append("short_body")
     if proof_failed:
@@ -346,7 +434,8 @@ def _components(pairs):
     return len({entry["component"] for entry in pairs})
 
 
-def sweep_report(db_path, cache_path, *, max_title_group=MAX_TITLE_GROUP, hash_quarantine=True, recall=False):
+def sweep_report(db_path, cache_path, *, max_title_group=MAX_TITLE_GROUP, hash_quarantine=True, recall=False,
+                 house_dir=None):
     """Stage 3 inventory, or with ``recall`` the stage-2 incremental recall.
 
     Recall looks only at pairs touching files ingested after the watermark
@@ -375,14 +464,16 @@ def sweep_report(db_path, cache_path, *, max_title_group=MAX_TITLE_GROUP, hash_q
             new_files = {file_id for file_id, op in ingest_of.items() if op > since and file_id in library.files}
         cache = content_map.connect_cache(cache_path, create=False)
         try:
+            library.attach_cache(cache)
             maps = _MapCache(cache)
             sources = {}
-            title, title_overflow = _title_pairs(library, max_title_group)
+            title, title_overflow = _title_pairs(library, max_title_group, only_files=new_files)
             content, recall_stats = _content_pairs(library, cache, only_files=new_files)
             if recall:
+                # A stage-1 review row is not a resolution: recall reads those
+                # pairs too, so nothing waits on a person by default.
                 title = {pair for pair in title if pair[0] in new_files or pair[1] in new_files}
-                stage1 = _stage1_pairs(conn, library)
-                found_sets = (("title", title - stage1), ("content", content - stage1))
+                found_sets = (("title", title), ("content", content))
             else:
                 # Pre-cutoff relations are judged again (decision 6); post-cutoff
                 # human ones are kept and classify_pair reports them as such.
@@ -398,18 +489,48 @@ def sweep_report(db_path, cache_path, *, max_title_group=MAX_TITLE_GROUP, hash_q
             pairs = [classify_pair(library, maps, left, right, found)
                      for (left, right), found in sorted(sources.items())]
             have = {r[0] for r in cache.execute(
-                "SELECT raw_sha256 FROM maps WHERE map_version = ?", (content_map.MAP_VERSION,))}
-            mapped = sum(1 for row in library.files.values() if row["fp_raw_sha256"] in have)
+                "SELECT raw_sha256 FROM maps WHERE map_version = ? AND profile = ?",
+                (content_map.MAP_VERSION, content_map.CONTENT_PROFILE_ID))}
+            scope_files = library.files if new_files is None else {f: library.files[f] for f in new_files}
+            mapped = sum(1 for row in scope_files.values() if row["fp_raw_sha256"] in have)
+            unmappable = sum(1 for f, row in scope_files.items()
+                             if row["fp_raw_sha256"] not in have and f in library.unmappable)
         finally:
             cache.close()
         _, items = (None, []) if recall else build_items(conn, hash_files=hash_quarantine)
     finally:
         conn.close()
 
+    def judgeable(item):
+        # What sweep-assess can take: a current keep and no post-patch human relation.
+        return (item["inventory"].get("current_keep_file_id")
+                and not {"human_relation_conflict", "human_relation_linked"} & set(item["reasons"]))
+
+    volume_cases = []
+    if house_dir is not None and not recall:
+        # Same work, different volumes: organized as a volume group (분권),
+        # never kept as loose copies. Cases a Folderling run would not group
+        # by itself go to the AI as volume plans.
+        import volume_review
+
+        for case in volume_review.analyze_volume_cases(Path(db_path), house_dir=Path(house_dir)):
+            if case["classification"] in ("review_required", "auto_ready"):
+                volume_cases.append({
+                    "case_id": case["case_id"], "source_revision": case["source_revision"],
+                    "classification": case["classification"], "display_title": case["display_title"],
+                    "file_ids": [item["file_id"] for item in case["items"]],
+                    "target_folder_name": case["target_folder_name"],
+                    "blocked_reasons": case["blocked_reasons"]})
+    deferred = [item for item in items if item["category"] == "sweep_deferred"]
     quarantine_ops = [
         {"operation_id": item["operation_id"], "discard": item.get("discard"),
          "current_keep": item.get("current_keep"), "inventory": item["inventory"]}
-        for item in items if item["category"] == "sweep_deferred"
+        for item in deferred if judgeable(item)
+    ]
+    deferred_unjudgeable = [
+        {"operation_id": item["operation_id"], "reasons": item["reasons"],
+         "current_keep_file_id": item["inventory"].get("current_keep_file_id")}
+        for item in deferred if not judgeable(item)
     ]
     review = [p for p in pairs if p["category"] in ("needs_ai", "auto_one_copy")]
     component_count = _components(review)
@@ -428,7 +549,7 @@ def sweep_report(db_path, cache_path, *, max_title_group=MAX_TITLE_GROUP, hash_q
     inventory = [
         {k: entry[k] for k in ("left_file_id", "right_file_id", "left_raw_sha256",
                                "right_raw_sha256", "category")}
-        for entry in pairs if entry["category"] in ("needs_ai", "auto_one_copy")
+        for entry in pairs if entry["category"] in ("needs_ai", "auto_one_copy", "approved_pending")
     ] + [{"operation_id": op["operation_id"], **op["inventory"]} for op in quarantine_ops]
     manifest = policy_manifest.policy_manifest()
     return {
@@ -447,7 +568,8 @@ def sweep_report(db_path, cache_path, *, max_title_group=MAX_TITLE_GROUP, hash_q
         "coverage": {
             "active_files": len(library.files),
             "mapped_files": mapped,
-            "unmapped_files": len(library.files) - mapped,
+            "unmapped_files": len(scope_files) - mapped - unmappable,
+            "unmappable_files": unmappable,
             "title_group_overflow": title_overflow,
             "content_recall": recall_stats,
         },
@@ -460,6 +582,8 @@ def sweep_report(db_path, cache_path, *, max_title_group=MAX_TITLE_GROUP, hash_q
             inventory, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest(),
         "pairs": pairs,
         "quarantine_ops": quarantine_ops,
+        "deferred_unjudgeable": deferred_unjudgeable,
+        "volume_cases": volume_cases,
     }
 
 
@@ -476,10 +600,13 @@ def pair_packet(db_path, cache_path, left_id, right_id, *, context_lines=3,
             raise QuarantineReviewError("both files must be active TXT/EPUB house files")
         cache = content_map.connect_cache(cache_path, create=False)
         try:
+            library.attach_cache(cache)
             maps = _MapCache(cache)
-            entry = classify_pair(library, maps, left_id, right_id, set())
+            entry = classify_pair(library, maps, left_id, right_id, {"title"})
             left_map = maps.get(library.raw_sha(left_id))
             right_map = maps.get(library.raw_sha(right_id))
+            features = {side: content_map.load_features(cache, library.raw_sha(fid)) if library.raw_sha(fid) else None
+                        for side, fid in (("left", left_id), ("right", right_id))}
         finally:
             cache.close()
     finally:
@@ -497,11 +624,14 @@ def pair_packet(db_path, cache_path, left_id, right_id, *, context_lines=3,
         return result
     paths = {"left": library.files[left_id]["canonical_path"], "right": library.files[right_id]["canonical_path"]}
     if not all(p.lower().endswith(".txt") for p in paths.values()):
-        result["reading"]["skipped"] = "excerpts support TXT pairs only; use ai_review_tools.py"
+        # EPUB: the stored structure (metadata, spine titles and ranges, asset
+        # references and member checksums) without unpacking the books again.
+        result["reading"]["epub"] = {side: (f or {}).get("epub") for side, f in features.items()}
+        result["reading"]["skipped"] = "TXT excerpts only; EPUB structure above, text via ai_review_tools.py"
         return result
     text_maps, used = {}, 0
     for side, file_id in (("left", left_id), ("right", right_id)):
-        raw, encoding, text = _read_text(paths[side], None, max_file_bytes)
+        raw, encoding, text = _read_text(paths[side], library.files[file_id].get("fp_encoding"), max_file_bytes)
         if hashlib.sha256(raw).hexdigest() != library.raw_sha(file_id):
             raise QuarantineReviewError(f"{side} bytes changed since the fingerprint")
         text_maps[side] = _TextMap(text)
@@ -510,7 +640,10 @@ def pair_packet(db_path, cache_path, left_id, right_id, *, context_lines=3,
                                    "edges": _edge_excerpts(text_maps[side], edge_chars)}
     excerpts = []
     for side, source_map, target_map in (("left", left_map, right_map), ("right", right_map, left_map)):
-        gaps = content_map.compare_maps(source_map, target_map)["gaps"]
+        compared = content_map.compare_maps(source_map, target_map)
+        gaps = compared["gaps"]
+        if compared["gaps_truncated"]:
+            result["reading"].setdefault("gaps_truncated", {})[side] = compared["gap_count"]
         text = text_maps[side]
         for start, length in gaps:
             if used >= max_total_chars:
