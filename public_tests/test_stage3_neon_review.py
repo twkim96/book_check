@@ -163,6 +163,77 @@ def test_a_lightly_damaged_text_maps_the_way_its_fingerprint_read_it(tmp_path):
     assert features["damage"]["count"] == 1 and features["anchors"]
 
 
+def test_a_damaged_chapter_heading_is_stored_and_a_bad_map_does_not_stop_the_run(tmp_path, monkeypatch):
+    from test_content_map import _state_db
+
+    lines = [f"{n}화 제목\n" + _scene(f"회{n}", 20) for n in range(1, 40)]
+    raw = "".join(lines).encode("cp949")
+    raw = raw.replace("5화 제목".encode("cp949"), "5화 제목".encode("cp949") + b"\xc9", 1)
+    damaged = tmp_path / "damaged.txt"
+    damaged.write_bytes(raw)
+    other = tmp_path / "other.txt"
+    other.write_text(_scene("다른", 400), encoding="utf-8")
+    third = tmp_path / "third.txt"
+    third.write_text(_scene("셋째", 400), encoding="utf-8")
+    state = tmp_path / "state.sqlite3"
+    _state_db(state, [(damaged, None), (other, None), (third, None)])
+    real = content_map.store_map
+
+    def failing(conn, built):
+        if built.raw_sha256 == __import__("hashlib").sha256(third.read_bytes()).hexdigest():
+            raise ValueError("cannot serialize")
+        return real(conn, built)
+
+    monkeypatch.setattr(content_map, "store_map", failing)
+    stats = content_map.backfill(state, tmp_path / "maps.sqlite3")
+    assert stats["built"] == 2 and stats["failed"] == {"store_error": 1}, stats
+    conn = content_map.connect_cache(tmp_path / "maps.sqlite3", create=False)
+    try:
+        sha = __import__("hashlib").sha256(raw).hexdigest()
+        chapters = content_map.load_features(conn, sha)["chapters"]
+    finally:
+        conn.close()
+    assert any("\ufffd" in mark[3] for mark in chapters)
+
+
+def test_a_utf16_text_with_an_odd_trailing_byte_maps(tmp_path):
+    from text_preview import lossless_legacy_text_fingerprint
+
+    path = tmp_path / "odd.txt"
+    path.write_bytes(b"\xff\xfe" + _scene("유니", 400).encode("utf-16-le") + b"\x41")
+    legacy = lossless_legacy_text_fingerprint(path)
+    assert legacy and legacy["encoding"] == "utf-16-le"
+    built = content_map.build_txt_map(path, encoding="lossless:utf-16-le",
+                                      expected_raw_sha256=legacy["raw_sha256"],
+                                      expected_normalized_sha256=legacy["normalized_sha256"])
+    assert built.features["damage"]["count"] == 1
+
+
+def test_an_in_archive_dot_dot_href_maps_tolerantly_and_stays_strict_for_proof(tmp_path):
+    from mutation_io import inspect_epub_spine_text
+
+    path = tmp_path / "dotdot.epub"
+    container = (b"<?xml version='1.0'?><container xmlns='urn:oasis:names:tc:opendocument:xmlns:container'>"
+                 b"<rootfiles><rootfile full-path='OEBPS/content.opf' "
+                 b"media-type='application/oebps-package+xml'/></rootfiles></container>")
+    opf = ("<?xml version='1.0' encoding='utf-8'?><package version='2.0' unique-identifier='id' "
+           "xmlns='http://www.idpf.org/2007/opf' xmlns:dc='http://purl.org/dc/elements/1.1/'>"
+           "<metadata><dc:identifier id='id'>urn:x</dc:identifier></metadata><manifest>"
+           "<item id='a' href='Text/../a.xhtml' media-type='application/xhtml+xml'/>"
+           "<item id='x' href='../../outside.xhtml' media-type='application/xhtml+xml'/></manifest>"
+           "<spine><itemref idref='a'/></spine></package>").encode("utf-8")
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("META-INF/container.xml", container)
+        archive.writestr("OEBPS/content.opf", opf)
+        archive.writestr("OEBPS/a.xhtml", ("<html><body><p>" + "본문 문장이다. " * 300
+                                           + "</p></body></html>").encode("utf-8"))
+    with pytest.raises(RuntimeError, match="escapes"):
+        inspect_epub_spine_text(path)
+    epub = content_map.build_epub_map(path).features["epub"]
+    assert [item["href"] for item in epub["spine"]] == ["OEBPS/a.xhtml"]
+    assert sorted(p["resolved"] or "" for p in epub["problems"]) == ["", "OEBPS/a.xhtml"]
+
+
 def test_a_broken_epub_package_maps_with_its_problems_but_never_proves(tmp_path):
     from mutation_io import inspect_epub_spine_text
 

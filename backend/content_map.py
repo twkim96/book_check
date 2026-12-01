@@ -240,6 +240,7 @@ class _Batcher:
 
 MAX_DAMAGE_POSITIONS = 200
 _ESCAPED = re.compile("[\udc80-\udcff]")
+_ESCAPED_UTF16 = re.compile("[\udc00-\udcff]")
 
 
 def _txt_lines(path, encoding, chunker, *, lossless=False):
@@ -308,7 +309,9 @@ def _txt_lines(path, encoding, chunker, *, lossless=False):
                     anchors.append((norm_offset, raw_offset, line_no))
                     next_anchor = norm_offset + ANCHOR_EVERY_CHARS
                 if _is_chapter(token):
-                    chapters.append([norm_offset, raw_offset, line_no, text.strip()[:80]])
+                    title = text.strip()[:80]
+                    chapters.append([norm_offset, raw_offset, line_no,
+                                     _ESCAPED.sub("\ufffd", title) if lossless else title])
                 batch.add(token)
                 norm_offset += len(token)
             raw_offset += len(raw_line)
@@ -336,9 +339,10 @@ def _lossless_utf16(path, codec, chunker):
     if trailing:
         text += chr(0xDC00 + trailing[0])
     text = _WHITESPACE_RE.sub("", unicodedata.normalize("NFC", text).lstrip("\ufeff"))
-    damage = {"count": len(_ESCAPED.findall(text)),
-              "positions": [[m.start(), None] for m in _ESCAPED.finditer(text)][:MAX_DAMAGE_POSITIONS]}
-    chunker.feed(_ESCAPED.sub("\ufffd", text))
+    # The odd trailing byte is kept as U+DC00 + byte (any byte value).
+    damage = {"count": len(_ESCAPED_UTF16.findall(text)),
+              "positions": [[m.start(), None] for m in _ESCAPED_UTF16.finditer(text)][:MAX_DAMAGE_POSITIONS]}
+    chunker.feed(_ESCAPED_UTF16.sub("\ufffd", text))
     return result["raw_sha256"], len(raw), result["normalized_sha256"], damage
 
 
@@ -1067,7 +1071,15 @@ def backfill(state_db, cache_path, *, workers=1, limit=None, retry_failed=False,
                 task = outcome["task"]
                 if "map" in outcome:
                     built = outcome["map"]
-                    store_map(conn, built)
+                    try:
+                        store_map(conn, built)
+                    except (UnicodeEncodeError, ValueError) as exc:
+                        # One map that cannot be serialized is that file's
+                        # failure, not the end of the run (nothing was written).
+                        outcome = {"task": task, "error": "store_error",
+                                   "detail": f"{type(exc).__name__}: {exc}"[:300]}
+                if "map" in outcome:
+                    built = outcome["map"]
                     if (task.get("identity") and not task.get("raw_sha256")
                             and built.identity == task["identity"]):
                         conn.execute("INSERT OR REPLACE INTO file_identities(dev, ino, size, mtime_ns, "

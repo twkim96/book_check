@@ -1355,6 +1355,24 @@ def _epub_member_name(value):
     return "/".join(parts)
 
 
+def _tolerant_epub_href_member(opf_name, href):
+    """Content maps only: a ``..`` href that still resolves inside the archive.
+
+    Returns the normalized member name, or None for an external, empty or
+    escaping reference. Never used for duplicate proof or mutations.
+    """
+    import posixpath
+
+    split = urlsplit(str(href or ""))
+    if split.scheme or split.netloc or not split.path:
+        return None
+    decoded = unicodedata.normalize("NFC", unquote(split.path))
+    joined = posixpath.normpath(posixpath.join(posixpath.dirname(opf_name), decoded))
+    if joined in {"", ".", ".."} or joined.startswith(("../", "/")):
+        return None
+    return joined
+
+
 def _epub_href_member(opf_name, href):
     split = urlsplit(str(href or ""))
     if split.scheme or split.netloc or not split.path:
@@ -1545,8 +1563,19 @@ def inspect_epub_spine_text(
                         problems.append({"kind": "manifest_id", "id": item_id,
                                          "href": str(element.attrib.get("href") or "")})
                         continue
+                    href = element.attrib.get("href")
+                    try:
+                        member = _epub_href_member(opf_name, href)
+                    except RuntimeError:
+                        if not tolerant:
+                            raise
+                        member = _tolerant_epub_href_member(opf_name, href)
+                        problems.append({"kind": "manifest_href", "id": item_id, "href": str(href or ""),
+                                         "resolved": member})
+                        if member is None:
+                            continue
                     manifest[item_id] = (
-                        _epub_href_member(opf_name, element.attrib.get("href")),
+                        member,
                         str(element.attrib.get("media-type") or "").casefold(),
                     )
                 spine_ids = [
