@@ -240,23 +240,45 @@ def _ingest(library, roots, name, text):
     return row["file_id"]
 
 
+def _apply(library, roots, tmp_path, report, entries, name):
+    batch_id = stage3_cleanup.assess(library["state_db"], library["cache"],
+                                     _batch(tmp_path, report, entries, f"{name}.json"), **roots)["batch_id"]
+    plan = stage3_cleanup.build_plan(library["state_db"], batch_id, **roots)
+    plan_path = tmp_path / f"{name}_plan.json"
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    return batch_id, stage3_cleanup.apply(library["state_db"], plan_path, index_path=tmp_path / "index.json",
+                                          confirm_count=plan["action_count"],
+                                          confirm_plan_sha256=plan["plan_sha256"], **roots)
+
+
+def _map_file(library, key):
+    import content_map
+
+    cache = content_map.connect_cache(library["cache"])
+    content_map.store_map(cache, content_map.build_txt_map(library["paths"][key], encoding="utf-8"))
+    cache.commit()
+    cache.close()
+
+
 def test_finished_sweep_sets_watermarks_and_recall_reads_only_new_ingests(library, tmp_path):
-    ids = library["ids"]
     roots = _roots(library)
     with pytest.raises(QuarantineReviewError, match="full sweep"):
         stage3_sweep.sweep_report(library["state_db"], library["cache"], recall=True)
+    # Unmapped files and unjudged pairs remain: the batch finishes, the
+    # watermark does not move (review finding 6).
     report = stage3_sweep.sweep_report(library["state_db"], library["cache"])
-    halves = _pair(report, ids, "left_half", "right_half")
-    batch_id = stage3_cleanup.assess(library["state_db"], library["cache"],
-                                     _batch(tmp_path, report, [_verdict(halves, "merge_needed")]),
-                                     **roots)["batch_id"]
-    plan = stage3_cleanup.build_plan(library["state_db"], batch_id, **roots)
-    plan_path = tmp_path / "plan.json"
-    plan_path.write_text(json.dumps(plan), encoding="utf-8")
-    summary = stage3_cleanup.apply(library["state_db"], plan_path, index_path=tmp_path / "index.json",
-                                   confirm_count=plan["action_count"],
-                                   confirm_plan_sha256=plan["plan_sha256"], **roots)
-    assert summary["watermarks"] == ["full_sweep", "incremental_recall"]
+    _batch_id, summary = _apply(library, roots, tmp_path, report, [], "partial")
+    assert summary["status"] == "succeeded" and summary["watermarks"] == []
+    assert {"unjudged_pairs", "unmapped_files", "blocked_pairs"} <= set(summary["watermark_residue"])
+    with pytest.raises(QuarantineReviewError, match="full sweep"):
+        stage3_sweep.sweep_report(library["state_db"], library["cache"], recall=True)
+
+    _map_file(library, "unmapped")
+    report = stage3_sweep.sweep_report(library["state_db"], library["cache"])
+    judged = [_verdict(p, "human_needed") for p in report["pairs"]
+              if p["category"] in ("needs_ai", "auto_one_copy")]
+    batch_id, summary = _apply(library, roots, tmp_path, report, judged, "complete")
+    assert summary["watermarks"] == ["full_sweep", "incremental_recall"], summary["watermark_residue"]
     conn = decision_store.connect_state_db(library["state_db"])
     try:
         marks = {r["scope"]: dict(r) for r in conn.execute("SELECT * FROM recall_watermarks")}
@@ -273,3 +295,166 @@ def test_finished_sweep_sets_watermarks_and_recall_reads_only_new_ingests(librar
     assert recall["watermark"]["new_file_count"] == 1
     assert recall["pairs"] and all(new_id in (p["left_file_id"], p["right_file_id"]) for p in recall["pairs"])
     assert recall["quarantine_ops"] == []
+
+
+# ---- external review 2026-12-01
+
+def test_a_swapped_nested_plan_cannot_ride_on_the_outer_approval(library, tmp_path):
+    ids = library["ids"]
+    roots = _roots(library)
+    report = stage3_sweep.sweep_report(library["state_db"], library["cache"])
+    longer = _pair(report, ids, "orig", "longer")
+    batch_id = stage3_cleanup.assess(library["state_db"], library["cache"],
+                                     _batch(tmp_path, report, [_verdict(longer, "human_needed")]),
+                                     **roots)["batch_id"]
+    plan = stage3_cleanup.build_plan(library["state_db"], batch_id, **roots)
+    forged = json.loads(json.dumps(plan))
+    forged["operations"]["purge"] = [{"operation_id": 1, "discard_file_id": "x"}]   # stated SHA kept
+    path = tmp_path / "forged.json"
+    path.write_text(json.dumps(forged), encoding="utf-8")
+    with pytest.raises(QuarantineReviewError, match="plan SHA"):
+        stage3_cleanup.apply(library["state_db"], path, index_path=tmp_path / "i.json",
+                             confirm_count=plan["action_count"], confirm_plan_sha256=plan["plan_sha256"], **roots)
+    forged = json.loads(json.dumps(plan))
+    forged["operations"]["batch_id"] = "quarantine_cleanup-other"
+    path.write_text(json.dumps(forged), encoding="utf-8")
+    with pytest.raises(QuarantineReviewError, match="another batch"):
+        stage3_cleanup.apply(library["state_db"], path, index_path=tmp_path / "i.json",
+                             confirm_count=plan["action_count"], confirm_plan_sha256=plan["plan_sha256"], **roots)
+
+
+def test_a_relation_recorded_after_the_final_check_stops_the_quarantine(library, tmp_path, monkeypatch):
+    import library_management
+
+    ids = library["ids"]
+    roots = _roots(library)
+    report = stage3_sweep.sweep_report(library["state_db"], library["cache"])
+    longer = _pair(report, ids, "orig", "longer")
+    batch_id = stage3_cleanup.assess(library["state_db"], library["cache"],
+                                     _batch(tmp_path, report, [_verdict(longer, "one_copy_ok", ids["longer"])]),
+                                     **roots)["batch_id"]
+    plan = stage3_cleanup.build_plan(library["state_db"], batch_id, **roots)
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(plan), encoding="utf-8")
+    original = stage3_cleanup.build_plan
+
+    def plan_then_person_decides(*args, **kwargs):
+        result = original(*args, **kwargs)
+        preview = library_management.relationship_preview(
+            library["state_db"], left_file_id=ids["orig"], right_file_id=ids["longer"], verdict="distinct_work")
+        library_management.apply_relationship(
+            library["state_db"], left_file_id=ids["orig"], right_file_id=ids["longer"], verdict="distinct_work",
+            variant_kind="other", note="", confirm_count=2, confirm_plan_sha256=preview["plan_sha256"], **roots)
+        return result
+
+    monkeypatch.setattr(stage3_cleanup, "build_plan", plan_then_person_decides)
+    summary = stage3_cleanup.apply(library["state_db"], path, index_path=tmp_path / "i.json",
+                                   confirm_count=plan["action_count"], confirm_plan_sha256=plan["plan_sha256"], **roots)
+    assert summary["status"] == "failed" and "relation" in summary["error"]
+    assert library["paths"]["orig"].exists()
+
+
+def test_identical_short_copies_are_proved_by_their_hashes(library, tmp_path):
+    import content_map
+    from test_stage3_sweep import _register
+
+    roots = _roots(library)
+    body = "".join(f"짧은 외전의 {n}번째 문장이다.\n" for n in range(150))
+    paths = [library["house"] / "외전 한 편.txt", library["house"] / "다른 이름의 외전.txt"]
+    for path in paths:
+        path.write_text(body, encoding="utf-8")
+    conn = decision_store.connect_state_db(library["state_db"])
+    try:
+        short_ids = [_register(conn, path) for path in paths]
+    finally:
+        conn.close()
+    cache = content_map.connect_cache(library["cache"])
+    content_map.store_map(cache, content_map.build_txt_map(paths[0], encoding="utf-8"))
+    cache.commit()
+    cache.close()
+    report = stage3_sweep.sweep_report(library["state_db"], library["cache"])
+    pair = [p for p in report["pairs"] if {p["left_file_id"], p["right_file_id"]} == set(short_ids)][0]
+    assert pair["category"] == "auto_one_copy"
+    batch_id = stage3_cleanup.assess(library["state_db"], library["cache"], _batch(tmp_path, report, []),
+                                     **roots)["batch_id"]
+    plan = stage3_cleanup.build_plan(library["state_db"], batch_id, **roots)
+    assert any(e["discard_file_id"] in short_ids for e in plan["quarantine"])
+    assert not any(set(short_ids) <= {b["left_file_id"], b["right_file_id"]} for b in plan["blocked"])
+
+
+def test_relation_correction_that_the_executor_would_refuse_is_blocked_in_the_plan(library, tmp_path):
+    from test_stage3_sweep import _decide
+
+    ids = library["ids"]
+    roots = _roots(library)
+    conn = decision_store.connect_state_db(library["state_db"])
+    try:
+        _decide(conn, ids, "left_half", "right_half", "distinct_work")
+        last = _decide(conn, ids, "left_half", "orig", "distinct_work")
+        with decision_store.transaction(conn):
+            conn.execute("UPDATE settings SET value = ? WHERE key = ?",
+                         (json.dumps({"decision_id": last, "operation_id": 0}), quarantine_pipeline.CUTOFF_SETTING))
+    finally:
+        conn.close()
+    report = stage3_sweep.sweep_report(library["state_db"], library["cache"])
+    halves = _pair(report, ids, "left_half", "right_half")
+    batch_id = stage3_cleanup.assess(library["state_db"], library["cache"],
+                                     _batch(tmp_path, report, [_verdict(halves, "both_preserve_variant")]),
+                                     **roots)["batch_id"]
+    plan = stage3_cleanup.build_plan(library["state_db"], batch_id, **roots)
+    assert not plan["relation"]
+    assert any("preview:correction_not_isolated" in b["reasons"] for b in plan["blocked"])
+
+
+def test_failed_index_refresh_is_needs_review_and_holds_the_watermark(library, tmp_path, monkeypatch):
+    import library_review
+
+    ids = library["ids"]
+    roots = _roots(library)
+    _map_file(library, "unmapped")
+    report = stage3_sweep.sweep_report(library["state_db"], library["cache"])
+    judged = [_verdict(p, "one_copy_ok", ids["longer"]) if {p["left_file_id"], p["right_file_id"]} ==
+              {ids["orig"], ids["longer"]} else _verdict(p, "human_needed")
+              for p in report["pairs"] if p["category"] in ("needs_ai", "auto_one_copy")]
+
+    def disk_full(**_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(library_review, "_refresh_review_index", disk_full)
+    _batch_id, summary = _apply(library, roots, tmp_path, report, judged, "indexfail")
+    assert summary["status"] == "needs_review" and "index_refresh_failed" in summary["problems"]
+    assert summary["watermarks"] == []
+
+
+def test_outer_quarantine_never_removes_the_keep_of_a_nested_operation(library, tmp_path):
+    import library_management
+
+    ids = library["ids"]
+    roots = _roots(library)
+    preview = library_management.quarantine_preview(
+        library["state_db"], temp_dir=roots["temp_dir"], source_file_id=ids["other_volume"], keep_file_id=ids["orig"])
+    library_management.apply_quarantine(
+        library["state_db"], index_path=tmp_path / "index.json", source_file_id=ids["other_volume"],
+        keep_file_id=ids["orig"], confirm_count=1, confirm_plan_sha256=preview["plan_sha256"], **roots)
+    conn = decision_store.connect_state_db(library["state_db"])
+    try:
+        op_id = conn.execute("SELECT operation_id FROM operations WHERE action = 'user_quarantine'").fetchone()[0]
+        with decision_store.transaction(conn):
+            quarantine_pipeline.transition_item(conn, op_id, "pending_ai", reason="test", actor="system")
+            quarantine_pipeline.transition_item(conn, op_id, "cleared",
+                                                reason="backfill:user_approved_discard_folder", actor="migration")
+    finally:
+        conn.close()
+    report = stage3_sweep.sweep_report(library["state_db"], library["cache"])
+    inv = [op for op in report["quarantine_ops"] if op["operation_id"] == op_id][0]["inventory"]
+    longer = _pair(report, ids, "orig", "longer")
+    entries = [_verdict(longer, "one_copy_ok", ids["longer"]),
+               {"operation_id": op_id, "verdict": "one_copy_ok", "reason": "read",
+                "keep_file_id": inv["current_keep_file_id"], "discard_raw_sha256": inv["discard_raw_sha256"],
+                "keep_raw_sha256": inv["current_keep_raw_sha256"]}]
+    batch_id = stage3_cleanup.assess(library["state_db"], library["cache"], _batch(tmp_path, report, entries),
+                                     **roots)["batch_id"]
+    plan = stage3_cleanup.build_plan(library["state_db"], batch_id, **roots)
+    assert [e["operation_id"] for e in plan["operations"]["purge"]] == [op_id]
+    assert ids["orig"] not in {e["discard_file_id"] for e in plan["quarantine"]}
+    assert any("keep_of_planned_operation" in b["reasons"] for b in plan["blocked"])

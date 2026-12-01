@@ -139,6 +139,16 @@ def assess(state_db, cache_path, batch_path, *, house_dir, temp_dir, backup_dir=
                         "sweep_counts": report["counts"], "coverage": report["coverage"],
                         "auto_pairs": auto_pairs, "source": source,
                         "watermark": report["watermark"],
+                        # What this sweep found but did not finish: while any
+                        # remains, the watermark is not advanced (apply).
+                        "residue": {
+                            "unjudged_pairs": sum(1 for p in report["pairs"] if p["category"] == "needs_ai"
+                                                  and (p["left_file_id"], p["right_file_id"]) not in judged),
+                            "blocked_pairs": report["counts"].get("blocked", 0),
+                            "unmapped_files": report["coverage"].get("unmapped_files", 0),
+                            "title_group_overflow": report["coverage"].get("title_group_overflow", 0),
+                            "unjudged_quarantine_ops": len(deferred - {e["operation_id"] for e in op_entries}),
+                        },
                     },
                     db_identity={"schema": decision_store.SCHEMA_VERSION, "path": str(state_db.resolve())},
                 )
@@ -208,6 +218,7 @@ def _file_rows(conn, file_ids):
     for file_id in file_ids:
         row = conn.execute(
             "SELECT f.*, fp.raw_sha256 AS fp_raw_sha256, fp.encoding AS fp_encoding, "
+            "fp.normalized_sha256 AS fp_normalized_sha256, "
             "EXISTS (SELECT 1 FROM representatives r WHERE r.file_id = f.file_id) AS representative "
             "FROM files f LEFT JOIN fingerprints fp ON fp.fingerprint_id = f.current_fingerprint_id "
             "WHERE f.file_id = ?", (file_id,)).fetchone()
@@ -242,6 +253,19 @@ def _auto_proof(left_row, right_row):
     from run_house_cleanup_once import _better_house_entry, _entry
     from text_preview import NormalizationDeferred, TextAnalysisError, read_normalized_line_sequence
 
+    # Same raw bytes or the same normalized body (both re-hashed by the plan):
+    # identity holds at any length, without the fuzzy ordered-body rule.
+    same_raw = left_row["fp_raw_sha256"] == right_row["fp_raw_sha256"]
+    same_text = bool(left_row["fp_normalized_sha256"]) and \
+        left_row["fp_normalized_sha256"] == right_row["fp_normalized_sha256"]
+    if same_raw or same_text:
+        better = _better_house_entry(_entry(left_row), _entry(right_row))
+        keep, discard = (left_row, right_row) if better["file_id"] == left_row["file_id"] else (right_row, left_row)
+        summary = quarantine_review.summarize_evidence(
+            {"left_normalized_sha256": discard["fp_normalized_sha256"] or discard["fp_raw_sha256"],
+             "right_normalized_sha256": keep["fp_normalized_sha256"] or keep["fp_raw_sha256"]},
+            discard_side="left", source="computed_copy_selection")
+        return (keep, discard, summary), None
     try:
         left = read_normalized_line_sequence(left_row["canonical_path"], left_row["fp_encoding"] or "utf-8")
         right = read_normalized_line_sequence(right_row["canonical_path"], right_row["fp_encoding"] or "utf-8")
@@ -267,6 +291,33 @@ def _auto_proof(left_row, right_row):
     return (keep, discard, summary), None
 
 
+def _still_safe(state_db, entry, plan):
+    """Inside the managed lock, right before one step: the sweep's own rules.
+
+    The managed preview does not know about sweep vetoes; a person may have
+    recorded a relation or protected a file after the plan was approved.
+    """
+    conn = quarantine_review.open_readonly(state_db)
+    try:
+        human = _human_pairs(conn, quarantine_pipeline.pipeline_cutoff(conn))
+        if _pair_key(entry["left_file_id"], entry["right_file_id"]) in human:
+            raise QuarantineReviewError("a person recorded a relation for this pair after the plan")
+        if "discard_file_id" not in entry:
+            return
+        row = _file_rows(conn, [entry["discard_file_id"]])[entry["discard_file_id"]]
+        if row is None or not row["active"] or row["fp_raw_sha256"] != entry["discard_raw_sha256"]:
+            raise QuarantineReviewError("the copy to quarantine changed after the plan")
+        if row["protected"] or row["representative"] or row["variant_id"] is not None \
+                or row["assignment_state"] == "managed":
+            raise QuarantineReviewError("the copy to quarantine became protected or managed after the plan")
+        group = sorted({e["discard_file_id"] for e in plan["quarantine"]
+                        if e["keep_file_id"] == entry["keep_file_id"]} | {entry["keep_file_id"]})
+        if any(_pair_key(a, b) in human for i, a in enumerate(group) for b in group[i + 1:]):
+            raise QuarantineReviewError("a person separated copies that this plan merges into one keep")
+    finally:
+        conn.close()
+
+
 def _relation_note(batch_id):
     # Part of the relation preview SHA: plan and apply must pass the same text.
     return f"stage3 sweep {batch_id}"
@@ -283,10 +334,24 @@ def _human_pairs(conn, cutoff):
 
 
 def _actionable_sha(plan):
+    """Approval SHA over everything that will run, nested stage-2 lists included.
+
+    The nested plan is hashed from its own entries (never its stated SHA
+    string), so editing it changes this value.
+    """
+    operations = plan["operations"]
     return quarantine_pipeline.canonical_sha256({
+        "batch_id": plan["batch_id"],
         "quarantine": plan["quarantine"], "relation": plan["relation"],
-        "operations_plan_sha256": plan["operations"]["plan_sha256"],
+        "operations_batch_id": operations.get("batch_id"),
+        "operations_kind": operations.get("kind"),
+        "operations_actions": quarantine_cleanup._actionable_sha(operations),
     })
+
+
+def _action_count(plan):
+    return (len(plan["quarantine"]) + len(plan["relation"])
+            + quarantine_cleanup._action_count(plan["operations"]))
 
 
 def build_plan(state_db, batch_id, *, house_dir, temp_dir):
@@ -427,9 +492,20 @@ def build_plan(state_db, batch_id, *, house_dir, temp_dir):
 
     # Deferred quarantine operations judged in this batch: the stage-2 plan.
     plan["operations"] = quarantine_cleanup.build_plan(state_db, batch_id, house_dir=house_dir)
+    nested_keeps = {entry.get(key) for name in quarantine_cleanup._ACTION_KEYS
+                    for entry in plan["operations"].get(name) or ()
+                    for key in ("keep_file_id", "adopted_file_id") if entry.get(key)}
+    kept = []
+    for entry in plan["quarantine"]:
+        if entry["discard_file_id"] in nested_keeps:
+            block({k: v for k, v in entry.items() if k not in ("evidence", "preview_sha256")},
+                  "keep_of_planned_operation")
+        else:
+            kept.append(entry)
+    plan["quarantine"] = kept
     plan["counts"] = {key: len(plan[key]) for key in ("quarantine", "relation", "already", "hold", "human", "blocked")}
-    plan["counts"]["operations"] = plan["operations"]["action_count"]
-    plan["action_count"] = len(plan["quarantine"]) + len(plan["relation"]) + plan["operations"]["action_count"]
+    plan["counts"]["operations"] = quarantine_cleanup._action_count(plan["operations"])
+    plan["action_count"] = _action_count(plan)
     plan["quarantine_bytes"] = sum(e.get("size") or 0 for e in plan["quarantine"])
     plan["plan_sha256"] = _actionable_sha(plan)
     plan["confirm"] = f"--confirm-count {plan['action_count']} --confirm-plan-sha256 {plan['plan_sha256']}"
@@ -447,9 +523,13 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
     submitted = quarantine_cleanup._load_json(plan_path)
     if submitted.get("kind") != "stage3_sweep_plan":
         raise QuarantineReviewError("plan kind must be 'stage3_sweep_plan'")
+    operations = submitted.get("operations") or {}
+    if (operations.get("kind") != "quarantine_cleanup_plan"
+            or operations.get("batch_id") != submitted.get("batch_id")):
+        raise QuarantineReviewError("the nested stage-2 plan belongs to another batch")
     if _actionable_sha(submitted) != submitted.get("plan_sha256"):
         raise QuarantineReviewError("plan file content does not match its plan SHA")
-    if confirm_count != submitted["action_count"] or confirm_plan_sha256 != submitted["plan_sha256"]:
+    if confirm_count != _action_count(submitted) or confirm_plan_sha256 != submitted["plan_sha256"]:
         raise QuarantineReviewError("confirmation count or plan SHA does not match the plan")
     current = build_plan(state_db, submitted["batch_id"], house_dir=house_dir, temp_dir=temp_dir)
     if current["plan_sha256"] != submitted["plan_sha256"]:
@@ -457,6 +537,7 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
     batch_id = submitted["batch_id"]
     done = {"relations": [], "quarantined": []}
     error = None
+    problems = []
     approval = {"batch_id": batch_id, "cleanup_plan_sha256": submitted["plan_sha256"]}
     try:
         for entry in submitted["relation"]:
@@ -467,6 +548,7 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
                 verdict=entry["relation"], variant_kind="other", note=_relation_note(batch_id),
                 confirm_count=2, confirm_plan_sha256=entry["preview_sha256"],
                 approval={**approval, "assessment_id": entry["assessment_id"]},
+                revalidate=lambda _plan, entry=entry: _still_safe(state_db, entry, submitted),
             )
             done["relations"].append({"pair": [entry["left_file_id"], entry["right_file_id"]],
                                       "decision_id": result["decision_id"]})
@@ -487,9 +569,12 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
                             "assessment_id": entry["assessment_id"]},
                 quarantine_evidence=entry.get("evidence"),
                 refresh_index=False,
+                revalidate=lambda _plan, entry=entry: _still_safe(state_db, entry, submitted),
             )
             done["quarantined"].append({"discard_file_id": entry["discard_file_id"],
                                         "operation_id": result.get("operation_id"), "run_id": result["run_id"]})
+            if result.get("_job_state") == "needs_review":
+                problems.append(f"quarantine:{result.get('_job_message')}")
             if progress:
                 progress("quarantine", len(done["quarantined"]))
         operations_done, error = quarantine_cleanup.execute_plan(
@@ -505,14 +590,29 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
                                           index_path=index_path, temp_dir=temp_dir)
         except Exception as exc:
             index = {"index_updated": False, "warning": f"index refresh failed: {exc}"}
+        if not index.get("index_updated", True) or index.get("house_index_synced") is False:
+            problems.append("index_refresh_failed")
+    conn = decision_store.connect_state_db_readonly(state_db)
+    try:
+        doctor = decision_store.doctor_issues(conn)
+    finally:
+        conn.close()
+    if doctor:
+        problems.append(f"doctor:{doctor[0]['kind']}")
+    status = "failed" if error else ("needs_review" if problems else "succeeded")
     summary = {
-        "kind": "stage3_sweep_result", "batch_id": batch_id, "status": "failed" if error else "succeeded",
+        "kind": "stage3_sweep_result", "batch_id": batch_id, "status": status, "problems": problems,
         "error": error, "plan_sha256": submitted["plan_sha256"], "planned": submitted["counts"],
         "done": {"relations": len(done["relations"]), "quarantined": len(done["quarantined"]),
                  **{f"operations_{k}": len(v) for k, v in (done.get("operations") or {}).items()}},
         "details": done, "index": index,
         "hold_count": len(submitted["hold"]), "human_count": len(submitted["human"]),
         "blocked_count": len(submitted["blocked"]),
+        # Automatic pairs whose ordered-body proof failed go to the AI next time.
+        "auto_proof_failed": [
+            [b["left_file_id"], b["right_file_id"], b["left_raw_sha256"], b["right_raw_sha256"]]
+            for b in submitted["blocked"] if b.get("basis") == "auto_one_copy"
+            and {"ordered_body_proof_failed", "proof_unavailable"} & set(b["reasons"])],
     }
     if error is None:
         conn = decision_store.connect_state_db(state_db)
@@ -520,18 +620,26 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
             scope = json.loads(conn.execute("SELECT scope_json FROM review_batches WHERE batch_id = ?",
                                             (batch_id,)).fetchone()[0] or "{}")
             mark = scope.get("watermark") or {}
-            with decision_store.transaction(conn):
-                quarantine_pipeline.finish_batch(conn, batch_id, result=summary)
-                # A finished full sweep covers every ingest up to its inventory;
-                # incremental recall then starts from there.
+            # The watermark says detection is complete up to an ingest. Hold
+            # it while anything found by this sweep is still unread, unmapped,
+            # unjudged or blocked: the next run must see those again.
+            residue = {k: v for k, v in dict(scope.get("residue") or {},
+                                             plan_blocked=len(submitted["blocked"]),
+                                             post_check_problems=len(problems)).items() if v}
+            summary["watermark_residue"] = residue
+            scopes = []
+            if mark.get("detection_policy_id") and not residue:
                 scopes = ["incremental_recall"] if scope.get("source") == "recall" else [
                     "full_sweep", "incremental_recall"]
-                if mark.get("detection_policy_id"):
-                    for name in scopes:
-                        quarantine_pipeline.advance_watermark(
-                            conn, name, detection_policy_version=mark["detection_policy_id"],
-                            batch_id=batch_id, covered_ingest_operation_id=mark.get("covered_ingest_operation_id"))
-            summary["watermarks"] = scopes if mark.get("detection_policy_id") else []
+            with decision_store.transaction(conn):
+                quarantine_pipeline.finish_batch(conn, batch_id, result=summary)
+                # A complete full sweep covers every ingest up to its inventory;
+                # incremental recall then starts from there.
+                for name in scopes:
+                    quarantine_pipeline.advance_watermark(
+                        conn, name, detection_policy_version=mark["detection_policy_id"],
+                        batch_id=batch_id, covered_ingest_operation_id=mark.get("covered_ingest_operation_id"))
+            summary["watermarks"] = scopes
         finally:
             conn.close()
     return summary

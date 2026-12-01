@@ -35,6 +35,7 @@ from quarantine_review import (
     build_items,
     open_readonly,
 )
+from text_preview import ORDERED_BODY_MIN_SOURCE_CHARS
 from volume_policy import coordinates_compatible
 
 TOOL_VERSION = "stage3-sweep-1"
@@ -92,6 +93,15 @@ class _Library:
             if row["left_file_id"] in self.files and row["right_file_id"] in self.files:
                 pair = _canonical_pair(row["left_file_id"], row["right_file_id"])
                 self.decisions.setdefault(pair, []).append(dict(row))
+        # Automatic pairs whose ordered-body proof failed at a plan: the same
+        # bytes go to the AI instead of looping through auto_one_copy.
+        self.auto_proof_failed = set()
+        for (result,) in conn.execute(
+            "SELECT result_json FROM review_batches WHERE kind = 'periodic_sweep' AND result_json IS NOT NULL"
+        ):
+            for entry in (_json(result).get("auto_proof_failed") or ()):
+                if isinstance(entry, list) and len(entry) == 4:
+                    self.auto_proof_failed.add(tuple(entry))
         self.assessments = {}
         for row in conn.execute(
             "SELECT * FROM ai_assessments WHERE subject_kind = 'file_pair' AND legacy_route IS NULL "
@@ -129,15 +139,23 @@ def _content_pairs(library, cache_conn, only_files=None):
     for file_id, row in library.files.items():
         if row["fp_raw_sha256"]:
             by_sha.setdefault(row["fp_raw_sha256"], []).append(file_id)
+    # Document frequency counts the active library only (decision: a cache
+    # that keeps retired copies must not hide current pairs).
     map_sha = {r[0]: r[1] for r in cache_conn.execute(
-        "SELECT map_id, raw_sha256 FROM maps WHERE map_version = ?", (content_map.MAP_VERSION,))}
-    map_ids = None
+        "SELECT map_id, raw_sha256 FROM maps WHERE map_version = ?", (content_map.MAP_VERSION,))
+        if r[1] in by_sha}
+    delta = None
     if only_files is not None:
         wanted = {library.files[f]["fp_raw_sha256"] for f in only_files if library.files[f]["fp_raw_sha256"]}
-        map_ids = {map_id for map_id, sha in map_sha.items() if sha in wanted}
-    found, stats = content_map.recall_pairs(cache_conn, map_ids=map_ids)
+        delta = {map_id for map_id, sha in map_sha.items() if sha in wanted}
+    found, stats = content_map.recall_pairs(cache_conn, active_map_ids=set(map_sha), delta_map_ids=delta)
+    # Same normalized body, whatever its length or format.
+    equal = content_map.normalized_equal_pairs(cache_conn, map_sha)
+    if delta is not None:
+        equal = {pair for pair in equal if pair[0] in delta or pair[1] in delta}
+    stats["normalized_equal_pairs"] = len(equal)
     pairs = set()
-    for (left_map, right_map), _count in found:
+    for (left_map, right_map), _count in list(found) + [(pair, None) for pair in equal]:
         for left in by_sha.get(map_sha.get(left_map), ()):
             for right in by_sha.get(map_sha.get(right_map), ()):
                 if left != right:
@@ -275,12 +293,21 @@ def classify_pair(library, maps, left, right, sources):
     guards = _guards(library, left, right)
     same_body = comparison["normalized_equal"] or (
         forward["coverage_ppm"] >= HIGH_COVERAGE_PPM and reverse["coverage_ppm"] >= HIGH_COVERAGE_PPM)
-    # Automatic handling re-proves the pair with the TXT ordered-body rule at
-    # plan time; an EPUB pair (reading assets, spine) is always read by the AI.
-    if same_body and not guards and not comparison["complementary"] and a["ext"] == ".txt":
+    # Automatic handling re-proves the pair at plan time: identical normalized
+    # text at any length, otherwise the TXT ordered-body rule, which needs a
+    # long enough body. An EPUB pair (reading assets, spine) is read by the AI.
+    provable = comparison["normalized_equal"] or (
+        min(forward["source_chars"], reverse["source_chars"]) >= ORDERED_BODY_MIN_SOURCE_CHARS)
+    proof_failed = (left, right, a["fp_raw_sha256"], b["fp_raw_sha256"]) in library.auto_proof_failed
+    if (same_body and provable and not proof_failed and not guards
+            and not comparison["complementary"] and a["ext"] == ".txt"):
         entry["category"] = "auto_one_copy"
         return entry
     reasons = list(guards)
+    if same_body and not provable:
+        reasons.append("short_body")
+    if proof_failed:
+        reasons.append("auto_proof_failed")
     if a["ext"] == ".epub":
         reasons.append("epub")
     if comparison["complementary"]:
@@ -370,8 +397,9 @@ def sweep_report(db_path, cache_path, *, max_title_group=MAX_TITLE_GROUP, hash_q
                     sources.setdefault(pair, set()).add(name)
             pairs = [classify_pair(library, maps, left, right, found)
                      for (left, right), found in sorted(sources.items())]
-            mapped = sum(1 for row in library.files.values()
-                         if maps.get(row["fp_raw_sha256"]) is not None)
+            have = {r[0] for r in cache.execute(
+                "SELECT raw_sha256 FROM maps WHERE map_version = ?", (content_map.MAP_VERSION,))}
+            mapped = sum(1 for row in library.files.values() if row["fp_raw_sha256"] in have)
         finally:
             cache.close()
         _, items = (None, []) if recall else build_items(conn, hash_files=hash_quarantine)

@@ -45,7 +45,6 @@ from quarantine_review import QuarantineReviewError
 TOOL_VERSION = "merge-candidates-1"
 MIN_INSERT_CHARS = 500          # normalized characters per insertion
 PROBE_CHARS = 100
-MAX_UNCOVERED_CHARS = 2_000     # a donor is "covered" when no larger gap remains
 QUARANTINE_SUBDIR = "merged_originals"
 STAGING_DIR = ".merge_staging"
 _WS = re.compile(r"\s+")
@@ -138,23 +137,35 @@ def _validate_manifest(manifest):
             raise QuarantineReviewError("each insertion needs a reason")
 
 
-def _assessment_problems(conn, manifest):
-    """Every base/donor pair needs a merge_needed verdict on the same bytes."""
+def _assessment_problems(conn, manifest, assessment_ids=None):
+    """Every base/donor pair's latest verdict must be merge_needed on these bytes.
+
+    Only the most recent non-legacy opinion on the pair counts, under the
+    current judgment policy major: an older merge_needed that a later read
+    replaced (or a verdict from an older policy) never authorizes a merge.
+    ``assessment_ids`` collects the verdicts used, for the plan to pin.
+    """
+    import policy_manifest
+
+    major = policy_manifest.judgment_major(policy_manifest.SWEEP_JUDGMENT_VERSION)
     base = manifest["base"]
     problems = []
-    for donor in {(e["donor"]["file_id"], e["donor"]["raw_sha256"]) for e in manifest["insertions"]}:
+    for donor in sorted({(e["donor"]["file_id"], e["donor"]["raw_sha256"]) for e in manifest["insertions"]}):
         expected = {base["file_id"]: base["raw_sha256"], donor[0]: donor[1]}
-        found = False
-        for row in conn.execute(
-            "SELECT left_file_id, right_file_id, left_raw_sha256, right_raw_sha256 FROM ai_assessments "
-            "WHERE verdict = 'merge_needed' AND ((left_file_id = ? AND right_file_id = ?) "
-            "OR (left_file_id = ? AND right_file_id = ?))",
+        row = conn.execute(
+            "SELECT * FROM ai_assessments WHERE legacy_route IS NULL AND verdict != 'legacy_route' "
+            "AND ((left_file_id = ? AND right_file_id = ?) OR (left_file_id = ? AND right_file_id = ?)) "
+            "ORDER BY assessment_id DESC LIMIT 1",
             (base["file_id"], donor[0], donor[0], base["file_id"]),
-        ):
-            if {row["left_file_id"]: row["left_raw_sha256"], row["right_file_id"]: row["right_raw_sha256"]} == expected:
-                found = True
-        if not found:
-            problems.append(f"no_merge_needed_verdict:{donor[0]}")
+        ).fetchone()
+        if row is None or row["verdict"] != "merge_needed":
+            problems.append(f"latest_verdict_not_merge_needed:{donor[0]}")
+        elif {row["left_file_id"]: row["left_raw_sha256"], row["right_file_id"]: row["right_raw_sha256"]} != expected:
+            problems.append(f"merge_verdict_on_other_bytes:{donor[0]}")
+        elif policy_manifest.judgment_major(row["policy_version"]) != major:
+            problems.append(f"merge_verdict_from_old_policy:{donor[0]}")
+        elif assessment_ids is not None:
+            assessment_ids.append(row["assessment_id"])
     return problems
 
 
@@ -170,6 +181,12 @@ def _compose(conn, manifest):
         elif donors[donor["file_id"]][0]["fp_raw_sha256"] != donor["raw_sha256"]:
             raise QuarantineReviewError(f"{donor['file_id']}: donor SHA differs between insertions")
     base_normalized = _normalized(base_text)
+    # What the candidate already holds: the base plus earlier insertions, so
+    # the same passage taken from two donors is refused as a repeat.
+    seen_normalized = [base_normalized]
+    if any(e["insert_at"] == len(base_text) for e in manifest["insertions"]) and base_text \
+            and not base_text.endswith("\n"):
+        raise QuarantineReviewError("cannot append after a base that does not end with a newline")
     parts, segments, checks = [], [], []
     cursor = out = 0
     used_spans = {}
@@ -206,11 +223,17 @@ def _compose(conn, manifest):
                              "text_sha256": _sha(span.encode("utf-8"))})
             out += len(span)
         added = "".join(inserted)
-        absent, probes = _probe_absence(added, base_normalized)
+        if at < len(base_text) and not added.endswith("\n"):
+            # A donor span ending at a file end without a newline would glue
+            # its last line to the next base line.
+            raise QuarantineReviewError(f"insertion {index}: ends without a newline before more base text")
+        absent, probes = _probe_absence(added, "\n".join(seen_normalized))
         if len(_normalized(added)) < MIN_INSERT_CHARS:
             raise QuarantineReviewError(f"insertion {index}: shorter than {MIN_INSERT_CHARS} normalized chars")
         if absent < 0.5:
-            raise QuarantineReviewError(f"insertion {index}: most of it is already in the base (repeat risk)")
+            raise QuarantineReviewError(
+                f"insertion {index}: most of it is already in the base or an earlier insertion (repeat risk)")
+        seen_normalized.append(_normalized(added))
         checks.append({"insertion": index, "normalized_chars": len(_normalized(added)),
                        "probe_count": probes, "probe_absent_share": round(absent, 3),
                        "appends_after_base_end": at == len(base_text), "reason": entry["reason"]})
@@ -229,15 +252,31 @@ def _compose(conn, manifest):
 
 
 def _coverage(source_path, encoding, candidate_path):
-    """Ordered coverage of one original by the candidate (line proof)."""
-    from text_preview import ordered_body_coverage, read_normalized_line_sequence
+    """Is every non-empty line of the original in the candidate, in order?
+
+    A disposal needs the whole original preserved, so this is exact
+    containment (each normalized line matched to a later candidate line),
+    not a similarity score: one unexplained line keeps the original.
+    """
+    from text_preview import read_normalized_line_sequence
 
     source = read_normalized_line_sequence(source_path, encoding or "utf-8")
     target = read_normalized_line_sequence(candidate_path, "utf-8")
-    proof = ordered_body_coverage(source, target)
-    return {"coverage_ppm": proof.coverage_ppm, "max_unmatched_chars": proof.max_unmatched_chars,
-            "source_chars": proof.source_chars,
-            "covered": proof.max_unmatched_chars <= MAX_UNCOVERED_CHARS and proof.coverage_ppm >= 990_000}
+    cursor, missing_lines, missing_chars, first_missing = 0, 0, 0, None
+    lines = target.lines
+    for index, line in enumerate(source.lines):
+        probe = cursor
+        while probe < len(lines) and lines[probe] != line:
+            probe += 1
+        if probe == len(lines):     # not in the rest of the candidate: missing
+            missing_lines += 1
+            missing_chars += len(line)
+            first_missing = index if first_missing is None else first_missing
+            continue
+        cursor = probe + 1
+    return {"source_lines": len(source.lines), "source_chars": source.total_chars,
+            "missing_lines": missing_lines, "missing_chars": missing_chars,
+            "first_missing_line_index": first_missing, "covered": missing_lines == 0}
 
 
 def _write_new(path, data: bytes):
@@ -266,9 +305,15 @@ def build(state_db, manifest_path, output_dir):
     _write_new(candidate_path, data)
     coverage = {file_id: _coverage(row["canonical_path"], encoding, candidate_path)
                 for file_id, (row, _text, encoding) in sources.items()}
+    base_path = Path(sources[manifest["base"]["file_id"]][0]["canonical_path"])
     report = {
         "kind": "merge_build", "tool_version": TOOL_VERSION,
         "manifest": manifest, "manifest_sha256": _canonical(manifest),
+        "destination": str(base_path.with_name(base_path.stem + " [복구합본].txt")),
+        # Provenance of the decoded text each offset refers to.
+        "sources": {file_id: {"raw_sha256": row["fp_raw_sha256"], "encoding": encoding,
+                              "bom": text.startswith("\ufeff")}
+                    for file_id, (row, text, encoding) in sources.items()},
         "candidate_path": str(candidate_path), "candidate_sha256": candidate_sha,
         "candidate_chars": len(candidate), "segments": segments, "insertions": checks,
         "base_reconstructed_exactly": True, "insertions_source_exact": True,
@@ -279,8 +324,32 @@ def build(state_db, manifest_path, output_dir):
     return {**report, "report_path": str(report_path)}
 
 
+def _adopted_file(conn, destination, candidate_sha):
+    """The merged copy already in the house from an interrupted adoption, if any."""
+    row = conn.execute(
+        "SELECT * FROM files WHERE canonical_path = ? AND active = 1 AND source = 'house'",
+        (str(destination),)).fetchone()
+    if row is None:
+        return None, None
+    ingest = conn.execute(
+        "SELECT operation_id FROM operations WHERE action = 'house_ingest' AND state = 'committed' "
+        "AND file_id = ? ORDER BY operation_id DESC LIMIT 1", (row["file_id"],)).fetchone()
+    try:
+        current = inspect_regular_file(destination).sha256
+    except (OSError, RuntimeError):
+        return None, None
+    if ingest is None or current != candidate_sha:
+        return None, None
+    return dict(row), ingest[0]
+
+
 def build_plan(state_db, build_path, review_path, *, temp_dir):
-    """Read-only adoption list for one verified candidate."""
+    """Read-only adoption list for one verified candidate.
+
+    An adoption interrupted after its intake (or after some originals were
+    quarantined) is resumed: the merged house copy and the originals already
+    quarantined into it are recognised, and only the rest is planned.
+    """
     report = _load(build_path)
     review = _load(review_path)
     if report.get("kind") != "merge_build":
@@ -295,30 +364,51 @@ def build_plan(state_db, build_path, review_path, *, temp_dir):
     candidate_path = Path(report["candidate_path"])
     if inspect_regular_file(candidate_path).sha256 != report["candidate_sha256"]:
         raise QuarantineReviewError("candidate file differs from the build report")
+    destination = Path(report["destination"])
+    source_ids = [manifest["base"]["file_id"], *dict.fromkeys(e["donor"]["file_id"] for e in manifest["insertions"])]
+    expected_sha = {manifest["base"]["file_id"]: manifest["base"]["raw_sha256"],
+                    **{e["donor"]["file_id"]: e["donor"]["raw_sha256"] for e in manifest["insertions"]}}
     conn = quarantine_review.open_readonly(state_db)
     try:
-        candidate, _segments, _checks, sources = _compose(conn, manifest)
-        problems = _assessment_problems(conn, manifest)
+        assessment_ids = []
+        problems = _assessment_problems(conn, manifest, assessment_ids)
         cutoff = quarantine_pipeline.pipeline_cutoff(conn)
-        base_row = sources[manifest["base"]["file_id"]][0]
-        destination = Path(base_row["canonical_path"]).with_name(
-            Path(base_row["canonical_path"]).stem + " [복구합본].txt")
-        if destination.exists() or destination.is_symlink() or conn.execute(
-                "SELECT 1 FROM files WHERE canonical_path = ?", (str(destination),)).fetchone():
-            problems.append("destination_occupied")
-        human = []
-        for file_id in sources:
+        adopted, ingest_operation_id = _adopted_file(conn, destination, report["candidate_sha256"])
+        rows, done = {}, []
+        if adopted is None:
+            candidate, _segments, _checks, sources = _compose(conn, manifest)
+            rows = {file_id: row for file_id, (row, _t, _e) in sources.items()}
+            if destination.exists() or destination.is_symlink() or conn.execute(
+                    "SELECT 1 FROM files WHERE canonical_path = ?", (str(destination),)).fetchone():
+                problems.append("destination_occupied")
+        else:
+            # Resume: rebuild from wherever each original now is.
+            candidate = _compose_from_history(conn, manifest)[0]
+            for file_id in source_ids:
+                merged = conn.execute(
+                    "SELECT operation_id FROM operations WHERE action = 'user_quarantine' AND state = 'committed' "
+                    "AND file_id = ? AND keep_file_id = ? ORDER BY operation_id DESC LIMIT 1",
+                    (file_id, adopted["file_id"])).fetchone()
+                if merged is not None:
+                    done.append({"file_id": file_id, "operation_id": merged[0]})
+                    continue
+                try:
+                    rows[file_id] = _source(conn, file_id, expected_sha[file_id])[0]
+                except QuarantineReviewError:
+                    problems.append(f"source_moved:{file_id}")
+        human = set()
+        for file_id in rows:
             for decision in conn.execute(
                 "SELECT decision_id, evidence_json FROM decisions WHERE active = 1 "
                 "AND (left_file_id = ? OR right_file_id = ?)", (file_id, file_id)):
                 if quarantine_pipeline.is_human_decision(decision, cutoff):
-                    human.append(file_id)
+                    human.add(file_id)
     finally:
         conn.close()
     if _sha(candidate.encode("utf-8")) != report["candidate_sha256"]:
         problems.append("candidate_not_reproducible")
     quarantine, kept = [], []
-    for file_id, (row, _text, _encoding) in sorted(sources.items()):
+    for file_id, row in sorted(rows.items()):
         reasons = []
         if not report["coverage"].get(file_id, {}).get("covered"):
             reasons.append("not_fully_covered")
@@ -337,20 +427,29 @@ def build_plan(state_db, build_path, review_path, *, temp_dir):
         "manifest_sha256": report["manifest_sha256"], "candidate_sha256": report["candidate_sha256"],
         "candidate_path": str(candidate_path), "destination": str(destination),
         "staging": str(Path(temp_dir).resolve() / STAGING_DIR / f"{report['candidate_sha256'][:16]}.txt"),
-        "quarantine": quarantine, "kept": kept, "blocked_reasons": sorted(set(problems)),
+        "assessment_ids": sorted(assessment_ids),
+        "adopted_file_id": adopted["file_id"] if adopted else None,
+        "ingest_operation_id": ingest_operation_id,
+        "done": done, "quarantine": quarantine, "kept": kept, "blocked_reasons": sorted(set(problems)),
     }
-    plan["action_count"] = 1 + len(quarantine)
+    plan["action_count"] = (0 if adopted else 1) + len(quarantine)
     plan["plan_sha256"] = _canonical({k: plan[k] for k in (
-        "manifest_sha256", "candidate_sha256", "destination", "quarantine", "kept", "blocked_reasons")})
-    plan["apply_available"] = not plan["blocked_reasons"]
+        "manifest_sha256", "candidate_sha256", "destination", "assessment_ids", "adopted_file_id",
+        "done", "quarantine", "kept", "blocked_reasons")})
+    plan["apply_available"] = not plan["blocked_reasons"] and plan["action_count"] > 0
     return plan
 
 
 def apply(state_db, plan_path, build_path, review_path, *, house_dir, temp_dir, index_path,
           confirm_count, confirm_plan_sha256):
-    """Adopt a confirmed merge: ingest the candidate, quarantine covered originals."""
-    from dedup_mutations import ingest_to_house, user_quarantine
-    from library_management import _backup_path
+    """Adopt a confirmed merge: ingest the candidate, quarantine covered originals.
+
+    The status is ``needs_review`` when a post-check fails (house copy rebuilt
+    from the manifest, Doctor, index); a failure mid-way leaves a state the
+    next ``merge-plan`` resumes.
+    """
+    import dedup_mutations
+    from library_management import _backup_path, _prepare_current_fingerprint
     from library_review import _refresh_review_index
 
     submitted = _load(plan_path)
@@ -370,37 +469,50 @@ def apply(state_db, plan_path, build_path, review_path, *, house_dir, temp_dir, 
             backup = decision_store.backup_state_db(conn, _backup_path(Path(state_db), "merge_adoption"))
         finally:
             conn.close()
+        manifest_paths = []
         staging = Path(plan["staging"])
-        ensure_directory_nofollow(staging.parent, mode=0o700)
-        copied = copy_no_clobber(plan["candidate_path"], staging,
-                                 expected=inspect_regular_file(plan["candidate_path"]))
-        if copied.destination_evidence.sha256 != plan["candidate_sha256"]:
-            raise QuarantineReviewError("staged candidate differs from the plan")
+        if plan["adopted_file_id"] is None:
+            ensure_directory_nofollow(staging.parent, mode=0o700)
+            copied = copy_no_clobber(plan["candidate_path"], staging,
+                                     expected=inspect_regular_file(plan["candidate_path"]))
+            if copied.destination_evidence.sha256 != plan["candidate_sha256"]:
+                raise QuarantineReviewError("staged candidate differs from the plan")
+            manifest_paths.append(str(staging))
+        else:
+            manifest_paths.append(plan["destination"])
         conn = decision_store.connect_state_db(state_db)
         try:
+            if plan["adopted_file_id"] is not None:
+                # Resumed: the merged copy is an ordinary house keep now.
+                _prepare_current_fingerprint(conn, plan["adopted_file_id"])
             decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
-            originals = [conn.execute("SELECT canonical_path FROM files WHERE file_id = ?",
-                                      (e["file_id"],)).fetchone()[0] for e in plan["quarantine"] + plan["kept"]]
+            manifest_paths += [conn.execute("SELECT canonical_path FROM files WHERE file_id = ?",
+                                            (e["file_id"],)).fetchone()[0] for e in plan["quarantine"] + plan["kept"]]
         finally:
             conn.close()
         run_id, manifest_path = decision_store.prepare_actual_run(
-            state_db, house_dir, temp_dir, manifest_paths=[str(staging), *originals])
+            state_db, house_dir, temp_dir, manifest_paths=manifest_paths)
         conn = decision_store.connect_state_db(state_db)
         quarantined = []
         try:
             try:
-                with decision_store.transaction(conn):
-                    row = decision_store.reconcile_file_metadata(conn, staging, source="temp")
-                ingested = ingest_to_house(conn, source_file_id=row["file_id"],
-                                           destination=plan["destination"], run_id=run_id)
+                if plan["adopted_file_id"] is None:
+                    with decision_store.transaction(conn):
+                        row = decision_store.reconcile_file_metadata(conn, staging, source="temp")
+                    ingested = dedup_mutations.ingest_to_house(conn, source_file_id=row["file_id"],
+                                                               destination=plan["destination"], run_id=run_id)
+                    new_file_id, keep_origin = row["file_id"], ingested["operation_id"]
+                else:
+                    # The intake belongs to the interrupted run, not this one.
+                    new_file_id, keep_origin = plan["adopted_file_id"], None
                 quarantine_dir = Path(temp_dir).resolve() / "trash_bin" / QUARANTINE_SUBDIR
                 ensure_directory_nofollow(quarantine_dir)
                 for entry in plan["quarantine"]:
-                    result = user_quarantine(
-                        conn, source_file_id=entry["file_id"], keep_file_id=row["file_id"],
+                    result = dedup_mutations.user_quarantine(
+                        conn, source_file_id=entry["file_id"], keep_file_id=new_file_id,
                         quarantine_dir=quarantine_dir, run_id=run_id,
                         reason="user_approved_source_span_merge",
-                        keep_origin_operation_id=ingested["operation_id"],
+                        keep_origin_operation_id=keep_origin,
                         quarantine_item_state={
                             "state": "cleared", "actor": "user_approval", "batch_id": None,
                             "reason": f"user_approval:merge:{plan['candidate_sha256'][:16]}"},
@@ -412,27 +524,35 @@ def apply(state_db, plan_path, build_path, review_path, *, house_dir, temp_dir, 
                 raise
         finally:
             conn.close()
-    adopted = inspect_regular_file(plan["destination"])
-    if adopted.sha256 != plan["candidate_sha256"]:
-        raise QuarantineReviewError("house copy differs from the candidate after adoption")
+    problems = []
+    if inspect_regular_file(plan["destination"]).sha256 != plan["candidate_sha256"]:
+        problems.append("house_copy_differs")
     conn = decision_store.connect_state_db_readonly(state_db)
     try:
-        rebuilt, _segments, _checks, _sources = _compose_from_history(conn, _load(build_path)["manifest"])
+        rebuilt = _compose_from_history(conn, _load(build_path)["manifest"])[0]
         doctor = decision_store.doctor_issues(conn)
     finally:
         conn.close()
+    rebuilt_ok = _sha(rebuilt.encode("utf-8")) == plan["candidate_sha256"]
+    if not rebuilt_ok:
+        problems.append("not_rebuilt_from_manifest")
+    if doctor:
+        problems.append(f"doctor:{doctor[0]['kind']}")
     try:
         index = _refresh_review_index(state_db=state_db, house_dir=house_dir, index_path=index_path,
                                       temp_dir=temp_dir)
     except Exception as exc:
         index = {"index_updated": False, "warning": f"index refresh failed: {exc}"}
+    if not index.get("index_updated", True) or index.get("house_index_synced") is False:
+        problems.append("index_refresh_failed")
     return {
-        "kind": "merge_adoption_result", "status": "succeeded", "run_id": run_id,
+        "kind": "merge_adoption_result", "status": "needs_review" if problems else "succeeded",
+        "problems": problems, "run_id": run_id,
         "manifest_path": manifest_path, "backup_path": str(backup),
-        "new_file_id": row["file_id"], "destination": plan["destination"],
-        "candidate_sha256": plan["candidate_sha256"],
-        "rebuilt_from_manifest": _sha(rebuilt.encode("utf-8")) == plan["candidate_sha256"],
-        "quarantined": quarantined, "kept": plan["kept"], "doctor_issue_count": len(doctor), "index": index,
+        "new_file_id": new_file_id, "destination": plan["destination"],
+        "candidate_sha256": plan["candidate_sha256"], "rebuilt_from_manifest": rebuilt_ok,
+        "quarantined": quarantined, "already_done": plan["done"], "kept": plan["kept"],
+        "doctor_issue_count": len(doctor), "index": index,
     }
 
 

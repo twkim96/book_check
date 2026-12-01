@@ -179,6 +179,11 @@ def relationship_preview(
         }
         if existing and existing["verdict"] == verdict:
             blockers.append("same_active_decision")
+        elif existing:
+            # The executor (correct_decision) only resets an isolated pair.
+            problem = decision_store.decision_correction_problem(conn, existing["decision_id"])
+            if problem:
+                blockers.append("correction_not_isolated")
         return {
             "version": "1.3.2", "kind": "relationship", "item_count": 2,
             "left": _public_file(left), "right": _public_file(right),
@@ -197,6 +202,7 @@ def apply_relationship(
     left_file_id: str, right_file_id: str, verdict: str,
     variant_kind: str, note: str, confirm_count: int, confirm_plan_sha256: str,
     approval: Mapping[str, object] | None = None,
+    revalidate=None,
 ) -> dict:
     """Record a relation the user confirmed.
 
@@ -215,6 +221,13 @@ def apply_relationship(
             raise RuntimeError("relationship plan is blocked: " + ",".join(plan["blocked_reasons"]))
         if confirm_count != plan["item_count"] or confirm_plan_sha256 != plan["plan_sha256"]:
             raise RuntimeError("relationship confirmation is stale")
+        if revalidate is not None:
+            # A batch caller re-checks its own rules inside this lock.
+            revalidate(plan)
+        final_evidence = json.dumps({
+            **evidence_actor, "source": source,
+            "plan_sha256": plan["plan_sha256"], "mode": plan["mode"],
+        }, ensure_ascii=False, sort_keys=True)
         conn = decision_store.connect_state_db(state_db)
         try:
             issues = decision_store.doctor_issues(conn)
@@ -226,6 +239,7 @@ def apply_relationship(
                 decision_id = decision_store.correct_decision(
                     conn, decision_id=existing["decision_id"], verdict=verdict,
                     variant_kind=variant_kind, note=note.strip() or None,
+                    evidence_json=final_evidence,
                 )
             else:
                 with decision_store.transaction(conn):
@@ -276,14 +290,10 @@ def apply_relationship(
                         reference_file_id=reference_id, verdict=verdict,
                         variant_kind=variant_kind, note=note.strip() or None,
                     )
-            with decision_store.transaction(conn):
-                conn.execute(
-                    "UPDATE decisions SET evidence_json = ? WHERE decision_id = ?",
-                    (json.dumps({
-                        **evidence_actor, "source": source,
-                        "plan_sha256": plan["plan_sha256"], "mode": plan["mode"],
-                    }, ensure_ascii=False, sort_keys=True), decision_id),
-                )
+                    # Same transaction: the decision never exists without its
+                    # actor (an approval must not read as a human decision).
+                    conn.execute("UPDATE decisions SET evidence_json = ? WHERE decision_id = ?",
+                                 (final_evidence, decision_id))
             remaining = decision_store.doctor_issues(conn)
             if remaining:
                 raise RuntimeError(f"doctor failed after relationship decision: {remaining[0]['kind']}")
@@ -426,6 +436,7 @@ def apply_quarantine(
     item_state: Mapping[str, object] | None = None,
     quarantine_evidence: Mapping[str, object] | None = None,
     refresh_index: bool = True,
+    revalidate=None,
 ) -> dict:
     """Quarantine one house file the user confirmed.
 
@@ -443,6 +454,10 @@ def apply_quarantine(
             raise RuntimeError("quarantine plan is blocked: " + ",".join(plan["blocked_reasons"]))
         if confirm_count != 1 or confirm_plan_sha256 != plan["plan_sha256"]:
             raise RuntimeError("quarantine confirmation is stale")
+        if revalidate is not None:
+            # A batch caller re-checks its own rules (human relations,
+            # protection) inside this lock, right before the move.
+            revalidate(plan)
         conn = decision_store.connect_state_db(state_db)
         try:
             issues = decision_store.doctor_issues(conn)

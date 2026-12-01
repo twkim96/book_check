@@ -36,13 +36,13 @@ import sys
 import time
 import uuid
 import zlib
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 
-CONTENT_MAP_VERSION = "content-map-1"
-MAP_VERSION = 1
-CACHE_SCHEMA_VERSION = 1
+CONTENT_MAP_VERSION = "content-map-2"
+MAP_VERSION = 2
+CACHE_SCHEMA_VERSION = 2
 
 # Chunking parameters are part of MAP_VERSION: changing any of them needs a
 # new version (and a new full read).
@@ -51,10 +51,34 @@ BOUNDARY_DIVISOR = 24
 MIN_CHUNK_CHARS = 128
 MAX_CHUNK_CHARS = 4096
 SENTENCE_END = re.compile("[.!?。…」』”]")
-# Postings keep one chunk in eight (by hash), enough shared samples for any
-# body long enough to matter while keeping the index small.
+# Text without sentence ends still needs content-defined cuts, or one early
+# insertion would shift every later forced cut. About one character in 13
+# (by code point) is a fallback candidate; its window hash picks 1 in 32.
+FALLBACK_DIVISOR = 32
+FALLBACK_MARK = re.compile("[" + "".join(re.escape(chr(code))
+    for lo, hi in ((0x21, 0x7F), (0xAC00, 0xD7A4), (0x3400, 0xA000))
+    for code in range(lo, hi) if code % 13 == 0) + "]")
+# Postings keep one chunk in eight (by hash), enough shared samples for a
+# long body; a short document (at most SHORT_DOC_CHUNKS chunks) posts all.
 POSTING_SAMPLE_MASK = 7
+SHORT_DOC_CHUNKS = 64
 _PACK = struct.Struct("<qI")
+# Line-exact positions kept for later reading without a full re-read.
+ANCHOR_EVERY_CHARS = 4096
+_ANCHOR = struct.Struct("<QQI")          # normalized offset, raw byte offset, line number
+LINE_ENCODINGS = frozenset({"utf-8", "utf-8-sig", "cp949"})   # b"\n" never inside a char
+PROFILE = {
+    "map_version": MAP_VERSION,
+    "normalization": "strict-decode NFC whitespace-free (fingerprint normalized_sha256 stream)",
+    "chunk": {"window": BOUNDARY_WINDOW, "divisor": BOUNDARY_DIVISOR, "min": MIN_CHUNK_CHARS,
+              "max": MAX_CHUNK_CHARS, "sentence_end": SENTENCE_END.pattern,
+              "fallback_divisor": FALLBACK_DIVISOR, "fallback_mark": "code % 13 in ascii/hangul/cjk"},
+    "postings": {"sample_mask": POSTING_SAMPLE_MASK, "short_doc_chunks": SHORT_DOC_CHUNKS},
+    "anchors": {"every_chars": ANCHOR_EVERY_CHARS, "chapters": "copy_selection._is_chapter"},
+    "epub": "inspect_epub_spine_text visible text; manifest/spine/member crc32",
+}
+PROFILE_ID = "cmp-" + hashlib.sha256(
+    json.dumps(PROFILE, sort_keys=True).encode()).hexdigest()[:16]
 
 TXT_STATUSES = frozenset({"ok"})
 EPUB_STATUSES = frozenset({"epub_content"})
@@ -69,9 +93,9 @@ def _chunk_hash(text: str) -> int:
     return int.from_bytes(digest, "little", signed=True)
 
 
-def _is_boundary(window: str) -> bool:
+def _is_boundary(window: str, divisor: int = BOUNDARY_DIVISOR) -> bool:
     digest = hashlib.blake2b(window.encode("utf-8"), digest_size=4).digest()
-    return int.from_bytes(digest, "little") % BOUNDARY_DIVISOR == 0
+    return int.from_bytes(digest, "little") % divisor == 0
 
 
 class Chunker:
@@ -123,6 +147,15 @@ class Chunker:
             if _is_boundary(window):
                 return cut
         if len(buffer) - start >= MAX_CHUNK_CHARS:
+            # No sentence boundary in a whole chunk: fall back to other
+            # content-defined positions so later cuts resynchronize.
+            for match in FALLBACK_MARK.finditer(buffer, start + MIN_CHUNK_CHARS - 1, limit):
+                cut = match.end()
+                window_start = cut - BOUNDARY_WINDOW
+                window = (buffer[window_start:cut] if window_start >= start
+                          else self._context[-(start - window_start):] + buffer[start:cut])
+                if _is_boundary(window, FALLBACK_DIVISOR):
+                    return cut
             return start + MAX_CHUNK_CHARS
         self._scanned = max(scan_from, limit)
         return None
@@ -163,49 +196,136 @@ class BuiltMap:
     chunks: tuple
     read_bytes: int
     identity: tuple | None = None   # (dev, ino, size, mtime_ns) the bytes were read under
+    features: dict | None = None    # anchors, chapter marks, EPUB structure (see load_map)
 
 
 def _identity(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
+class _Batcher:
+    """Feed the chunker in large pieces (per-line feeds would recopy its buffer)."""
+
+    def __init__(self, chunker, size=1 << 16):
+        self.chunker, self.size, self.parts, self.count = chunker, size, [], 0
+
+    def add(self, text):
+        self.parts.append(text)
+        self.count += len(text)
+        if self.count >= self.size:
+            self.flush()
+
+    def flush(self):
+        if self.parts:
+            self.chunker.feed("".join(self.parts))
+            self.parts, self.count = [], 0
+
+
+def _txt_lines(path, encoding, chunker):
+    """Line-exact read: raw SHA, chunks, anchors and chapter marks in one pass.
+
+    In UTF-8 and CP949 a newline byte is never part of another character and
+    NFC never composes across a newline, so per-line strict decode, NFC and
+    whitespace removal yield exactly the fingerprint's normalized stream (the
+    caller still checks the normalized SHA against the fingerprint).
+    """
+    import unicodedata
+
+    from copy_selection import _is_chapter
+    from text_preview import _WHITESPACE_RE, _open_regular
+
+    raw_hasher = hashlib.sha256()
+    batch = _Batcher(chunker)
+    anchors, chapters = [], []
+    raw_offset = norm_offset = 0
+    next_anchor = 0
+    first = True
+    with _open_regular(path) as stream:
+        for line_no, raw_line in enumerate(stream):
+            raw_hasher.update(raw_line)
+            try:
+                text = raw_line.decode(encoding, errors="strict") if (first or encoding != "utf-8-sig") \
+                    else raw_line.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise ContentMapError(
+                    f"decode_error:{encoding}:line {line_no + 1}:byte {raw_offset + exc.start}") from exc
+            if first:
+                text = text.lstrip("\ufeff")
+                first = False
+            token = _WHITESPACE_RE.sub("", unicodedata.normalize("NFC", text))
+            if token:
+                if norm_offset >= next_anchor:
+                    anchors.append((norm_offset, raw_offset, line_no + 1))
+                    next_anchor = norm_offset + ANCHOR_EVERY_CHARS
+                if _is_chapter(token):
+                    chapters.append([norm_offset, raw_offset, line_no + 1, text.strip()[:80]])
+                batch.add(token)
+                norm_offset += len(token)
+            raw_offset += len(raw_line)
+    batch.flush()
+    return raw_hasher.hexdigest(), raw_offset, anchors, chapters
+
+
 def build_txt_map(path, *, encoding, expected_raw_sha256=None,
                   expected_normalized_sha256=None) -> BuiltMap:
-    from text_preview import normalized_text_fingerprint
-
     before = os.stat(path, follow_symlinks=False)
     if not stat.S_ISREG(before.st_mode):
         raise ContentMapError("not a regular file")
     chunker = Chunker()
-    result = normalized_text_fingerprint(path, encoding, text_sink=chunker.feed)
+    features = {"profile": PROFILE_ID}
+    if encoding in LINE_ENCODINGS:
+        raw_sha, read_bytes, anchors, chapters = _txt_lines(path, encoding, chunker)
+        features.update(anchors=b"".join(_ANCHOR.pack(*a) for a in anchors), chapters=chapters)
+    else:
+        # UTF-16: a newline byte can sit inside a character; keep the stream
+        # reader (no line anchors for these few files).
+        from text_preview import normalized_text_fingerprint
+
+        result = normalized_text_fingerprint(path, encoding, text_sink=chunker.feed)
+        raw_sha, read_bytes = result["raw_sha256"], result["read_bytes"]
+        features.update(anchors=b"", chapters=[], anchors_unsupported=encoding)
     chunks = chunker.finish()
     after = os.stat(path, follow_symlinks=False)
     if _identity(before) != _identity(after):
         raise ContentMapError("source changed during read")
-    if expected_raw_sha256 and result["raw_sha256"] != expected_raw_sha256:
+    if expected_raw_sha256 and raw_sha != expected_raw_sha256:
         raise ContentMapError("raw sha differs from fingerprint")
-    if result["normalized_sha256"] != chunker.normalized_sha256:
-        raise ContentMapError("chunk stream differs from normalized stream")
-    if expected_normalized_sha256 and result["normalized_sha256"] != expected_normalized_sha256:
+    if expected_normalized_sha256 and chunker.normalized_sha256 != expected_normalized_sha256:
         raise ContentMapError("normalized sha differs from fingerprint")
-    return BuiltMap(result["raw_sha256"], "txt", encoding, result["normalized_sha256"],
-                    result["normalized_length"], tuple(chunks), result["read_bytes"],
-                    _identity(after))
+    return BuiltMap(raw_sha, "txt", encoding, chunker.normalized_sha256, chunker.length,
+                    tuple(chunks), read_bytes, _identity(after), features)
 
 
 def build_epub_map(path, *, expected_raw_sha256=None) -> BuiltMap:
     from mutation_io import inspect_epub_spine_text
 
     chunker = Chunker()
-    evidence = inspect_epub_spine_text(path, text_sink=chunker.feed)
+    batch = _Batcher(chunker)
+    spine_lengths = []
+
+    def sink(text):
+        spine_lengths.append(len(text))
+        batch.add(text)
+
+    structure = {}
+    evidence = inspect_epub_spine_text(path, text_sink=sink, structure_sink=structure.update)
+    batch.flush()
     chunks = chunker.finish()
     raw_sha = evidence.file_evidence.sha256
     if expected_raw_sha256 and raw_sha != expected_raw_sha256:
         raise ContentMapError("raw sha differs from fingerprint")
+    offset, spine = 0, []
+    for item, length in zip(structure.get("spine", []), spine_lengths):
+        spine.append({**item, "normalized_range": [offset, offset + length]})
+        offset += length
+    features = {"profile": PROFILE_ID, "anchors": b"", "chapters": [],
+                "epub": {**structure, "spine": spine, "identifiers": list(evidence.identifiers),
+                         "text_sha256": evidence.text_sha256}}
     file_evidence = evidence.file_evidence
     return BuiltMap(raw_sha, "epub", None, chunker.normalized_sha256, chunker.length,
                     tuple(chunks), file_evidence.size,
-                    (file_evidence.dev, file_evidence.ino, file_evidence.size, file_evidence.mtime_ns))
+                    (file_evidence.dev, file_evidence.ino, file_evidence.size, file_evidence.mtime_ns),
+                    features)
 
 
 def _build_one(task):
@@ -244,14 +364,18 @@ CREATE TABLE IF NOT EXISTS maps (
     chunk_count INTEGER NOT NULL,
     chunks BLOB NOT NULL,
     chunks_sha256 TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    -- zlib of packed (normalized offset, raw byte offset, line) anchors
+    anchors BLOB NOT NULL,
+    -- zlib JSON: chapter marks, EPUB manifest/spine/members, encoding notes
+    features BLOB NOT NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (raw_sha256, map_version)
 );
 CREATE TABLE IF NOT EXISTS postings (
     chunk_hash INTEGER NOT NULL,
     map_id INTEGER NOT NULL REFERENCES maps(map_id),
-    position INTEGER NOT NULL,
-    PRIMARY KEY (chunk_hash, map_id, position)
+    PRIMARY KEY (chunk_hash, map_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS postings_by_map ON postings(map_id);
 CREATE TABLE IF NOT EXISTS failures (
@@ -305,23 +429,33 @@ def connect_cache(path, *, create=True) -> sqlite3.Connection:
     return conn
 
 
+def _posted_hashes(chunks):
+    """Distinct posting hashes: every chunk of a short document, else a sample."""
+    if len(chunks) <= SHORT_DOC_CHUNKS:
+        return {h for h, _n in chunks}
+    return {h for h, _n in chunks if (h & POSTING_SAMPLE_MASK) == 0}
+
+
 def store_map(conn, built: BuiltMap) -> int:
-    """Insert one map and its sampled postings; an existing map is kept."""
+    """Insert one map and its postings; an existing map is kept."""
     blob = pack_chunks(built.chunks)
+    features = dict(built.features or {})
+    anchors = zlib.compress(features.pop("anchors", b"") or b"", 6)
+    features_blob = zlib.compress(json.dumps(features, ensure_ascii=False, sort_keys=True).encode(), 6)
     cursor = conn.execute(
         "INSERT OR IGNORE INTO maps(raw_sha256, map_version, kind, encoding, normalized_sha256, "
-        "normalized_length, chunk_count, chunks, chunks_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "normalized_length, chunk_count, chunks, chunks_sha256, profile, anchors, features) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (built.raw_sha256, MAP_VERSION, built.kind, built.encoding, built.normalized_sha256,
-         built.normalized_length, len(built.chunks), blob, hashlib.sha256(blob).hexdigest()),
+         built.normalized_length, len(built.chunks), blob, hashlib.sha256(blob).hexdigest(),
+         features.get("profile", PROFILE_ID), anchors, features_blob),
     )
     if cursor.rowcount == 0:
         return conn.execute("SELECT map_id FROM maps WHERE raw_sha256 = ? AND map_version = ?",
                             (built.raw_sha256, MAP_VERSION)).fetchone()[0]
     map_id = cursor.lastrowid
-    conn.executemany(
-        "INSERT OR IGNORE INTO postings(chunk_hash, map_id, position) VALUES (?, ?, ?)",
-        [(h, map_id, i) for i, (h, _n) in enumerate(built.chunks) if (h & POSTING_SAMPLE_MASK) == 0],
-    )
+    conn.executemany("INSERT OR IGNORE INTO postings(chunk_hash, map_id) VALUES (?, ?)",
+                     [(h, map_id) for h in sorted(_posted_hashes(built.chunks))])
     conn.execute("DELETE FROM failures WHERE raw_sha256 = ? AND map_version = ?",
                  (built.raw_sha256, MAP_VERSION))
     return map_id
@@ -351,6 +485,17 @@ def load_map(conn, raw_sha256):
     return {"map_id": row["map_id"], "raw_sha256": raw_sha256, "kind": row["kind"],
             "normalized_sha256": row["normalized_sha256"],
             "normalized_length": row["normalized_length"], "chunks": chunks}
+
+
+def load_features(conn, raw_sha256):
+    """Anchors (normalized offset, raw byte offset, line) and the feature JSON."""
+    row = conn.execute("SELECT anchors, features FROM maps WHERE raw_sha256 = ? AND map_version = ?",
+                       (raw_sha256, MAP_VERSION)).fetchone()
+    if row is None:
+        return None
+    raw = zlib.decompress(row["anchors"])
+    anchors = [_ANCHOR.unpack_from(raw, i) for i in range(0, len(raw), _ANCHOR.size)]
+    return {"anchors": anchors, **json.loads(zlib.decompress(row["features"]))}
 
 
 # --------------------------------------------------------------------------
@@ -445,19 +590,36 @@ def compare_pair(left, right, *, min_gap_chars=2000):
     }
 
 
-def recall_pairs(conn, *, max_document_frequency=16, min_shared=3, map_ids=None):
-    """Map pairs sharing at least ``min_shared`` sampled chunks.
+def recall_pairs(conn, *, max_document_frequency=16, min_shared=3, active_map_ids=None,
+                 delta_map_ids=None):
+    """Map pairs sharing posted chunks; returns (pairs, stats).
 
-    A chunk found in more than ``max_document_frequency`` maps is common text
-    (notices, boilerplate) and does not count. ``map_ids`` limits one side to
-    those maps (incremental recall); the other side is the whole cache.
+    ``active_map_ids`` is the set document frequency is counted over (the
+    active library); maps outside it are ignored entirely, so a history of
+    retired copies never hides a current pair. A chunk in more than
+    ``max_document_frequency`` active maps is common text and does not count.
+    ``delta_map_ids`` limits one side to those maps (incremental recall) and
+    reads only the postings of their chunks. A pair needs ``min_shared``
+    shared chunks, or every posted chunk of its smaller side when that side
+    posts fewer (short documents).
     """
-    rows = conn.execute(
-        "SELECT p.chunk_hash, p.map_id FROM postings p JOIN maps m ON m.map_id = p.map_id "
-        "WHERE m.map_version = ? ORDER BY p.chunk_hash", (MAP_VERSION,)
-    )
-    shared = {}
-    common = 0
+    params = [MAP_VERSION]
+    if delta_map_ids is not None:
+        delta = sorted(set(delta_map_ids) & set(active_map_ids) if active_map_ids is not None
+                       else set(delta_map_ids))
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS _recall_delta (map_id INTEGER PRIMARY KEY)")
+        conn.execute("DELETE FROM _recall_delta")
+        conn.executemany("INSERT INTO _recall_delta(map_id) VALUES (?)", [(m,) for m in delta])
+        sql = ("SELECT p.chunk_hash, p.map_id FROM postings p JOIN maps m ON m.map_id = p.map_id "
+               "WHERE m.map_version = ? AND p.chunk_hash IN (SELECT DISTINCT d.chunk_hash FROM postings d "
+               "JOIN _recall_delta r ON r.map_id = d.map_id) ORDER BY p.chunk_hash")
+        delta_set = set(delta)
+    else:
+        sql = ("SELECT p.chunk_hash, p.map_id FROM postings p JOIN maps m ON m.map_id = p.map_id "
+               "WHERE m.map_version = ? ORDER BY p.chunk_hash")
+        delta_set = None
+    active = set(active_map_ids) if active_map_ids is not None else None
+    shared, common = {}, 0
     group_hash, group = None, set()
 
     def flush():
@@ -470,18 +632,47 @@ def recall_pairs(conn, *, max_document_frequency=16, min_shared=3, map_ids=None)
         members = sorted(group)
         for i, left in enumerate(members):
             for right in members[i + 1:]:
-                if map_ids is not None and left not in map_ids and right not in map_ids:
+                if delta_set is not None and left not in delta_set and right not in delta_set:
                     continue
                 shared[(left, right)] = shared.get((left, right), 0) + 1
 
-    for chunk_hash, map_id in rows:
+    for chunk_hash, map_id in conn.execute(sql, params):
+        if active is not None and map_id not in active:
+            continue
         if chunk_hash != group_hash:
             flush()
             group_hash, group = chunk_hash, set()
         group.add(map_id)
     flush()
-    pairs = sorted((pair, count) for pair, count in shared.items() if count >= min_shared)
+    involved = sorted({m for pair in shared for m in pair})
+    posted = {}
+    for i in range(0, len(involved), 500):
+        part = involved[i:i + 500]
+        posted.update(conn.execute(
+            f"SELECT map_id, COUNT(*) FROM postings WHERE map_id IN ({','.join('?' * len(part))}) "
+            "GROUP BY map_id", part).fetchall())
+    pairs = sorted((pair, count) for pair, count in shared.items()
+                   if count >= min(min_shared, posted.get(pair[0], 0), posted.get(pair[1], 0)))
     return pairs, {"common_chunks": common, "pairs": len(pairs)}
+
+
+def normalized_equal_pairs(conn, map_ids):
+    """Map pairs with the same normalized body (any length, TXT or EPUB)."""
+    groups = {}
+    ids = sorted(set(map_ids))
+    for i in range(0, len(ids), 500):
+        part = ids[i:i + 500]
+        for map_id, digest in conn.execute(
+                f"SELECT map_id, normalized_sha256 FROM maps WHERE map_id IN ({','.join('?' * len(part))})",
+                part):
+            groups.setdefault(digest, []).append(map_id)
+    pairs = set()
+    for members in groups.values():
+        members.sort()
+        for i, left in enumerate(members):
+            for right in members[i + 1:]:
+                pairs.add((left, right))
+    return pairs
 
 
 # --------------------------------------------------------------------------
@@ -648,19 +839,30 @@ def backfill(state_db, cache_path, *, workers=1, limit=None, retry_failed=False,
                         stats["stopped"] = "max_read_bytes"
                         break
             else:
+                # Keep only a few tasks in flight: a finished map is stored and
+                # dropped at once, and a budget stop still stores what the
+                # running workers already read (nothing is read twice).
                 with ProcessPoolExecutor(max_workers=workers) as pool:
-                    futures = [pool.submit(_build_task, task) for task in pending]
+                    queue = iter(pending)
+                    in_flight = set()
                     try:
-                        for future in as_completed(futures):
-                            done += 1
-                            handle(future.result(), done)
-                            if max_read_bytes is not None and stats["read_bytes"] >= max_read_bytes:
-                                stats["stopped"] = "max_read_bytes"
-                                for other in futures:
-                                    other.cancel()
+                        while True:
+                            while (len(in_flight) < workers * 2 and stats["stopped"] is None):
+                                task = next(queue, None)
+                                if task is None:
+                                    break
+                                in_flight.add(pool.submit(_build_task, task))
+                            if not in_flight:
                                 break
+                            finished, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                            for future in finished:
+                                done += 1
+                                handle(future.result(), done)
+                            if (max_read_bytes is not None and stats["read_bytes"] >= max_read_bytes
+                                    and stats["stopped"] is None):
+                                stats["stopped"] = "max_read_bytes"
                     except BaseException:
-                        for other in futures:
+                        for other in in_flight:
                             other.cancel()
                         raise
             stats["seconds"] = round(time.monotonic() - started, 1)

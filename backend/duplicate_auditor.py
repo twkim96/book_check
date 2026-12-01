@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import sys
 import time
 import unicodedata
@@ -1072,6 +1073,11 @@ def generate_fingerprint_candidates(entries, analyses, config):
     by_path = {entry.path: entry for entry in eligible}
     for left_path, right_path, _evidence in recalled:
         add(by_path[left_path], by_path[right_path], "global_content_signatures")
+    # Whole-body content maps, where built, recall without reading files.
+    mapped_pairs, map_stats = _content_map_recall(eligible, analyses)
+    coverage.update({"content_map_" + key: value for key, value in map_stats.items()})
+    for left_path, right_path in mapped_pairs:
+        add(by_path[left_path], by_path[right_path], "global_content_signatures")
 
     ordered = sorted(candidates.values(), key=lambda candidate: candidate.pair_id)
     coverage["global_fingerprint_pairs_generated"] = len(ordered)
@@ -1153,6 +1159,60 @@ def _entry_is_current(entry):
     except OSError:
         return False
     return _stat_identity(current) == _entry_identity(entry)
+
+
+def _content_map_shas(raw_shas, cache_path=None):
+    """Raw SHAs that already have a current content map (read-only)."""
+    import content_map
+    from project_paths import CONTENT_MAP_DB
+
+    path = Path(cache_path or CONTENT_MAP_DB)
+    if not path.is_file() or not raw_shas:
+        return {}
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        found, shas = {}, sorted(set(raw_shas))
+        for start in range(0, len(shas), 500):
+            part = shas[start:start + 500]
+            found.update((sha, map_id) for map_id, sha in conn.execute(
+                f"SELECT map_id, raw_sha256 FROM maps WHERE map_version = ? AND raw_sha256 IN "
+                f"({','.join('?' * len(part))})", (content_map.MAP_VERSION, *part)))
+        return found
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+
+
+def _content_map_recall(eligible, analyses, cache_path=None):
+    """Title-independent candidate pairs from content maps, as path pairs."""
+    import content_map
+    from project_paths import CONTENT_MAP_DB
+
+    by_sha = {}
+    for entry in eligible:
+        analysis = analyses.get(entry.path)
+        if (entry.ext in (".txt", ".epub") and analysis is not None and analysis.raw_sha256
+                and _analysis_matches_current(entry, analysis)):
+            by_sha.setdefault(analysis.raw_sha256, []).append(entry.path)
+    map_of = _content_map_shas(by_sha, cache_path)
+    stats = {"files": sum(len(by_sha[sha]) for sha in map_of), "pairs": 0}
+    if len(map_of) < 2:
+        return [], stats
+    sha_of = {map_id: sha for sha, map_id in map_of.items()}
+    conn = sqlite3.connect(f"file:{Path(cache_path or CONTENT_MAP_DB)}?mode=ro", uri=True)
+    try:
+        found, recall_stats = content_map.recall_pairs(conn, active_map_ids=set(sha_of))
+    finally:
+        conn.close()
+    pairs = set()
+    for (left_map, right_map), _count in found:
+        for left in by_sha[sha_of[left_map]]:
+            for right in by_sha[sha_of[right_map]]:
+                if left != right:
+                    pairs.add(tuple(sorted((left, right))))
+    stats.update(pairs=len(pairs), common_chunks=recall_stats["common_chunks"])
+    return sorted(pairs), stats
 
 
 def _analysis_matches_current(entry, analysis):
@@ -3958,11 +4018,18 @@ def run_audit(args):
             )
 
         if getattr(args, "content_recall_sweep", False) and not args.metadata_only:
+            # A file whose current bytes already have a content map is
+            # recalled from the map; reading it again would add nothing.
+            mapped_shas = _content_map_shas([
+                a.raw_sha256 for a in preloaded_analyses.values() if a is not None and a.raw_sha256])
             for entry in sorted(entries, key=_endpoint):
                 if entry.ext != ".txt":
                     continue
                 previous = preloaded_analyses.get(entry.path)
                 if previous and previous.content_signature_version == 1:
+                    continue
+                if previous and previous.raw_sha256 in mapped_shas and _analysis_matches_current(entry, previous):
+                    coverage["content_recall_sweep_mapped_files"] += 1
                     continue
                 try:
                     if persistent is not None and entry.path not in persistent.fingerprint_ids:

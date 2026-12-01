@@ -28,20 +28,39 @@
 | 현재 fingerprint 없는 활성 house 파일 | 139개 | 기존 감사 경로로 fingerprint 생성 |
 | 미처분 격리의 기계 근거 없음 | 18건(`missing`) | `queue --compute`의 copy_selection 재계산을 sweep 근거로 사용(불변 근거 행은 그대로) |
 
-### 내용 지도 (content map, 2026-12-01 결정)
+### 내용 지도 (content map, 2026-12-01 결정, 외부 리뷰 반영 v2)
 
-무거운 전체 읽기를 다시 하지 않도록, 한 번 읽을 때 64개 스케치만이 아니라 본문 전체의 **내용 지도**를 남긴다. 이후 정책(일치율 기준·누락 판단·합본 후보)이 바뀌어도 지도에서 다시 계산하고, 파일은 경계 사례와 실제 합본 때만 다시 읽는다.
+무거운 전체 읽기를 다시 하지 않도록, 한 번 읽을 때 본문 전체의 **내용 지도**와 다시 읽지 않고는 얻을 수 없는 위치·구조 정보를 함께 남긴다. 목표는 "서재 전체의 추출·정규화를 반복하지 않는 것"이다. 처분 직전의 현재 SHA·identity 확인과 경계 사례의 원문 읽기는 그대로 둔다.
 
-- **청크.** TXT는 기존 정규화(엄격 디코딩 → NFC → 공백 제거, `normalized_sha256`과 같은 흐름), EPUB은 기존 spine 순서 visible text(`inspect_epub_spine_text`의 정규화)를 쓴다. 문장 끝 문자 위치 중 앞 32자의 해시가 조건을 만족하는 곳에서 자르는 **내용 기준 청크**(경계 조건 1/24, 최소 128자, 최대 4,096자)로 나눈다. 2026-12-01 실제 표본 75개(TXT 60·EPUB 15, 약 290MB, 정규화 6,240만 자) 실측: 평균 청크 약 510자, 4개 프로세스로 3초, 실패 0건, cache 2.0MB(표본 역색인 15,095행). 전체(TXT 정규화 약 187억 자)는 cache 약 0.6~0.8GB로 추정한다. 경계 조건 1/12에서는 평균 약 320자, cache가 약 1.5배였다. 삽입·삭제가 있어도 그 주변 청크만 바뀐다. TXT와 EPUB이 같은 규칙이라 형식이 달라도 같은 본문이면 같은 청크가 나온다.
-- **저장 위치.** 상태 DB가 아니라 `.dedup_state/content_maps.sqlite3`의 **내용 주소 cache**에 둔다. 키는 raw SHA와 지도 버전이라 파일 이동·이름 변경과 무관하게 유효하고, 상태 DB schema 변환이 필요 없다. 불변 증거가 아니므로 지워도 다시 만들 수 있다(다시 읽는 비용만 든다).
-  - `maps`: raw SHA, 지도 버전, 형식, 상태, 인코딩, 정규화 SHA·길이, 청크 수, 청크 목록(64비트 해시와 길이의 압축 blob)
-  - `postings`: 해시가 8로 나눠떨어지는 표본 청크의 역색인(제목 독립 후보 회수용). 많은 파일에 나오는 청크(공통 문구)는 조회 때 제외한다.
-  - `failures`, `runs`: 실패 사유와 보강 실행 기록(재개·보고용)
-  - `file_identities`: fingerprint가 없는 파일의 (dev, inode, 크기, mtime) → raw SHA. 재개 때 다시 읽지 않기 위한 것이며 경로는 저장하지 않는다.
-- **쓰임.** 후보 회수(표본 청크 공유), 양방향 coverage와 순서(청크 위치), 상보적 누락(양쪽에 상대에 없는 연속 청크 구간), 합본 후보의 구간 위치, 단독 파일 오표제를 지도만으로 계산한다. 이 값은 후보와 분류 근거이며, 자동 처분의 동일성 증명은 기존 95% ordered-body 규칙(파일 재읽기)을 그대로 쓴다.
-- **보강 실행.** 활성 house 파일마다 현재 지도 버전의 지도가 없으면 읽는다. 읽기 전후 identity가 같고 계산한 raw SHA가 fingerprint 기록과 같을 때만 저장한다(fingerprint가 없는 파일은 계산한 SHA로 저장). 정규화 SHA가 fingerprint와 다르면 실패로 남긴다. 상태 DB에는 쓰지 않는다. 재개 가능하고 파일 단위 병렬로 실행하며, 실패·예산 종료는 미검사로 보고한다. TXT 약 60GB(정규화 약 187억 자), EPUB 약 28GB를 한 번 읽는다.
+- **청크 (`content-map-2`).** TXT는 기존 정규화(엄격 디코딩 → NFC → 공백 제거, fingerprint `normalized_sha256`과 같은 흐름), EPUB은 기존 spine 순서 visible text(`inspect_epub_spine_text`)를 쓴다. 문장 끝 문자 뒤 32자 창의 해시가 1/24 조건을 만족하는 곳에서 자른다(최소 128자, 최대 4,096자). 한 청크 길이 안에 문장 끝 경계가 없으면 **대체 경계**(코드 포인트 1/13 문자 뒤 창 해시 1/32)로 자르고, 그것도 없을 때만 4,096자에서 자른다. 그래서 문장 끝이 없는 본문도 앞부분 삽입 뒤에 경계가 다시 맞는다(리뷰 결함 7). TXT와 EPUB이 같은 규칙이라 형식이 달라도 같은 본문이면 같은 청크가 나온다. 매개변수 전체가 프로필 ID(`PROFILE_ID`)로 지도에 남는다.
+- **원문 위치(TXT).** UTF-8·CP949는 줄바꿈 바이트가 다른 문자에 들어가지 않고 NFC가 줄바꿈을 넘어 결합하지 않으므로, 줄 단위로 엄격 디코딩·정규화해 fingerprint와 같은 정규화 흐름을 만들면서 정확한 위치를 함께 기록한다(정규화 SHA를 fingerprint와 대조해 어긋나면 실패). 저장: 정규화 4,096자마다의 anchor(정규화 위치·원문 바이트 위치·줄 번호), 회차 표지(`copy_selection._is_chapter`)의 같은 위치와 원문 앞 80자. UTF-16 파일은 기존 흐름으로 읽고 anchor를 남기지 않는다(`anchors_unsupported`).
+- **손상 위치.** 엄격 디코딩이 실패하면 인코딩·줄·바이트 위치를 실패 기록에 남긴다.
+- **EPUB 구조.** manifest(id·href·media type·zip CRC32·크기), spine 순서와 항목별 정규화 범위, package identifier, spine 본문 SHA. CRC32·크기는 압축 디렉터리에서 얻으므로 추가 해제가 없다.
+- **저장 위치.** 상태 DB가 아니라 `.dedup_state/content_maps.sqlite3`의 **내용 주소 cache**(cache schema 2)에 둔다. 키는 raw SHA와 지도 버전이라 파일 이동·이름 변경과 무관하고, 상태 DB schema 변환이 필요 없다. 증거가 아니므로 지워도 다시 만들 수 있다(다시 읽는 비용만 든다).
+  - `maps`: raw SHA, 지도 버전, 형식, 인코딩, 정규화 SHA·길이, 청크 수, 청크 목록(64비트 해시·길이 압축 blob)과 SHA, 프로필 ID, anchor(압축 blob), 특징 JSON(회차 표지, EPUB 구조, 인코딩 메모; 압축)
+  - `postings(chunk_hash, map_id)`: 문서·해시별로 중복 없는 역색인. 64청크 이하 문서는 모든 청크, 긴 문서는 해시 1/8 표본
+  - `failures`(사유·손상 위치), `runs`, `file_identities`(fingerprint가 없는 파일의 stat identity → raw SHA, 경로 없음)
+- **후보 회수.** 문서 빈도(16 초과는 공통 문구로 제외)는 **현재 활성 서재의 지도에서만** 센다(cache에 남은 과거 사본이 현재 쌍을 가리지 않게, 리뷰 결함 11). 정규화 SHA가 같은 지도는 길이·형식과 상관없이 바로 짝짓는다(결함 10). 공유 청크는 3개, 단 작은 쪽이 게시한 청크가 그보다 적으면 그 전부다. 증분 회수는 새 지도들의 해시만 역조회한다(결함 19).
+- **쓰임.** 후보 회수, 양방향 coverage와 순서, 상보적 누락, 합본 후보 위치, 오표제, 발췌 위치(anchor)를 다시 읽지 않고 계산한다. 이 값은 후보와 분류 근거다. 자동 처분의 동일성 증명은 기존 ordered-body 규칙(계획 단계에서 두 파일만 다시 읽음)과 raw·정규화 SHA 동일을 쓴다.
+- **보강 실행.** 활성 house 파일마다 현재 지도 버전의 지도가 없으면 읽는다. 읽기 전후 identity가 같고, raw SHA(그리고 TXT는 정규화 SHA)가 fingerprint 기록과 같을 때만 저장한다. 상태 DB에는 쓰지 않는다. 병렬 실행은 작업자 수의 2배까지만 동시에 맡기고, 끝난 지도는 바로 저장·해제한다. 읽기 예산에 닿으면 새 작업만 멈추고 이미 읽고 있던 결과는 저장한다(결함 8). 2026-12-01 실제 표본 75개(약 290MB): 단일 프로세스 14.6초(약 20MB/s), 실패 0건, 정규화 SHA 전부 일치, cache 2.3MB. 전체(약 88GB)는 8프로세스로 15분 안팎, cache 약 0.7~0.9GB로 추정한다.
+- **auditor 연결.** 1단계 auditor는 cache가 있으면 지도에서 제목 독립 후보를 얻고(`global_content_signatures` 이유), `--content-recall-sweep`은 지도가 있는 파일을 다시 읽지 않는다(결함 12).
 - **명령.** `content_map.py backfill [--workers N] [--limit N] [--paths-file F] [--max-read-bytes N] [--retry-failed]`, `content_map.py coverage`(파일을 읽지 않는 적용 범위 보고). 상태 DB는 `mode=ro`로 한 번 읽는다. 동시 실행은 cache 옆 lock 파일로 막는다.
-- 이 cache는 기존 `content_recall` 스케치를 대체한다. auditor의 run-local 스케치는 지도가 있으면 지도에서 후보를 얻도록 바꾼다.
+
+#### 저장하지 않기로 한 것 (2026-12-01)
+
+- **줄 단위 digest.** ordered-body 증명을 지도만으로 하려면 줄마다 해시·길이가 필요하다(평균 줄 50~100자 가정 시 6.7~13GB). 자동 처분 증명은 계획 단계에서 해당 두 파일만 다시 읽으면 되므로 저장하지 않는다. 줄 해시만으로는 기존 문자 단위 보정(refinement)도 재현할 수 없다.
+- **정규화 본문 사본.** 임의의 미래 청크 규칙을 재읽기 없이 지원하려면 정규화 본문 전체(약 187억 자)를 따로 저장해야 한다. 청크 규칙을 바꾸는 일은 드물고 그때는 다시 읽는다.
+- 이 둘이 필요해지면 새 지도 버전과 함께 다시 결정한다.
+
+#### 버전 경계
+
+| 바뀐 것 | 다시 하는 일 |
+| --- | --- |
+| 지도 프로필(청크·추출·정규화) | 해당 원문을 다시 읽는다(`MAP_VERSION`) |
+| 역색인 정책(표본 비율·DF·최소 공유 수) | 저장된 청크에서 역색인만 다시 만든다(원문 읽기 없음) |
+| 탐지 정책(`detection_policy_id`) | 후보 전체 재검토(full sweep). 원문 읽기와는 별개 |
+| 판정 의미(판정 정책 주 버전) | 판정 재사용 중단, 다시 판정 |
+| 실행 조건(보호·대표·사람 관계) | 실행 직전·관리형 lock 안에서 다시 확인 |
 
 ## 3. `sweep` (읽기 전용 후보·분류)
 
@@ -64,8 +83,8 @@
 #### 구현된 분류 세부 (stage3-sweep-1)
 
 - 대상은 활성 house의 TXT·EPUB이다. 제목 후보는 `file_analysis.core_title`(NFC·casefold)이 같은 파일 묶음이며, 64개를 넘는 묶음은 건너뛰고 `title_group_overflow`로 센다. raw 동일한 활성 사본은 지도 하나를 공유하므로 `content` 출처로 직접 짝짓는다.
-- 분류 순서: 지도 없음 → `blocked`(`map_missing:left|right`) / 패치 이후 사람 decision → `human_decided` / 같은 쌍의 비-legacy `file_pair` 판정이 양쪽 raw SHA와 판정 정책 주 버전까지 같음 → `assessed`(다르면 `assessment_stale` 사유) / 양방향 coverage 5% 미만 → `no_relation` / 형식이 다름 → `format_preserved` / 정규화 동일 또는 양방향 95% 이상이고 보호 사유·상보적 누락 없음 → `auto_one_copy` / 그 밖 → `needs_ai`.
-- `needs_ai` 사유: 보호 사유(`protected`·`representative`·`variant_mismatch`·`managed_variant`·`coordinate_conflict`·`legacy_relation`), 관계(`complementary`·`same_body`·`containment`·`partial_overlap`), 출처(`legacy_rejudge`·`title_independent`).
+- 분류 순서: 지도 없음 → `blocked`(`map_missing:left|right`) / 패치 이후 사람 decision → `human_decided` / 같은 쌍의 비-legacy `file_pair` 판정이 양쪽 raw SHA와 판정 정책 주 버전까지 같음 → `assessed`(다르면 `assessment_stale` 사유) / 양방향 coverage 5% 미만 → `no_relation` / 형식이 다름 → `format_preserved` / 같은 본문(정규화 동일 또는 양방향 95% 이상)이고, 계획 단계에서 증명할 수 있으며(정규화 동일이거나 양쪽 정규화 10만 자 이상), 이전 sweep의 자동 증명 실패 목록에 없고, 보호 사유·상보적 누락이 없는 TXT → `auto_one_copy` / 그 밖 → `needs_ai`.
+- `needs_ai` 사유: 보호 사유(`protected`·`representative`·`variant_mismatch`·`managed_variant`·`coordinate_conflict`·`legacy_relation`), 관계(`complementary`·`same_body`·`containment`·`partial_overlap`), 증명(`short_body`: 같은 본문이지만 ordered-body 증명 최소 길이 미만, `auto_proof_failed`: 같은 바이트의 자동 증명이 이전 계획에서 실패), 형식(`epub`), 출처(`legacy_rejudge`·`title_independent`).
 - `auto_one_copy`와 `needs_ai` 쌍은 파일을 공유하면 같은 `component`로 묶는다. 실행 계획은 성분 안의 모든 쌍에 사람 판정 veto를 다시 적용한다.
 - inventory는 `auto_one_copy`·`needs_ai` 쌍(양쪽 file ID·raw SHA·분류)과 3단계로 미룬 격리 operation의 2단계 inventory이며, 그 SHA가 `inventory_sha256`이다. 출력에 정책 묶음(`policy`)과 적용 범위(`coverage`: 활성·지도 있음·없음, 회수 통계)를 남긴다.
 - 2026-12-01 운영 사본(지도 75개 표본 cache) 실행: 활성 대상 20,008개, 제목 후보 16,263쌍(대부분 같은 작품의 다른 권), 묶음 초과 1개, 3단계로 미룬 격리 25건, 지도가 없어 전부 `blocked`. 약 3초. 전체 지도 보강 전에는 분류 수치가 의미 없다.
@@ -94,15 +113,15 @@
 
 - **`sweep-assess --batch FILE`** (DB만): 입력은 `{"kind": "sweep_assessments", "inventory_sha256", "assessments": [...]}`. 쌍 판정은 `left_file_id`·`right_file_id`·양쪽 `*_raw_sha256`·`verdict`·`reason`·`preferred_file_id`(`one_copy_ok`는 필수)·`read_ranges`·선택 `evidence_path`/`evidence_sha256`이고, 3단계로 미룬 격리 판정은 2단계 형식(`operation_id`…)이다. root lock 아래에서 sweep을 다시 계산해 inventory SHA가 같아야 하고, 쌍은 `needs_ai`·`auto_one_copy`여야 한다. 하나라도 어긋나면 batch 전체를 거부한다. 통과하면 DB backup 1회 뒤 `periodic_sweep` batch(범위에 정책 묶음 ID·탐지 ID·sweep 수·판정받지 않은 `auto_one_copy` 쌍 목록)와 판정을 한 transaction에 쓴다. 쌍 판정의 정책은 `sweep-1.0`, 격리 판정은 2단계가 실행하므로 `quarantine-cleanup-1.0`이다.
 - **`sweep-plan --batch ID`** (읽기 전용): 판정 쌍과 batch의 자동 쌍마다 양쪽 파일이 활성 house이고 fingerprint·실제 바이트·identity가 판정 때와 같은지 다시 해시한다. 패치 이후 사람 decision이 생긴 쌍은 막는다.
-  - 자동 쌍은 TXT ordered-body 규칙(양방향 95%·copy_selection `policy_default`·`prefer_copy`·정규화 동일)을 파일로 다시 증명하고, keep은 copy_selection의 선호 쪽, 없으면 기존 house 보관본 선택 규칙으로 정한다. 증명이 안 되면 `ordered_body_proof_failed`로 막는다(다음 sweep에서 AI 대상). EPUB 쌍은 자동으로 다루지 않는다.
+  - 자동 쌍은 raw SHA 또는 fingerprint 정규화 SHA가 같으면(다시 해시한 현재 바이트) 길이와 상관없이 동일로 증명한다. 그 밖에는 TXT ordered-body 규칙(양방향 95%·copy_selection `policy_default`·`prefer_copy`)을 파일로 다시 증명한다. keep은 copy_selection의 선호 쪽, 없으면 기존 house 보관본 선택 규칙이다. 증명이 안 되면 `ordered_body_proof_failed`로 막고, 실행 결과의 `auto_proof_failed`에 남겨 다음 sweep이 그 쌍을 AI 대상으로 돌린다. EPUB 쌍은 자동으로 다루지 않는다.
   - 버릴 쪽이 보호·대표·managed 판본이면 막는다(`discard_protected`·`discard_managed_member`).
   - 쌍 사이 규칙: 한 파일은 한 번만 격리(`discard_twice`), 다른 항목이 격리하는 파일을 keep으로 쓰지 않음(`keep_discarded_in_plan`), 같은 keep으로 모이는 파일들 사이에 패치 이후 사람 관계가 있으면 그 keep의 격리 전부(`human_veto_in_group`), 격리되는 파일의 관계 기록(`file_discarded_in_plan`).
   - 관리형 미리보기(`quarantine_preview`·`relationship_preview`)의 SHA를 항목에 고정한다. 같은 관계가 이미 있으면 `already`, 대표를 바꾸는 격리는 막는다.
-  - 3단계로 미룬 격리 판정은 같은 batch의 2단계 계획(`operations`)으로 넣는다. 실행 SHA는 격리·관계 목록과 2단계 계획 SHA를 함께 고정한다.
-- **`sweep-apply --plan FILE --confirm-count N --confirm-plan-sha256 SHA`**: 파일 SHA·확인 값·현재 계획 SHA가 모두 같아야 시작한다. 관계 → 쌍 격리 → 2단계 계획 순서로 기존 관리형 경로에 위임한다.
-  - 관계는 `apply_relationship`이 `actor=user_approval`·batch·판정 ID로 기록한다. 사람 판정이 아니므로 다음 sweep이 다시 판단할 수 있고, 같은 바이트의 판정은 재사용된다.
+  - 3단계로 미룬 격리 판정은 같은 batch의 2단계 계획(`operations`)으로 넣는다. 그 계획이 keep으로 쓰는 파일을 바깥 격리가 없애지 않는다(`keep_of_planned_operation`). 관계 교정은 실제 실행기(`correct_decision`)가 받아들일 고립 쌍일 때만 계획한다(`preview:correction_not_isolated`). 실행 SHA는 batch ID, 격리·관계 목록, 2단계 계획의 batch·kind와 **실행 목록 내용 자체의 SHA**를 함께 고정한다(안에 적힌 SHA 문자열은 쓰지 않는다).
+- **`sweep-apply --plan FILE --confirm-count N --confirm-plan-sha256 SHA`**: 2단계 계획이 같은 batch인지, 파일 내용의 SHA·실제 목록에서 다시 센 수·확인 값·현재 계획 SHA가 모두 같은지 확인해야 시작한다. 관계 → 쌍 격리 → 2단계 계획 순서로 기존 관리형 경로에 위임한다. 관계·격리 단계는 관리형 root lock 안에서, 바꾸기 직전에 sweep 규칙을 다시 확인한다(그 쌍의 패치 이후 사람 관계, 격리할 사본의 SHA·보호·대표·판본, 같은 keep으로 모이는 사본들 사이의 사람 관계).
+  - 관계는 `apply_relationship`이 `actor=user_approval`·batch·판정 ID를 결정과 **같은 transaction**에 기록한다(새 관계와 교정 모두). 사람 판정이 아니므로 다음 sweep이 다시 판단할 수 있고, 같은 바이트의 판정은 재사용된다.
   - 격리는 `apply_quarantine`이 `trash_bin/sweep_one_copy`로 옮긴다. item은 같은 commit에서 `cleared`(`user_approval:sweep:<batch>:<근거>`)로 생기고, 영구 삭제는 다음 2단계 정리(`plan --include-cleared`)가 맡는다. index는 격리마다가 아니라 끝에 한 번 갱신한다.
-  - 중간 실패는 그 지점에서 멈추고 batch를 열어 둔다. 성공하면 batch를 닫고 결과를 남긴다.
+  - 중간 실패는 그 지점에서 멈추고 batch를 열어 둔다(`failed`). 실행이 끝난 뒤 사후 확인(최종 Doctor, index 갱신, 관리형 단계의 `needs_review`)이 실패하면 상태는 `needs_review`이고 문제 목록을 남긴다. 실행이 끝나면 batch를 닫는다.
 
 ## 5. 합본 절차 (`merge`)
 
@@ -120,14 +139,14 @@
 명령은 `quarantine_review.py merge-build`·`merge-plan`·`merge-apply`다. 2026-11-16 감사와 같은 **기준본 보존·삽입** 모델이다: 기준본 전체를 그대로 두고, 기준본의 줄 경계에 다른 사본의 원문 줄 구간을 끼워 넣는다.
 
 - **manifest**: `{"kind": "merge_manifest", "base": {file_id, raw_sha256}, "insertions": [{"insert_at", "anchor_before"?, "donor": {file_id, raw_sha256}, "spans": [[start, end], ...], "reason"}]}`. 좌표는 엄격 디코딩한 원문(줄바꿈 원형 유지)의 문자 위치다. 삽입 위치는 오름차순이고 서로 달라야 한다.
-- **`merge-build --manifest M --output-dir D`**(상태 DB 읽기 전용, 0700 비공개 디렉터리에 새 파일 2개): 모든 원본이 활성 house TXT이고 fingerprint·실제 바이트·identity가 manifest SHA와 같은지 확인한다. 거부 조건: 삽입 위치가 기준본 줄 경계가 아님, anchor 불일치, 다른 사본 구간이 줄 단위가 아님·BOM 포함·같은 구간 재사용, 삽입이 정규화 500자 미만, 삽입의 100자 탐침 절반 이상이 이미 기준본에 있음(반복 삽입). 후보는 UTF-8로 쓴다. 기준본 재구성(삽입 제거 후 원문과 동일)을 확인하고, 원본마다 후보에 대한 줄 정렬 coverage(99% 이상, 남은 차이 2,000자 이하면 `covered`)와 `merge_needed` 판정 누락을 보고한다.
+- **`merge-build --manifest M --output-dir D`**(상태 DB 읽기 전용, 0700 비공개 디렉터리에 새 파일 2개): 모든 원본이 활성 house TXT이고 fingerprint·실제 바이트·identity가 manifest SHA와 같은지 확인한다. 거부 조건: 삽입 위치가 기준본 줄 경계가 아님, anchor 불일치, 다른 사본 구간이 줄 단위가 아님·BOM 포함·같은 구간 재사용, 삽입이 정규화 500자 미만, 삽입의 100자 탐침 절반 이상이 이미 기준본에 있음(반복 삽입). 후보는 UTF-8로 쓴다. 기준본 재구성(삽입 제거 후 원문과 동일)을 확인하고, 원본마다 **정확한 포함**(원본의 비어 있지 않은 정규화 줄 전부가 후보에 같은 순서로 있음; 하나라도 빠지면 `covered=false`, 빠진 줄 수·문자 수 보고)과 판정 문제를 보고한다. 삽입은 기준본뿐 아니라 앞선 삽입과도 탐침을 비교해, 두 사본의 같은 구간을 두 번 넣는 것을 거부한다. 기준본 뒤 추가는 기준본이 줄바꿈으로 끝날 때만, 기준본 중간 삽입은 삽입 끝이 줄바꿈일 때만 받는다(EOF 접합). 보고에 목적지(기준본 폴더의 `<이름> [복구합본].txt`)와 원본별 인코딩·BOM을 고정한다.
 - **AI 합류 검토**: 삽입 경계의 앞뒤 회차·중간과 마지막 회차·작품 경계를 읽고 `{"kind": "merge_join_review", "candidate_sha256", "accepted": true, "reason", "read_ranges"}`를 쓴다.
-- **`merge-plan --build B --review R`**(읽기 전용): 리뷰가 이 후보를 승인했는지, build 보고의 manifest가 바뀌지 않았는지 확인하고 현재 파일로 후보를 다시 만들어 SHA를 대조한다. 기준본·다른 사본 쌍마다 같은 바이트의 `merge_needed` 판정이 있어야 한다. 목적지는 기준본 폴더의 `<이름> [복구합본].txt`(비어 있어야 함)이다. `covered`이고 보호·대표·managed 판본·패치 이후 사람 관계가 없는 원본만 격리 목록에 넣고, 나머지는 사유와 함께 남긴다. 실행 수는 입고 1 + 격리 수다.
-- **`merge-apply --plan P --build B --review R --confirm-count N --confirm-plan-sha256 SHA`**: root lock 안에서 계획을 다시 만들어 같아야 시작한다. Doctor·DB backup 뒤 후보를 temp의 `.merge_staging/`에 복사하고, 한 actual run(manifest에 후보와 모든 원본)으로 `house_ingest`한 뒤 격리 대상을 `trash_bin/merged_originals`로 `user_quarantine`한다(keep은 새 합본, keep 근거는 입고 operation, item은 `cleared`·`user_approval:merge:<후보 SHA 앞부분>`). 끝나면 house 합본의 SHA와, 격리 위치의 원본으로 manifest에서 다시 만든 바이트를 대조하고 Doctor·index를 확인한다. 영구 삭제는 다음 2단계 정리가 맡는다.
+- **`merge-plan --build B --review R`**(읽기 전용): 리뷰가 이 후보를 승인했는지, build 보고의 manifest가 바뀌지 않았는지 확인하고 현재 파일로 후보를 다시 만들어 SHA를 대조한다. 기준본·다른 사본 쌍마다 **가장 최근의 비-legacy 판정**이 같은 바이트·현재 판정 정책 주 버전의 `merge_needed`여야 하며(이전 `merge_needed`를 뒤 판정이 바꾸면 거부), 쓴 판정 ID를 계획에 고정한다. 목적지는 build 보고에 고정된 경로(비어 있어야 함)이다. 이전 반영이 중단돼 목적지에 같은 SHA의 합본이 committed `house_ingest`로 이미 있으면 **재개**한다: 원본은 현재 위치(house 또는 격리)에서 읽어 후보를 다시 만들고, 이미 그 합본을 keep으로 격리된 원본은 완료로 두며, 남은 원본만 계획한다. `covered`이고 보호·대표·managed 판본·패치 이후 사람 관계가 없는 원본만 격리 목록에 넣고, 나머지는 사유와 함께 남긴다. 실행 수는 입고 1 + 격리 수다.
+- **`merge-apply --plan P --build B --review R --confirm-count N --confirm-plan-sha256 SHA`**: root lock 안에서 계획을 다시 만들어 같아야 시작한다. Doctor·DB backup 뒤 후보를 temp의 `.merge_staging/`에 복사하고, 한 actual run(manifest에 후보와 모든 원본)으로 `house_ingest`한 뒤 격리 대상을 `trash_bin/merged_originals`로 `user_quarantine`한다(keep은 새 합본, keep 근거는 입고 operation, item은 `cleared`·`user_approval:merge:<후보 SHA 앞부분>`). 재개 실행은 입고를 건너뛰고 합본을 일반 keep으로 남은 원본만 격리한다. 끝나면 house 합본의 SHA와, 격리 위치의 원본으로 manifest에서 다시 만든 바이트를 대조하고 Doctor·index를 확인한다. 하나라도 실패하면 상태는 `needs_review`다. 영구 삭제는 다음 2단계 정리가 맡는다.
 
 ## 6. watermark와 `recall`
 
-- sweep batch가 성공적으로 끝나면(`sweep-apply`) 같은 transaction에서 `full_sweep`과 `incremental_recall` watermark를 탐지 정책 ID, 마지막 batch, sweep 시점의 최대 committed `house_ingest` operation ID로 올린다. 같은 정책에서는 뒤로 가지 않는다(trigger).
+- sweep batch가 성공적으로 끝나고(`sweep-apply` 상태 `succeeded`) **남은 일이 없을 때만** 같은 transaction에서 `full_sweep`과 `incremental_recall` watermark를 탐지 정책 ID, 마지막 batch, sweep 시점의 최대 committed `house_ingest` operation ID로 올린다. 남은 일(`watermark_residue`): 판정하지 않은 `needs_ai` 쌍, 지도 없음으로 막힌 쌍, 지도 없는 활성 파일, 제목 묶음 초과, 판정하지 않은 미룬 격리, 계획에서 막힌 항목, 사후 확인 문제. 하나라도 있으면 watermark를 그대로 두므로 다음 실행이 같은 대상을 다시 본다(이미 판정한 쌍은 재사용). 같은 정책에서는 뒤로 가지 않는다(trigger).
 - `sweep --recall`(2단계 증분 회수): 현재 탐지 정책의 `full_sweep` watermark가 없으면 거부한다(전체 sweep이 먼저). 기준점은 두 watermark 중 큰 값이고, 그 뒤에 입고된 활성 파일이 들어간 제목·내용 지도 후보만 본다. 1단계가 현재 바이트로 이미 후보로 만든 쌍(`review_items`)과 패치 이전 관계·격리 operation은 넣지 않는다. 판정 batch는 `"source": "recall"`로 `sweep-assess`에 기록하고, 실행이 끝나면 `incremental_recall`만 올린다.
 
 ## 구현 순서와 인수

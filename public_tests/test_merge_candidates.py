@@ -85,7 +85,7 @@ def test_build_rebuilds_the_base_and_proves_both_copies_are_covered(pair):
     assert candidate == pair["expected"]
     assert report["candidate_sha256"] == hashlib.sha256(candidate.encode()).hexdigest()
     assert all(c["covered"] for c in report["coverage"].values())
-    assert report["verdict_problems"] == [f"no_merge_needed_verdict:{pair['donor_id']}"]
+    assert report["verdict_problems"] == [f"latest_verdict_not_merge_needed:{pair['donor_id']}"]
     with pytest.raises(FileExistsError):
         merge_candidates.build(pair["state_db"], manifest, pair["private"])
 
@@ -153,3 +153,137 @@ def test_plan_requires_an_accepted_review_of_this_candidate(pair):
         "kind": "merge_join_review", "candidate_sha256": report["candidate_sha256"], "accepted": True, "reason": "x"})
     with pytest.raises(QuarantineReviewError, match="differ"):
         merge_candidates.build_plan(pair["state_db"], report["report_path"], good, temp_dir=pair["temp"])
+
+
+# ---- external review 2026-12-01
+
+def _house(tmp_path, texts):
+    """House files from {name: text}, registered; returns ids, shas and paths."""
+    house, temp = tmp_path / "house", tmp_path / "temp"
+    house.mkdir(exist_ok=True)
+    temp.mkdir(exist_ok=True)
+    state_db = tmp_path / ".state" / "dedup.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    ids, shas, paths = {}, {}, {}
+    try:
+        for key, (name, text) in texts.items():
+            paths[key] = house / name
+            paths[key].write_text(text, encoding="utf-8")
+            ids[key] = _register(conn, paths[key])
+            shas[key] = hashlib.sha256(paths[key].read_bytes()).hexdigest()
+    finally:
+        conn.close()
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(private, 0o700)
+    return {"state_db": state_db, "house": house, "temp": temp, "ids": ids, "shas": shas,
+            "paths": paths, "private": private}
+
+
+def _verdicts(fx, base, donors, verdict="merge_needed"):
+    conn = decision_store.connect_state_db(fx["state_db"])
+    try:
+        with decision_store.transaction(conn):
+            batch = quarantine_pipeline.create_batch(conn, kind="periodic_sweep", tool_version="t",
+                                                     policy_version="sweep-1.0")
+            for donor in donors:
+                left, right = sorted((fx["ids"][base], fx["ids"][donor]))
+                key = {fx["ids"][base]: base, fx["ids"][donor]: donor}
+                quarantine_pipeline.insert_assessment(
+                    conn, batch_id=batch, subject_kind="file_pair", left_file_id=left, right_file_id=right,
+                    left_raw_sha256=fx["shas"][key[left]], right_raw_sha256=fx["shas"][key[right]],
+                    verdict=verdict, reason="r", policy_version="sweep-1.0", tool_version="t")
+    finally:
+        conn.close()
+
+
+def _manifest(fx, base, insertions):
+    return {"kind": "merge_manifest", "base": {"file_id": fx["ids"][base], "raw_sha256": fx["shas"][base]},
+            "insertions": [{"insert_at": at, "donor": {"file_id": fx["ids"][d], "raw_sha256": fx["shas"][d]},
+                            "spans": spans, "reason": "r"} for at, d, spans in insertions]}
+
+
+def _review(fx, report):
+    return _write(fx["private"] / f"review-{report['candidate_sha256'][:8]}.json", {
+        "kind": "merge_join_review", "candidate_sha256": report["candidate_sha256"], "accepted": True,
+        "reason": "경계 확인"})
+
+
+def test_an_original_with_a_passage_the_merge_left_out_is_kept(tmp_path):
+    a, b, c, e, g = (_scene(n, 300) for n in ("공통", "추가", "기준", "끝", "누락분"))
+    fx = _house(tmp_path, {"base": ("작품 1-9.txt", a + c + e), "donor": ("작품 1-9 다른본.txt", a + b + g + e)})
+    _verdicts(fx, "base", ["donor"])
+    report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", _manifest(
+        fx, "base", [(len(a), "donor", [[len(a), len(a + b)]])])), fx["private"])
+    assert report["coverage"][fx["ids"]["donor"]]["covered"] is False
+    assert report["coverage"][fx["ids"]["donor"]]["missing_lines"] == 300
+    plan = merge_candidates.build_plan(fx["state_db"], report["report_path"], _review(fx, report), temp_dir=fx["temp"])
+    assert [e["file_id"] for e in plan["quarantine"]] == [fx["ids"]["base"]]
+    assert plan["kept"][0]["reasons"] == ["not_fully_covered"]
+
+
+def test_the_same_passage_from_two_donors_is_refused(tmp_path):
+    a, b, c, e = (_scene(n, 300) for n in ("공통", "추가", "기준", "끝"))
+    fx = _house(tmp_path, {"base": ("작품.txt", a + c + e), "d1": ("작품 a.txt", a + b + e),
+                           "d2": ("작품 b.txt", a + b + e)})
+    manifest = _manifest(fx, "base", [(len(a), "d1", [[len(a), len(a + b)]]),
+                                      (len(a + c), "d2", [[len(a), len(a + b)]])])
+    with pytest.raises(QuarantineReviewError, match="earlier insertion"):
+        merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", manifest), fx["private"])
+
+
+def test_a_later_verdict_replaces_an_earlier_merge_needed(tmp_path):
+    a, b, c, e = (_scene(n, 300) for n in ("공통", "추가", "기준", "끝"))
+    fx = _house(tmp_path, {"base": ("작품.txt", a + c + e), "donor": ("작품 a.txt", a + b + e)})
+    _verdicts(fx, "base", ["donor"])
+    _verdicts(fx, "base", ["donor"], verdict="foreign_insert")
+    report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", _manifest(
+        fx, "base", [(len(a), "donor", [[len(a), len(a + b)]])])), fx["private"])
+    plan = merge_candidates.build_plan(fx["state_db"], report["report_path"], _review(fx, report), temp_dir=fx["temp"])
+    assert plan["blocked_reasons"] == [f"latest_verdict_not_merge_needed:{fx['ids']['donor']}"]
+
+
+def test_joins_at_a_file_end_without_a_newline_are_refused(tmp_path):
+    a, b, c = (_scene(n, 300) for n in ("공통", "추가", "기준"))
+    fx = _house(tmp_path, {"base": ("작품.txt", (a + c).rstrip("\n")), "donor": ("작품 a.txt", a + b.rstrip("\n"))})
+    append = _manifest(fx, "base", [(len((a + c).rstrip("\n")), "donor", [[len(a), len(a + b.rstrip("\n"))]])])
+    with pytest.raises(QuarantineReviewError, match="does not end with a newline"):
+        merge_candidates.build(fx["state_db"], _write(fx["private"] / "m1.json", append), fx["private"])
+    inside = _manifest(fx, "base", [(len(a), "donor", [[len(a), len(a + b.rstrip("\n"))]])])
+    with pytest.raises(QuarantineReviewError, match="without a newline"):
+        merge_candidates.build(fx["state_db"], _write(fx["private"] / "m2.json", inside), fx["private"])
+
+
+def test_an_interrupted_adoption_resumes_with_the_remaining_quarantines(pair, tmp_path, monkeypatch):
+    import dedup_mutations
+
+    _record_merge_verdict(pair)
+    report = merge_candidates.build(pair["state_db"], _write(pair["private"] / "m.json", pair["manifest"]),
+                                    pair["private"])
+    review = _write(pair["private"] / "review.json", {
+        "kind": "merge_join_review", "candidate_sha256": report["candidate_sha256"], "accepted": True, "reason": "r"})
+    plan = merge_candidates.build_plan(pair["state_db"], report["report_path"], review, temp_dir=pair["temp"])
+    plan_path = _write(pair["private"] / "plan.json", plan)
+    real, calls = dedup_mutations.user_quarantine, []
+
+    def fail_second(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("injected stop")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(dedup_mutations, "user_quarantine", fail_second)
+    roots = {"house_dir": pair["house"], "temp_dir": pair["temp"]}
+    with pytest.raises(RuntimeError, match="injected"):
+        merge_candidates.apply(pair["state_db"], plan_path, report["report_path"], review,
+                               index_path=tmp_path / "i.json", confirm_count=3,
+                               confirm_plan_sha256=plan["plan_sha256"], **roots)
+    monkeypatch.setattr(dedup_mutations, "user_quarantine", real)
+    resumed = merge_candidates.build_plan(pair["state_db"], report["report_path"], review, temp_dir=pair["temp"])
+    assert resumed["apply_available"] and resumed["adopted_file_id"]
+    assert len(resumed["done"]) == 1 and len(resumed["quarantine"]) == 1 and resumed["action_count"] == 1
+    result = merge_candidates.apply(pair["state_db"], _write(pair["private"] / "plan2.json", resumed),
+                                    report["report_path"], review, index_path=tmp_path / "i.json",
+                                    confirm_count=1, confirm_plan_sha256=resumed["plan_sha256"], **roots)
+    assert result["status"] == "succeeded" and result["rebuilt_from_manifest"]
+    assert not pair["base_path"].exists() and not pair["donor_path"].exists()

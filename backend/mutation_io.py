@@ -1423,11 +1423,15 @@ def inspect_epub_spine_text(
     max_spine_member_bytes=64 * 1024 * 1024,
     budget=None,
     text_sink=None,
+    structure_sink=None,
 ):
     """Hash exact visible text in OPF spine order and return package identity.
 
     ``text_sink``, when given, receives each spine item's normalized visible
-    text in reading order (the content map uses the same normalization).
+    text in reading order, one call per spine item (empty text included), so
+    the content map uses the same normalization. ``structure_sink`` receives
+    the manifest, spine and per-member CRC32/size from the archive directory
+    (no extra decompression).
 
     This deliberately ignores images, CSS and archive layout, so callers must
     also require matching stable package identifiers before treating the hash
@@ -1557,7 +1561,7 @@ def inspect_epub_spine_text(
                     visible = _normalized_epub_visible_text(read_member(
                         member_name, structural_limit=int(max_spine_member_bytes)
                     ))
-                    if text_sink is not None and visible:
+                    if text_sink is not None:
                         text_sink(visible)
                     encoded = visible.encode("utf-8")
                     digest.update(struct.pack(">Q", len(encoded)))
@@ -1570,6 +1574,17 @@ def inspect_epub_spine_text(
                     text_chars += len(visible)
                     spine_count += 1
 
+                if structure_sink is not None:
+                    structure_sink({
+                        "manifest": [
+                            {"id": item_id, "href": member, "media_type": media,
+                             "crc32": info_by_name[member].CRC if member in info_by_name else None,
+                             "size": info_by_name[member].file_size if member in info_by_name else None}
+                            for item_id, (member, media) in sorted(manifest.items())
+                        ],
+                        "spine": [{"idref": item_id, "href": manifest[item_id][0]} for item_id in spine_ids],
+                        "member_count": len(names),
+                    })
                 identifiers = tuple(sorted({
                     _epub_identifier_key(value)
                     for value in _epub_metadata_values(package, "identifier")

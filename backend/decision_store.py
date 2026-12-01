@@ -4832,34 +4832,29 @@ def apply_decision(
         return decision_id
 
 
-def _reset_isolated_decision_pair(conn, decision_id: int):
+def decision_correction_problem(conn, decision_id: int):
+    """Why an active decision cannot be corrected or cancelled (None if it can).
+
+    Read-only; the same rules ``_reset_isolated_decision_pair`` enforces, so a
+    preview can refuse what the executor would refuse.
+    """
     decision = conn.execute(
         "SELECT * FROM decisions WHERE decision_id = ? AND active = 1", (decision_id,)
     ).fetchone()
     if decision is None:
-        raise ValueError("active decision not found")
+        return "active decision not found"
     pair = (decision["left_file_id"], decision["right_file_id"])
-    disposition = conn.execute(
-        """
-        SELECT 1 FROM operations
-        WHERE action = 'human_quarantine' AND state = 'committed'
-          AND file_id IN (?, ?)
-        LIMIT 1
-        """,
-        pair,
-    ).fetchone()
-    if disposition is not None:
-        raise RuntimeError(
-            "decision correction is blocked after committed human quarantine"
-        )
+    if conn.execute(
+        "SELECT 1 FROM operations WHERE action = 'human_quarantine' AND state = 'committed' "
+        "AND file_id IN (?, ?) LIMIT 1", pair,
+    ).fetchone() is not None:
+        return "decision correction is blocked after committed human quarantine"
     if conn.execute(
         "SELECT 1 FROM files WHERE file_id IN (?, ?) AND active = 0 LIMIT 1", pair
     ).fetchone():
         # A quarantined or purged file keeps the relation it was handled
         # under; resetting it would reopen reviews for a file that is gone.
-        raise RuntimeError(
-            "decision correction is blocked while a file of the pair is quarantined or retired"
-        )
+        return "decision correction is blocked while a file of the pair is quarantined or retired"
     placeholders = ",".join("?" for _ in pair)
     related = conn.execute(
         f"""
@@ -4871,20 +4866,38 @@ def _reset_isolated_decision_pair(conn, decision_id: int):
         (*pair, *pair, *pair),
     ).fetchone()[0]
     if related:
-        raise RuntimeError("decision correction requires an isolated first-decision pair")
+        return "decision correction requires an isolated first-decision pair"
     files = conn.execute(
         f"SELECT file_id, variant_id FROM files WHERE file_id IN ({placeholders})", pair
     ).fetchall()
     if len(files) != 2 or any(row["variant_id"] is None for row in files):
-        raise RuntimeError("decision pair identities are incomplete")
+        return "decision pair identities are incomplete"
     variants = sorted({row["variant_id"] for row in files})
     variant_marks = ",".join("?" for _ in variants)
-    outsiders = conn.execute(
+    if conn.execute(
         f"SELECT COUNT(*) FROM files WHERE variant_id IN ({variant_marks}) AND file_id NOT IN ({placeholders})",
         (*variants, *pair),
-    ).fetchone()[0]
-    if outsiders:
-        raise RuntimeError("decision identities are shared with other files")
+    ).fetchone()[0]:
+        return "decision identities are shared with other files"
+    return None
+
+
+def _reset_isolated_decision_pair(conn, decision_id: int):
+    decision = conn.execute(
+        "SELECT * FROM decisions WHERE decision_id = ? AND active = 1", (decision_id,)
+    ).fetchone()
+    if decision is None:
+        raise ValueError("active decision not found")
+    problem = decision_correction_problem(conn, decision_id)
+    if problem:
+        raise RuntimeError(problem)
+    pair = (decision["left_file_id"], decision["right_file_id"])
+    placeholders = ",".join("?" for _ in pair)
+    files = conn.execute(
+        f"SELECT file_id, variant_id FROM files WHERE file_id IN ({placeholders})", pair
+    ).fetchall()
+    variants = sorted({row["variant_id"] for row in files})
+    variant_marks = ",".join("?" for _ in variants)
 
     group_ids = [row[0] for row in conn.execute(
         f"SELECT DISTINCT group_id FROM collision_members WHERE variant_id IN ({variant_marks})",
@@ -4938,12 +4951,17 @@ def correct_decision(
     verdict: str,
     variant_kind: str = "other",
     note: Optional[str] = None,
+    evidence_json: Optional[str] = None,
 ) -> int:
-    """Atomically replace an isolated first decision and link its history."""
+    """Atomically replace an isolated first decision and link its history.
+
+    ``evidence_json`` (e.g. the approval provenance) is written in the same
+    transaction, so the new decision never exists without it.
+    """
     _assert_no_active_actual_run(conn)
     with transaction(conn):
         old, review_id = _reset_isolated_decision_pair(conn, decision_id)
-        return apply_decision(
+        new_id = apply_decision(
             conn,
             review_id=review_id,
             candidate_file_id=conn.execute(
@@ -4957,6 +4975,10 @@ def correct_decision(
             note=note,
             supersedes_decision_id=old["decision_id"],
         )
+        if evidence_json is not None:
+            conn.execute("UPDATE decisions SET evidence_json = ? WHERE decision_id = ?",
+                         (evidence_json, new_id))
+        return new_id
 
 
 def preview_decision(

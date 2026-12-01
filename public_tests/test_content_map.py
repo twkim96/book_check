@@ -236,7 +236,7 @@ def test_recall_finds_shared_bodies_and_ignores_common_text(tmp_path):
     assert (left, right) in found
     assert not any(a in noise and b in noise for a, b in found)
     assert stats["common_chunks"] > 0
-    only_new, _ = cm.recall_pairs(conn, map_ids={right})
+    only_new, _ = cm.recall_pairs(conn, delta_map_ids={right})
     assert {pair for pair, _ in only_new} == {(left, right)}
     conn.close()
 
@@ -251,3 +251,116 @@ def test_policy_ids_are_stable_and_follow_component_versions(monkeypatch):
     assert changed["policy_set_id"] != first["policy_set_id"]
     assert policy_manifest.judgment_major("sweep-1.0") == "sweep-1"
     assert policy_manifest.judgment_major("quarantine-cleanup-1.0") == "quarantine-cleanup-1"
+
+
+# ---- content map v2 (external review 2026-12-01)
+
+def _line_body(seed, lines):
+    rng = random.Random(seed)
+    return "\n".join("".join(rng.choice("가나다라마바사아자차카타파하고노도로모보소오조") for _ in range(80))
+                     for _ in range(lines))
+
+
+def test_text_without_sentence_ends_resynchronizes_after_an_early_insertion():
+    body = _line_body(50, 2000)
+    left, right = _map_from_text(body), _map_from_text("X\n" + body)
+    result = cm.compare_pair(left, right)
+    assert result["forward"]["coverage_ppm"] >= 990_000
+    assert result["reverse"]["coverage_ppm"] >= 990_000
+
+
+def test_txt_anchors_point_at_raw_lines_for_every_encoding(tmp_path):
+    body = "제1화 시작\r\n" + _body(51, 400).replace("\n", "\r\n") + "\r\n제2화 다음\r\n" + _body(52, 400)
+    for encoding, name in (("utf-8", "u.txt"), ("cp949", "c.txt"), ("utf-8-sig", "b.txt")):
+        path = tmp_path / name
+        data = body.replace("「", "").replace("」", "").replace("…", "...")
+        path.write_bytes(data.encode(encoding))
+        built = cm.build_txt_map(path, encoding=encoding)
+        assert built.normalized_sha256 == normalized_text_fingerprint(path, encoding)["normalized_sha256"]
+        raw = path.read_bytes()
+        normalized = "".join(data.split()).lstrip("﻿")
+        anchors = [cm._ANCHOR.unpack_from(built.features["anchors"], i)
+                   for i in range(0, len(built.features["anchors"]), cm._ANCHOR.size)]
+        assert len(anchors) >= built.normalized_length // cm.ANCHOR_EVERY_CHARS
+        for norm_offset, raw_offset, line in anchors:
+            assert raw_offset == 0 or raw[raw_offset - 1:raw_offset] == b"\n"
+            line_text = raw[raw_offset:].split(b"\n", 1)[0].decode("utf-8" if encoding == "utf-8-sig" else encoding)
+            token = "".join(line_text.lstrip("﻿").split())
+            assert normalized[norm_offset:norm_offset + len(token)] == token
+            assert raw[:raw_offset].count(b"\n") == line - 1
+        assert [c[3] for c in built.features["chapters"]] == ["제1화 시작", "제2화 다음"]
+
+
+def test_damaged_text_reports_where_strict_decoding_failed(tmp_path):
+    path = tmp_path / "bad.txt"
+    good = _body(53, 50).encode("utf-8")
+    path.write_bytes(good + b"\n\xff\xfe broken\n")
+    with pytest.raises(cm.ContentMapError, match=rf"decode_error:utf-8:line \d+:byte {len(good) + 1}"):
+        cm.build_txt_map(path, encoding="utf-8")
+
+
+def test_epub_map_keeps_spine_ranges_and_member_checksums(tmp_path):
+    body = _body(54, 600)
+    path = tmp_path / "book.epub"
+    _write_epub(path, body)
+    built = cm.build_epub_map(path)
+    epub = built.features["epub"]
+    assert [item["href"] for item in epub["spine"]] == ["OEBPS/a.xhtml", "OEBPS/b.xhtml"]
+    assert epub["spine"][0]["normalized_range"][0] == 0
+    assert epub["spine"][-1]["normalized_range"][1] == built.normalized_length
+    assert all(item["crc32"] is not None for item in epub["manifest"])
+    conn = cm.connect_cache(tmp_path / "maps.sqlite3")
+    cm.store_map(conn, built)
+    stored = cm.load_features(conn, built.raw_sha256)
+    assert stored["epub"]["spine"] == epub["spine"] and stored["profile"] == cm.PROFILE_ID
+    conn.close()
+
+
+def test_recall_counts_frequency_over_active_maps_and_short_bodies(tmp_path):
+    conn = cm.connect_cache(tmp_path / "maps.sqlite3")
+    shared = _body(55, 1200)
+
+    def store(sha, text):
+        chunker = cm.Chunker()
+        chunker.feed("".join(text.split()))
+        return cm.store_map(conn, cm.BuiltMap(sha, "txt", "utf-8", chunker.normalized_sha256,
+                                              chunker.length, tuple(chunker.finish()), 0))
+
+    left, right = store("a" * 64, shared), store("b" * 64, shared + _body(56, 50))
+    retired = [store(f"{i:064x}", shared + _body(200 + i, 30)) for i in range(15)]
+    conn.commit()
+    everything, _ = cm.recall_pairs(conn)
+    assert (left, right) not in {p for p, _ in everything}          # DF 17 hides it over the whole cache
+    active, _ = cm.recall_pairs(conn, active_map_ids={left, right})
+    assert (left, right) in {p for p, _ in active}
+    short_a, short_b = store("c" * 64, "짧은 본문 한 줄. " * 60), store("d" * 64, "짧은 본문 한 줄. " * 60 + " ")
+    conn.commit()
+    assert (short_a, short_b) in cm.normalized_equal_pairs(conn, {short_a, short_b, left})
+    found, _ = cm.recall_pairs(conn, active_map_ids={short_a, short_b})
+    assert (short_a, short_b) in {p for p, _ in found}
+    delta, _ = cm.recall_pairs(conn, active_map_ids={left, right, *retired}, delta_map_ids={right})
+    assert all(right in pair for pair, _ in delta)
+    conn.close()
+
+
+def test_parallel_backfill_keeps_what_it_read_when_the_budget_stops(tmp_path):
+    files = []
+    for index in range(8):
+        path = tmp_path / f"f{index}.txt"
+        path.write_text(_body(300 + index, 300), encoding="utf-8")
+        files.append(path)
+    rows = []
+    for path in files:
+        fp = normalized_text_fingerprint(path, "utf-8")
+        rows.append((path, (fp["raw_sha256"], fp["normalized_sha256"], "utf-8", "ok")))
+    state = tmp_path / "state.sqlite3"
+    _state_db(state, rows)
+    cache = tmp_path / "maps.sqlite3"
+    first = cm.backfill(state, cache, workers=2, max_read_bytes=1)
+    assert first["stopped"] == "max_read_bytes"
+    conn = cm.connect_cache(cache)
+    stored = conn.execute("SELECT COUNT(*) FROM maps").fetchone()[0]
+    conn.close()
+    assert stored == first["built"] and first["read_bytes"] >= first["built"]
+    second = cm.backfill(state, cache, workers=2)
+    assert second["already_mapped"] == stored and first["built"] + second["built"] == 8
