@@ -61,6 +61,8 @@ house 복원은 관계를 distinct/variant로 닫고 원래 빈 경로로 복원
 
 ### 검증한 합본의 서재 반영
 
+이 절차는 `quarantine_review.py merge-build`·`merge-plan`·`merge-apply`로 구현돼 있다([3단계 설계](../design/stage3-sweep.md#5-합본-절차-merge)). 아래는 그 계약이다.
+
 합본 후보와 원문 구간 manifest·검토 결과의 SHA를 고정하고, 현재 file ID로 모든 원본의 SHA를 다시 확인한다. 보호·대표·managed 기준본의 자동 교체는 허용하지 않는다. 검토용 후보는 비공개 감사 경로에 그대로 보존하고, root lock과 DB backup 아래 별도 temp 사본을 준비한다. 그 사본과 원본을 actual-run manifest에 포함한 뒤 기존 `house_ingest`로 빈 house 목적지에 입고한다. 새 합본의 committed 입고 operation을 keep 근거로 기존 기준본을 `user_quarantine`에 보존한다. 삽입 출처인 다른 사본·보호 분권은 이 교체의 삭제 대상으로 해석하지 않는다.
 
 완료 검증은 실제 house 합본을 현재 원본 file ID의 구간들로 다시 구성해 바이트·SHA와 대조하고, 기준본 보존·후속 본문·회차 경계·중복 삽입, Doctor·미완료 journal과 프로젝트·house·확장 인덱스를 확인한다. 원래의 미리보기 등 본편과 분리하기로 한 외전은 별도 파일로 입고한다. 원본의 해독 불가 바이트를 보존한 경우 이를 정상 텍스트로 교정했다고 보고하지 않는다. 이 명시 승인 실행은 자동 병합·자동 keep 선택 규칙이나 일반 웹 기능을 추가하지 않는다.

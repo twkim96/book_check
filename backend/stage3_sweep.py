@@ -124,14 +124,18 @@ def _title_pairs(library, max_group):
     return pairs, overflow
 
 
-def _content_pairs(library, cache_conn):
+def _content_pairs(library, cache_conn, only_files=None):
     by_sha = {}
     for file_id, row in library.files.items():
         if row["fp_raw_sha256"]:
             by_sha.setdefault(row["fp_raw_sha256"], []).append(file_id)
     map_sha = {r[0]: r[1] for r in cache_conn.execute(
         "SELECT map_id, raw_sha256 FROM maps WHERE map_version = ?", (content_map.MAP_VERSION,))}
-    found, stats = content_map.recall_pairs(cache_conn)
+    map_ids = None
+    if only_files is not None:
+        wanted = {library.files[f]["fp_raw_sha256"] for f in only_files if library.files[f]["fp_raw_sha256"]}
+        map_ids = {map_id for map_id, sha in map_sha.items() if sha in wanted}
+    found, stats = content_map.recall_pairs(cache_conn, map_ids=map_ids)
     pairs = set()
     for (left_map, right_map), _count in found:
         for left in by_sha.get(map_sha.get(left_map), ()):
@@ -144,7 +148,34 @@ def _content_pairs(library, cache_conn):
         for i, left in enumerate(members):
             for right in members[i + 1:]:
                 pairs.add((left, right))
+    if only_files is not None:
+        pairs = {pair for pair in pairs if pair[0] in only_files or pair[1] in only_files}
     return pairs, stats
+
+
+def _ingest_marks(conn):
+    """Latest committed house_ingest operation per file, and the overall latest."""
+    rows = conn.execute(
+        "SELECT file_id, MAX(operation_id) FROM operations WHERE action = 'house_ingest' "
+        "AND state = 'committed' GROUP BY file_id").fetchall()
+    latest = max((row[1] for row in rows), default=0)
+    return {row[0]: row[1] for row in rows}, latest
+
+
+def _watermarks(conn):
+    return {row["scope"]: dict(row) for row in conn.execute("SELECT * FROM recall_watermarks")}
+
+
+def _stage1_pairs(conn, library):
+    """Pairs the stage-1 auditor already made a candidate of, on the current bytes."""
+    found = set()
+    for row in conn.execute(
+        "SELECT candidate_file_id, reference_file_id, left_fingerprint_id, right_fingerprint_id FROM review_items"
+    ):
+        a, b = library.files.get(row[0]), library.files.get(row[1])
+        if a and b and {a["current_fingerprint_id"], b["current_fingerprint_id"]} == {row[2], row[3]}:
+            found.add(_canonical_pair(row[0], row[1]))
+    return found
 
 
 def _legacy_review_pairs(conn, library):
@@ -288,27 +319,53 @@ def _components(pairs):
     return len({entry["component"] for entry in pairs})
 
 
-def sweep_report(db_path, cache_path, *, max_title_group=MAX_TITLE_GROUP, hash_quarantine=True):
+def sweep_report(db_path, cache_path, *, max_title_group=MAX_TITLE_GROUP, hash_quarantine=True, recall=False):
+    """Stage 3 inventory, or with ``recall`` the stage-2 incremental recall.
+
+    Recall looks only at pairs touching files ingested after the watermark
+    (a full sweep under the current detection policy must exist) and leaves
+    out pairs the stage-1 auditor already made a candidate of.
+    """
     conn = open_readonly(db_path)
     try:
         if conn.execute("PRAGMA user_version").fetchone()[0] < 20:
             raise QuarantineReviewError("the sweep needs a schema 20 state DB")
         identity = _db_identity(conn, db_path)
         library = _Library(conn)
+        detection_id = policy_manifest.detection_policy_id()
+        ingest_of, covered = _ingest_marks(conn)
+        watermarks = _watermarks(conn)
+        since, new_files = None, None
+        if recall:
+            full = watermarks.get("full_sweep")
+            if not full or full["detection_policy_version"] != detection_id:
+                raise QuarantineReviewError(
+                    "incremental recall needs a full sweep under the current detection policy")
+            since = full["covered_ingest_operation_id"] or 0
+            incremental = watermarks.get("incremental_recall")
+            if incremental and incremental["detection_policy_version"] == detection_id:
+                since = max(since, incremental["covered_ingest_operation_id"] or 0)
+            new_files = {file_id for file_id, op in ingest_of.items() if op > since and file_id in library.files}
         cache = content_map.connect_cache(cache_path, create=False)
         try:
             maps = _MapCache(cache)
             sources = {}
             title, title_overflow = _title_pairs(library, max_title_group)
-            content, recall_stats = _content_pairs(library, cache)
-            # Pre-cutoff relations are judged again (decision 6); post-cutoff
-            # human ones are kept and classify_pair reports them as such.
-            legacy_decisions = {
-                pair for pair, rows in library.decisions.items()
-                if any(not quarantine_pipeline.is_human_decision(r, library.cutoff) for r in rows)}
-            legacy_reviews = _legacy_review_pairs(conn, library)
-            for name, found in (("title", title), ("content", content),
-                                ("legacy_decision", legacy_decisions), ("legacy_review", legacy_reviews)):
+            content, recall_stats = _content_pairs(library, cache, only_files=new_files)
+            if recall:
+                title = {pair for pair in title if pair[0] in new_files or pair[1] in new_files}
+                stage1 = _stage1_pairs(conn, library)
+                found_sets = (("title", title - stage1), ("content", content - stage1))
+            else:
+                # Pre-cutoff relations are judged again (decision 6); post-cutoff
+                # human ones are kept and classify_pair reports them as such.
+                legacy_decisions = {
+                    pair for pair, rows in library.decisions.items()
+                    if any(not quarantine_pipeline.is_human_decision(r, library.cutoff) for r in rows)}
+                legacy_reviews = _legacy_review_pairs(conn, library)
+                found_sets = (("title", title), ("content", content),
+                              ("legacy_decision", legacy_decisions), ("legacy_review", legacy_reviews))
+            for name, found in found_sets:
                 for pair in found:
                     sources.setdefault(pair, set()).add(name)
             pairs = [classify_pair(library, maps, left, right, found)
@@ -317,7 +374,7 @@ def sweep_report(db_path, cache_path, *, max_title_group=MAX_TITLE_GROUP, hash_q
                          if maps.get(row["fp_raw_sha256"]) is not None)
         finally:
             cache.close()
-        _, items = build_items(conn, hash_files=hash_quarantine)
+        _, items = (None, []) if recall else build_items(conn, hash_files=hash_quarantine)
     finally:
         conn.close()
 
@@ -347,11 +404,18 @@ def sweep_report(db_path, cache_path, *, max_title_group=MAX_TITLE_GROUP, hash_q
     ] + [{"operation_id": op["operation_id"], **op["inventory"]} for op in quarantine_ops]
     manifest = policy_manifest.policy_manifest()
     return {
-        "kind": "stage3_sweep_inventory",
+        "kind": "stage2_recall_inventory" if recall else "stage3_sweep_inventory",
         "tool_version": TOOL_VERSION,
         "read_only": True,
         "db": identity,
         "policy": manifest,
+        "watermark": {
+            "mode": "incremental_recall" if recall else "full_sweep",
+            "since_ingest_operation_id": since,
+            "new_file_count": len(new_files) if new_files is not None else None,
+            "covered_ingest_operation_id": covered,
+            "detection_policy_id": detection_id,
+        },
         "coverage": {
             "active_files": len(library.files),
             "mapped_files": mapped,

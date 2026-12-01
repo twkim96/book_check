@@ -81,6 +81,9 @@ def assess(state_db, cache_path, batch_path, *, house_dir, temp_dir, backup_dir=
         raise QuarantineReviewError("batch assessments must be a list")
     if not batch.get("inventory_sha256"):
         raise QuarantineReviewError("the sweep inventory SHA the verdicts were made on is required")
+    source = batch.get("source", "sweep")
+    if source not in ("sweep", "recall"):
+        raise QuarantineReviewError("batch source must be 'sweep' or 'recall'")
     pair_entries = [e for e in entries if e.get("operation_id") is None]
     op_entries = [e for e in entries if e.get("operation_id") is not None]
     keys = [_pair_key(e.get("left_file_id") or "", e.get("right_file_id") or "") for e in pair_entries]
@@ -88,7 +91,7 @@ def assess(state_db, cache_path, batch_path, *, house_dir, temp_dir, backup_dir=
         raise QuarantineReviewError("each pair or operation may appear once per batch")
     state_db = Path(state_db)
     with mutation_lock_for_roots(house_dir, temp_dir, "stage3-assess"):
-        report = stage3_sweep.sweep_report(state_db, cache_path)
+        report = stage3_sweep.sweep_report(state_db, cache_path, recall=source == "recall")
         if report["inventory_sha256"] != batch["inventory_sha256"]:
             raise QuarantineReviewError("sweep inventory changed since the verdicts were made; re-run sweep")
         pairs = {(p["left_file_id"], p["right_file_id"]): p for p in report["pairs"]}
@@ -134,7 +137,8 @@ def assess(state_db, cache_path, batch_path, *, house_dir, temp_dir, backup_dir=
                         "policy_set_id": report["policy"]["policy_set_id"],
                         "detection_policy_id": report["policy"]["detection_policy_id"],
                         "sweep_counts": report["counts"], "coverage": report["coverage"],
-                        "auto_pairs": auto_pairs,
+                        "auto_pairs": auto_pairs, "source": source,
+                        "watermark": report["watermark"],
                     },
                     db_identity={"schema": decision_store.SCHEMA_VERSION, "path": str(state_db.resolve())},
                 )
@@ -513,8 +517,21 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
     if error is None:
         conn = decision_store.connect_state_db(state_db)
         try:
+            scope = json.loads(conn.execute("SELECT scope_json FROM review_batches WHERE batch_id = ?",
+                                            (batch_id,)).fetchone()[0] or "{}")
+            mark = scope.get("watermark") or {}
             with decision_store.transaction(conn):
                 quarantine_pipeline.finish_batch(conn, batch_id, result=summary)
+                # A finished full sweep covers every ingest up to its inventory;
+                # incremental recall then starts from there.
+                scopes = ["incremental_recall"] if scope.get("source") == "recall" else [
+                    "full_sweep", "incremental_recall"]
+                if mark.get("detection_policy_id"):
+                    for name in scopes:
+                        quarantine_pipeline.advance_watermark(
+                            conn, name, detection_policy_version=mark["detection_policy_id"],
+                            batch_id=batch_id, covered_ingest_operation_id=mark.get("covered_ingest_operation_id"))
+            summary["watermarks"] = scopes if mark.get("detection_policy_id") else []
         finally:
             conn.close()
     return summary

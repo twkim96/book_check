@@ -1,6 +1,6 @@
 # 3단계 정기 sweep과 합본 절차 (1.6.0 설계)
 
-> 상태: **부분 구현.** 버전 정립(1.6.0·`backend/policy_manifest.py`·normalizer 1.3.4)과 내용 지도 cache·보강(`backend/content_map.py`, 회귀 `public_tests/test_content_map.py`)이 구현됐다. `sweep`·`pair-packet`(`backend/stage3_sweep.py`, 회귀 `public_tests/test_stage3_sweep.py`)도 구현됐다. `file_pair` 판정·실행(`backend/stage3_cleanup.py`, 회귀 `public_tests/test_stage3_cleanup.py`)도 구현됐다. 합본과 watermark·`recall`은 미구현이다. 운영 주기는 [AI 직접 검토 운영](../operations/ai-review.md#운영-주기), 격리·판정 DB 관계는 [격리 정리 파이프라인](quarantine-review-pipeline.md), 합본의 원문 구간 규칙은 [중복 판정](../SPEC/duplicate-policy.md)과 [상보적 누락과 합본 후보](../operations/ai-review.md#상보적-누락과-합본-후보)가 기준이다. 진행은 [TODO](../TODO.md#보류된-설계와-계측)에서 관리한다.
+> 상태: **부분 구현.** 버전 정립(1.6.0·`backend/policy_manifest.py`·normalizer 1.3.4)과 내용 지도 cache·보강(`backend/content_map.py`, 회귀 `public_tests/test_content_map.py`)이 구현됐다. `sweep`·`pair-packet`(`backend/stage3_sweep.py`, 회귀 `public_tests/test_stage3_sweep.py`)도 구현됐다. `file_pair` 판정·실행(`backend/stage3_cleanup.py`, 회귀 `public_tests/test_stage3_cleanup.py`)도 구현됐다. 합본(`backend/merge_candidates.py`, 회귀 `public_tests/test_merge_candidates.py`)과 watermark·`recall`도 구현됐다. 남은 것은 외부 리뷰와 실데이터 적용이다. 운영 주기는 [AI 직접 검토 운영](../operations/ai-review.md#운영-주기), 격리·판정 DB 관계는 [격리 정리 파이프라인](quarantine-review-pipeline.md), 합본의 원문 구간 규칙은 [중복 판정](../SPEC/duplicate-policy.md)과 [상보적 누락과 합본 후보](../operations/ai-review.md#상보적-누락과-합본-후보)가 기준이다. 진행은 [TODO](../TODO.md#보류된-설계와-계측)에서 관리한다.
 
 ## 목표
 
@@ -115,19 +115,29 @@
 5. **반영(관리형)**: 후보를 root lock·backup·actual-run manifest 아래 `house_ingest`로 기준본 폴더에 `[복구합본]` 이름으로 입고한다. coverage가 증명된 원본은 **둘 다** 합본을 keep으로 `user_quarantine`한다(2026-12-01 기본값). 증명되지 않은 원본과 보호·대표·managed 판본은 남기고 사유를 기록한다.
 6. **완료 검증**: house의 합본을 manifest로 다시 구성해 바이트·SHA를 대조하고 Doctor·미완료 작업·index를 확인한다.
 
+#### 구현된 합본 세부 (merge-candidates-1)
+
+명령은 `quarantine_review.py merge-build`·`merge-plan`·`merge-apply`다. 2026-11-16 감사와 같은 **기준본 보존·삽입** 모델이다: 기준본 전체를 그대로 두고, 기준본의 줄 경계에 다른 사본의 원문 줄 구간을 끼워 넣는다.
+
+- **manifest**: `{"kind": "merge_manifest", "base": {file_id, raw_sha256}, "insertions": [{"insert_at", "anchor_before"?, "donor": {file_id, raw_sha256}, "spans": [[start, end], ...], "reason"}]}`. 좌표는 엄격 디코딩한 원문(줄바꿈 원형 유지)의 문자 위치다. 삽입 위치는 오름차순이고 서로 달라야 한다.
+- **`merge-build --manifest M --output-dir D`**(상태 DB 읽기 전용, 0700 비공개 디렉터리에 새 파일 2개): 모든 원본이 활성 house TXT이고 fingerprint·실제 바이트·identity가 manifest SHA와 같은지 확인한다. 거부 조건: 삽입 위치가 기준본 줄 경계가 아님, anchor 불일치, 다른 사본 구간이 줄 단위가 아님·BOM 포함·같은 구간 재사용, 삽입이 정규화 500자 미만, 삽입의 100자 탐침 절반 이상이 이미 기준본에 있음(반복 삽입). 후보는 UTF-8로 쓴다. 기준본 재구성(삽입 제거 후 원문과 동일)을 확인하고, 원본마다 후보에 대한 줄 정렬 coverage(99% 이상, 남은 차이 2,000자 이하면 `covered`)와 `merge_needed` 판정 누락을 보고한다.
+- **AI 합류 검토**: 삽입 경계의 앞뒤 회차·중간과 마지막 회차·작품 경계를 읽고 `{"kind": "merge_join_review", "candidate_sha256", "accepted": true, "reason", "read_ranges"}`를 쓴다.
+- **`merge-plan --build B --review R`**(읽기 전용): 리뷰가 이 후보를 승인했는지, build 보고의 manifest가 바뀌지 않았는지 확인하고 현재 파일로 후보를 다시 만들어 SHA를 대조한다. 기준본·다른 사본 쌍마다 같은 바이트의 `merge_needed` 판정이 있어야 한다. 목적지는 기준본 폴더의 `<이름> [복구합본].txt`(비어 있어야 함)이다. `covered`이고 보호·대표·managed 판본·패치 이후 사람 관계가 없는 원본만 격리 목록에 넣고, 나머지는 사유와 함께 남긴다. 실행 수는 입고 1 + 격리 수다.
+- **`merge-apply --plan P --build B --review R --confirm-count N --confirm-plan-sha256 SHA`**: root lock 안에서 계획을 다시 만들어 같아야 시작한다. Doctor·DB backup 뒤 후보를 temp의 `.merge_staging/`에 복사하고, 한 actual run(manifest에 후보와 모든 원본)으로 `house_ingest`한 뒤 격리 대상을 `trash_bin/merged_originals`로 `user_quarantine`한다(keep은 새 합본, keep 근거는 입고 operation, item은 `cleared`·`user_approval:merge:<후보 SHA 앞부분>`). 끝나면 house 합본의 SHA와, 격리 위치의 원본으로 manifest에서 다시 만든 바이트를 대조하고 Doctor·index를 확인한다. 영구 삭제는 다음 2단계 정리가 맡는다.
+
 ## 6. watermark와 `recall`
 
-- 강화 sweep batch가 끝나면 `recall_watermarks`에 `full_sweep`(정책 묶음 ID, 마지막 batch, 그 시점 최대 `house_ingest` operation ID)을 기록한다.
-- `recall --since-watermark`(2단계 기본): watermark 이후 입고 파일 × 서재의 스케치 후보 중 1단계가 후보로 만들지 않았고 유효한 판정·관계가 없는 쌍을 낸다. 끝나면 `incremental_recall` watermark를 올린다.
+- sweep batch가 성공적으로 끝나면(`sweep-apply`) 같은 transaction에서 `full_sweep`과 `incremental_recall` watermark를 탐지 정책 ID, 마지막 batch, sweep 시점의 최대 committed `house_ingest` operation ID로 올린다. 같은 정책에서는 뒤로 가지 않는다(trigger).
+- `sweep --recall`(2단계 증분 회수): 현재 탐지 정책의 `full_sweep` watermark가 없으면 거부한다(전체 sweep이 먼저). 기준점은 두 watermark 중 큰 값이고, 그 뒤에 입고된 활성 파일이 들어간 제목·내용 지도 후보만 본다. 1단계가 현재 바이트로 이미 후보로 만든 쌍(`review_items`)과 패치 이전 관계·격리 operation은 넣지 않는다. 판정 batch는 `"source": "recall"`로 `sweep-assess`에 기록하고, 실행이 끝나면 `incremental_recall`만 올린다.
 
 ## 구현 순서와 인수
 
-1. 버전 정립(1.6.0, 정책 묶음, normalizer 1.3.4)
-2. 내용 지도 cache와 보강 일괄 작업(TXT·EPUB)
-3. `sweep`·`packet --pair`
-4. `assess`·`plan`·`apply`의 `file_pair` 확장
-5. `merge-build`·`merge-verify`와 반영 경로(이전 감사의 합본 반례를 회귀에 포함)
-6. watermark·`recall`
+1. 버전 정립(1.6.0, 정책 묶음, normalizer 1.3.4) — 구현
+2. 내용 지도 cache와 보강 일괄 작업(TXT·EPUB) — 구현
+3. `sweep`·`pair-packet` — 구현
+4. `sweep-assess`·`sweep-plan`·`sweep-apply` — 구현
+5. `merge-build`·`merge-plan`·`merge-apply` — 구현
+6. watermark·`sweep --recall` — 구현
 7. **외부 리뷰**(아래) → 지적 반영
 8. 소량 표본으로 운영 사본 리허설 → 전체 지도 보강 → 강화 sweep → AI 판정 → 승인 → 실행 → 2단계 정리
 

@@ -206,3 +206,70 @@ def test_deferred_folder_quarantine_is_judged_by_the_sweep_and_purged_by_its_pla
                             (op_id,)).fetchone()[0] == "purged"
     finally:
         conn.close()
+
+
+def _ingest(library, roots, name, text):
+    """A real managed house intake (house_ingest journal) of one new file."""
+    import content_map
+    from dedup_mutations import ingest_to_house
+
+    staged = roots["temp_dir"] / name
+    staged.write_text(text, encoding="utf-8")
+    conn = decision_store.connect_state_db(library["state_db"])
+    try:
+        backup = decision_store.backup_state_db(conn, library["state_db"].parent / f"before_{name}.sqlite3")
+        decision_store.issue_actual_run_token(conn, str(backup), house_dir=roots["house_dir"],
+                                              temp_dir=roots["temp_dir"])
+    finally:
+        conn.close()
+    run_id, _ = decision_store.prepare_actual_run(library["state_db"], roots["house_dir"], roots["temp_dir"],
+                                                  manifest_paths=[str(staged)])
+    conn = decision_store.connect_state_db(library["state_db"])
+    try:
+        with decision_store.transaction(conn):
+            row = decision_store.reconcile_file_metadata(conn, staged, source="temp")
+        destination = roots["house_dir"] / name
+        ingest_to_house(conn, source_file_id=row["file_id"], destination=str(destination), run_id=run_id)
+        decision_store.finish_actual_run(conn, run_id, success=True)
+    finally:
+        conn.close()
+    cache = content_map.connect_cache(library["cache"])
+    content_map.store_map(cache, content_map.build_txt_map(destination, encoding="utf-8"))
+    cache.commit()
+    cache.close()
+    return row["file_id"]
+
+
+def test_finished_sweep_sets_watermarks_and_recall_reads_only_new_ingests(library, tmp_path):
+    ids = library["ids"]
+    roots = _roots(library)
+    with pytest.raises(QuarantineReviewError, match="full sweep"):
+        stage3_sweep.sweep_report(library["state_db"], library["cache"], recall=True)
+    report = stage3_sweep.sweep_report(library["state_db"], library["cache"])
+    halves = _pair(report, ids, "left_half", "right_half")
+    batch_id = stage3_cleanup.assess(library["state_db"], library["cache"],
+                                     _batch(tmp_path, report, [_verdict(halves, "merge_needed")]),
+                                     **roots)["batch_id"]
+    plan = stage3_cleanup.build_plan(library["state_db"], batch_id, **roots)
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    summary = stage3_cleanup.apply(library["state_db"], plan_path, index_path=tmp_path / "index.json",
+                                   confirm_count=plan["action_count"],
+                                   confirm_plan_sha256=plan["plan_sha256"], **roots)
+    assert summary["watermarks"] == ["full_sweep", "incremental_recall"]
+    conn = decision_store.connect_state_db(library["state_db"])
+    try:
+        marks = {r["scope"]: dict(r) for r in conn.execute("SELECT * FROM recall_watermarks")}
+    finally:
+        conn.close()
+    assert marks["full_sweep"]["detection_policy_version"] == report["policy"]["detection_policy_id"]
+    assert marks["full_sweep"]["last_batch_id"] == batch_id
+
+    recall = stage3_sweep.sweep_report(library["state_db"], library["cache"], recall=True)
+    assert recall["kind"] == "stage2_recall_inventory" and recall["pairs"] == []
+    new_id = _ingest(library, roots, "새 이름의 사본.txt",
+                     library["paths"]["left_half"].read_text(encoding="utf-8"))
+    recall = stage3_sweep.sweep_report(library["state_db"], library["cache"], recall=True)
+    assert recall["watermark"]["new_file_count"] == 1
+    assert recall["pairs"] and all(new_id in (p["left_file_id"], p["right_file_id"]) for p in recall["pairs"])
+    assert recall["quarantine_ops"] == []

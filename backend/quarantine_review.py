@@ -1336,6 +1336,8 @@ def main(argv=None):
     sweep_parser.add_argument("--max-title-group", type=int, default=64)
     sweep_parser.add_argument("--no-hash", action="store_true", help="do not hash quarantined files")
     sweep_parser.add_argument("--summary", action="store_true", help="omit per-pair detail")
+    sweep_parser.add_argument("--recall", action="store_true",
+                              help="stage-2 incremental recall: only files ingested after the watermark")
     sweep_parser.add_argument("--output", help="new file to write (never overwritten)")
     sweep_assess = sub.add_parser("sweep-assess", help="record a sweep batch of verdicts (DB only)")
     sweep_assess.add_argument("--cache", default=str(CONTENT_MAP_DB))
@@ -1354,6 +1356,23 @@ def main(argv=None):
     sweep_apply.add_argument("--index", default=str(FILE_INDEX))
     sweep_apply.add_argument("--confirm-count", type=int, required=True)
     sweep_apply.add_argument("--confirm-plan-sha256", required=True)
+    merge_build = sub.add_parser("merge-build", help="build and verify a source-span merge candidate")
+    merge_build.add_argument("--manifest", required=True)
+    merge_build.add_argument("--output-dir", required=True, help="existing private (0700) directory")
+    merge_plan = sub.add_parser("merge-plan", help="adoption list for a verified candidate (read-only)")
+    merge_plan.add_argument("--build", required=True, help="merge build report")
+    merge_plan.add_argument("--review", required=True, help="accepted merge_join_review JSON")
+    merge_plan.add_argument("--temp", default=str(TEMP_DIR))
+    merge_plan.add_argument("--output", help="new file to write (never overwritten)")
+    merge_apply = sub.add_parser("merge-apply", help="adopt a confirmed merge (managed intake + quarantine)")
+    merge_apply.add_argument("--plan", required=True)
+    merge_apply.add_argument("--build", required=True)
+    merge_apply.add_argument("--review", required=True)
+    merge_apply.add_argument("--house", default=str(HOUSE_DIR))
+    merge_apply.add_argument("--temp", default=str(TEMP_DIR))
+    merge_apply.add_argument("--index", default=str(FILE_INDEX))
+    merge_apply.add_argument("--confirm-count", type=int, required=True)
+    merge_apply.add_argument("--confirm-plan-sha256", required=True)
     pair_parser = sub.add_parser("pair-packet", help="bounded AI packet for one file pair (read-only)")
     pair_parser.add_argument("--cache", default=str(CONTENT_MAP_DB))
     pair_parser.add_argument("--left", required=True)
@@ -1401,6 +1420,19 @@ def main(argv=None):
                     confirm_plan_sha256=args.confirm_plan_sha256)
             _write_output(payload, getattr(args, "output", None))
             return 0 if payload.get("status", "succeeded") == "succeeded" else 1
+        if args.command in ("merge-build", "merge-plan", "merge-apply"):
+            import merge_candidates
+            if args.command == "merge-build":
+                payload = merge_candidates.build(args.db, args.manifest, args.output_dir)
+            elif args.command == "merge-plan":
+                payload = merge_candidates.build_plan(args.db, args.build, args.review, temp_dir=Path(args.temp))
+            else:
+                payload = merge_candidates.apply(
+                    args.db, args.plan, args.build, args.review, house_dir=Path(args.house),
+                    temp_dir=Path(args.temp), index_path=Path(args.index),
+                    confirm_count=args.confirm_count, confirm_plan_sha256=args.confirm_plan_sha256)
+            _write_output(payload, getattr(args, "output", None))
+            return 0
         if args.command in ("sweep-assess", "sweep-plan", "sweep-apply"):
             import stage3_cleanup
             if args.command == "sweep-assess":
@@ -1421,7 +1453,7 @@ def main(argv=None):
             if args.command == "sweep":
                 payload = stage3_sweep.sweep_report(
                     args.db, args.cache, max_title_group=args.max_title_group,
-                    hash_quarantine=not args.no_hash)
+                    hash_quarantine=not args.no_hash, recall=args.recall)
                 if args.summary:
                     payload.pop("pairs")
                     payload.pop("quarantine_ops")

@@ -5,7 +5,7 @@
 
 export const SUPPORTED_EXTENSIONS = [".txt", ".epub", ".pdf"];
 
-export const NORMALIZER_VERSION = "1.3.3";
+export const NORMALIZER_VERSION = "1.3.4";
 
 export const PASS_MARKER = "〔P〕";
 

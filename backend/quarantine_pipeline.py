@@ -67,6 +67,29 @@ def create_batch(conn, *, kind, tool_version, policy_version, scope=None, invent
     return batch_id
 
 
+def advance_watermark(conn, scope, *, detection_policy_version, batch_id, covered_ingest_operation_id):
+    """Record that ``scope`` has covered ingests up to an operation ID.
+
+    The trigger refuses to move backwards under one detection policy; a new
+    policy starts a new line (a full sweep is due again).
+    """
+    _require_transaction(conn)
+    row = conn.execute("SELECT * FROM recall_watermarks WHERE scope = ?", (scope,)).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO recall_watermarks(scope, detection_policy_version, last_batch_id, "
+            "covered_ingest_operation_id) VALUES (?, ?, ?, ?)",
+            (scope, detection_policy_version, batch_id, covered_ingest_operation_id or None))
+        return
+    if (row["detection_policy_version"] == detection_policy_version
+            and (row["covered_ingest_operation_id"] or 0) >= (covered_ingest_operation_id or 0)):
+        return  # already at or past this point under the same policy
+    conn.execute(
+        "UPDATE recall_watermarks SET detection_policy_version = ?, last_batch_id = ?, "
+        "covered_ingest_operation_id = ?, updated_at = CURRENT_TIMESTAMP WHERE scope = ?",
+        (detection_policy_version, batch_id, covered_ingest_operation_id or None, scope))
+
+
 def finish_batch(conn, batch_id, *, result, report_path=None):
     _require_transaction(conn)
     cursor = conn.execute(
