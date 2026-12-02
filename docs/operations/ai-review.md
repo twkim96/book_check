@@ -45,14 +45,14 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py merge-apply --p
 2. **대상 고정.** committed `user_quarantine`·`exact_quarantine`·`human_quarantine` 중 처분되지 않은 것이 대상이다. schema 20에서는 `quarantine_items`의 상태가 `purged`·`restored`가 아닌 것이다. 각 대상의 operation ID, 격리 경로와 현재 identity·SHA, keep과 현재 활성 keep까지의 계보를 inventory로 고정한다(`queue`의 `inventory_sha256`). 운영 DB 전체 사본은 장시간 기계 비교가 필요할 때만 만든다.
 3. **읽기 전 분류.** 파일 본문을 AI가 읽기 전에 기록만으로 나눈다(`queue`의 `auto_clear`·`needs_ai`·`blocked`와 `reasons`).
    - 3단계로 넘김: `user_approved_discard` 폴더의 격리. 사용자가 이미 폐기를 승인했으므로 2단계에서 AI가 읽지 않지만 영구 삭제도 하지 않는다(`plan`의 `sweep_deferred`). 3단계 sweep에서 AI가 읽고 판정한 뒤 영구 삭제한다.
-   - 바로 정리 가능: exact이고 현재 keep이 활성이며 양쪽 raw SHA가 다시 같다. 또는 본문 격리이고 양방향 근거와 copy_selection 결과가 `policy_default`·`prefer_copy`이며 keep 활성, 보호·대표·판본·사람 관계와 충돌이 없다.
+   - 바로 정리 가능: exact이고 현재 keep이 활성이며 양쪽 raw SHA가 다시 같다. 또는 본문 격리이고 양방향 근거와 현행 사본 선택 결과가 `policy_default`·`prefer_copy`이며 keep 활성, 보호·대표·판본·사람 관계와 충돌이 없다. 이전 사본 선택 정책으로만 확보한 기계 근거는 `--compute`로 현재 양쪽 파일을 재검증하거나 AI가 확인한다.
    - AI 확인: copy_selection `ai_review`·`ai_review_merge`, 근거가 단방향뿐이거나 없음(과거 정책 격리), keep이 교체돼 계보가 1단계 이상, 보호·대표·판본·사람 관계와 연결, 이전 AI 판정이 없거나 SHA가 바뀜.
    - 보류: 파일 누락, identity 변경, 계보 단절, 읽기 실패. 이유를 남기고 처분하지 않는다.
-4. **AI 확인.** `packet`이 낸 차이 구간과 앞뒤 문맥, 회차 경계, 시작·끝을 먼저 읽는다. 필요할 때만 [후보와 직접 읽기](#후보와-직접-읽기)의 기준으로 범위를 넓힌다.
+4. **AI 확인.** `packet`이 낸 차이 구간과 앞뒤 문맥, 회차 경계, 시작·끝을 먼저 읽는다. 현재 격리본과 keep 양쪽 SHA가 기록과 일치할 때 과거 차이 좌표를 사용한다. SHA가 다르면 `packet --compute`로 현재 차이 구간을 다시 계산한다. 필요할 때만 [후보와 직접 읽기](#후보와-직접-읽기)의 기준으로 범위를 넓힌다.
 5. **판정 기록.** 판정마다 양쪽 file ID, 현재 raw SHA, 읽은 구간, 근거 파일 SHA를 남긴다(`assess`). 같은 SHA의 유효한 판정은 다음 정리에서 다시 읽지 않는다(`queue`의 `assessed`).
 6. **실행 목록과 승인.** 영구 삭제·교체·복원·합본 보류·사람 검토 목록과 수량·용량을 사용자에게 제시하고(`plan`), 사용자가 수량과 plan SHA를 한 번 확인하면 그 범위만 실행한다(`apply`).
-7. **실행.** 영구 삭제는 [웹 관리의 선택 삭제](review.md#웹-관리-선택-대상과-계획-확인), 교체는 [보관본 교체](review.md#검토한-같은-작품의-보관본-교체), 복원은 [관리형 복원](review.md#복원), 합본은 [합본 반영](review.md#검증한-합본의-서재-반영)을 따른다.
-8. **완료 확인.** 파일·journal, Doctor, 미완료 작업, 프로젝트·house·확장 index를 확인하고 대상 수, 바로 정리한 수, AI가 읽은 쌍 수, 오탐 수, 보류 수를 따로 보고한다.
+7. **실행.** 영구 삭제는 [웹 관리의 선택 삭제](review.md#웹-관리-선택-대상과-계획-확인), 교체는 [보관본 교체](review.md#검토한-같은-작품의-보관본-교체), 복원은 [관리형 복원](review.md#복원), 합본은 [합본 반영](review.md#검증한-합본의-서재-반영)을 따른다. 배치 복원은 승인한 keep SHA를 원본 소비 직전까지 검증한다. 끊어진 심볼릭 링크도 원래 경로의 점유로 처리한다.
+8. **완료 확인.** 파일·journal, Doctor, 미완료 작업, 프로젝트·house·확장 index를 확인하고 대상 수, 바로 정리한 수, AI가 읽은 쌍 수, 오탐 수, 보류 수를 따로 보고한다. `replacement_resume_pending`이면 배치가 열려 있다. 차단 원인을 해소한 뒤 같은 배치의 계획을 다시 만들고 승인한다. sweep에 포함된 교체도 재개되기 전까지 배치와 watermark를 그대로 둔다.
 
 ### DB에서 확인할 위치
 

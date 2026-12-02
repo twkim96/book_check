@@ -1575,6 +1575,7 @@ def _process_items_authorized(
         status=(
             "needs_review"
             if dedup_summary.get("review_queue_move_count", 0)
+            or dedup_summary.get("blocked_intake_paths")
             or dedup_summary.get("managed_report_only_count", 0)
             else "succeeded"
         ),
@@ -1587,6 +1588,10 @@ def _process_items_authorized(
     blocked_intake_paths = {
         normalize_nfc(os.path.abspath(os.fspath(path)))
         for path in dedup_summary.get("blocked_intake_paths", ())
+    }
+    copy_review_hold_paths = {
+        normalize_nfc(os.path.abspath(os.fspath(path)))
+        for path in dedup_summary.get("copy_review_hold_paths", ())
     }
     post_intake_exact_candidate_paths = {
         normalize_nfc(os.path.abspath(os.fspath(path)))
@@ -1654,10 +1659,11 @@ def _process_items_authorized(
                     path.startswith(source_norm + os.sep) for path in blocked_intake_paths))
             ):
                 skipped_count += 1
-                f_log.write(
-                    f"[{get_now()}] 중복 관계가 여러 관리 작품과 충돌하여 입고 차단: "
-                    f"{src_path}\n"
-                )
+                copy_review_hold = source_norm in copy_review_hold_paths or (
+                    os.path.isdir(src_path) and any(
+                        path.startswith(source_norm + os.sep) for path in copy_review_hold_paths))
+                reason = "copy_selection_needs_review" if copy_review_hold else "managed_duplicate_identity_conflict"
+                f_log.write(f"[{get_now()}] 중복 검토로 입고 보류 ({reason}): {src_path}\n")
                 emit_folderling_event(
                     event_callback,
                     "intake_item",
@@ -1665,7 +1671,7 @@ def _process_items_authorized(
                     index=item_index,
                     total=item_total,
                     path=src_path,
-                    reason="managed_duplicate_identity_conflict",
+                    reason=reason,
                 )
                 continue
             if not is_pass and should_skip_source_item(item):

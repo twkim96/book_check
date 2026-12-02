@@ -13,6 +13,7 @@ from dedup_episode_relation import (
     classify_dedup_coordinate_relation,
     classify_loose_title_upgrade_relation,
 )
+from copy_selection import COPY_SELECTION_VERSION
 from mutation_io import (
     assert_mutation_lock_held,
     contained_anchor_proof_sufficient,
@@ -2345,7 +2346,7 @@ def _ordered_body_commit_evidence(proof, reverse_proof, *, classification, coord
     from duplicate_auditor import AUDITOR_VERSION, PAIR_POLICY_VERSION
 
     copy = proof.copy_selection or {
-        "version": "copy-selection-v2", "action": "normalized_equal", "preferred_side": None,
+        "version": COPY_SELECTION_VERSION, "action": "normalized_equal", "preferred_side": None,
     }
     payload = {
         "classification": classification,
@@ -2788,7 +2789,7 @@ def apply_ordered_body_quarantine(
     )
     coverage = proof.coverage
     copy_evidence = {
-        **(proof.copy_selection or {"version": "copy-selection-v2", "action": "normalized_equal"}),
+        **(proof.copy_selection or {"version": COPY_SELECTION_VERSION, "action": "normalized_equal"}),
         "origin": "deterministic_copy_selection",
         "source_file_id": discard_file_id, "keep_file_id": keep_file_id,
         "source_raw_sha256": proof.source_file_evidence.sha256,

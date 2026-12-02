@@ -15,12 +15,14 @@ from text_preview import (
     ordered_body_alignment, ordered_body_coverage_sufficient,
 )
 
-COPY_SELECTION_VERSION = "copy-selection-v2"
+COPY_SELECTION_VERSION = "copy-selection-v3"
 MATERIAL_GAP_CHARS = 2_048
 MAX_COPY_CHARS = 64_000_000
 MAX_SEARCH_CHARS = 128_000_000
 MAX_INSPECTED_GAPS = 16
-_CHAPTER = re.compile(r"^(?:[#<〈]*(?:EP[.]?|제)?\d+(?:화|회|장|권|[.>〉-])|외전\d+화)", re.I)
+_CHAPTER_MARKER = r"(?:[#<〈]*(?:EP[.]?|제)?\d+(?:화|회|장|권)|외전\d+화)"
+_CHAPTER = re.compile("^" + _CHAPTER_MARKER, re.I)
+_BARE_CHAPTER = re.compile(_CHAPTER_MARKER + r"[.>〉-]*", re.I)
 _NOISE = re.compile(
     r"^(?:[─━=*_\-]{4,}|[⚠※]*공유금지[,·]?개인소장|"
     r"[.]*번호:\d+글쓴이:.*조회:\d+날짜:.*)$"
@@ -56,8 +58,14 @@ def _is_chapter(line):
     return len(line) <= 160 and bool(_CHAPTER.match(line))
 
 
+def _is_content_line(line):
+    # Keep everything written after a marker. In particular, numbered prose
+    # and chapter titles can themselves contain unrepeated material.
+    return not _NOISE.fullmatch(line) and not _BARE_CHAPTER.fullmatch(line)
+
+
 def _content(lines):
-    return "".join(line for line in lines if not _NOISE.fullmatch(line) and not _is_chapter(line))
+    return "".join(line for line in lines if _is_content_line(line))
 
 
 def assess_copy_pair(left, right):
@@ -101,14 +109,12 @@ def assess_copy_pair(left, right):
     # Gap text is searched with separators and chapter headings removed
     # (_content), so the haystack must be filtered the same way; otherwise one
     # divider line inside a repeated block hides the repeat.
-    def _kept(line):
-        return not _NOISE.fullmatch(line) and not _is_chapter(line)
     content_texts = tuple(_content(s.lines) for s in sequences)
     content_offsets = []
     for s_ in sequences:
         running = [0]
         for line in s_.lines:
-            running.append(running[-1] + (len(line) if _kept(line) else 0))
+            running.append(running[-1] + (len(line) if _is_content_line(line) else 0))
         content_offsets.append(running)
     counts = tuple(Counter(s.lines) for s in sequences)
     # Three independently unique matched lines at each flank prevent a single
@@ -133,12 +139,11 @@ def assess_copy_pair(left, right):
     for n, ((pi, pj), (ni, nj)) in enumerate(zip(boundaries, boundaries[1:])):
         ranges = ((pi+1, ni), (pj+1, nj))
         lengths = [offsets[s][b]-offsets[s][a] for s, (a, b) in enumerate(ranges)]
-        if max(lengths, default=0) < 512:
+        if not any(lengths):
             continue
         gaps.append((max(lengths), n, ranges, lengths))
-    # Short common islands can split a missing chapter into several sub-2K
-    # gaps. Coalesce substantial gaps across a bounded nearby island, while
-    # leaving isolated small word/line edits under the existing 95% contract.
+    # Even sub-512-character gaps can make up a missing scene. Coalesce
+    # nearby gaps before applying the material threshold to unmatched text.
     merged = []; components = {}
     for gap in gaps:
         if merged:
@@ -159,10 +164,14 @@ def assess_copy_pair(left, right):
     def material(lines, text):
         return len(text) >= MATERIAL_GAP_CHARS or (
             len(text) >= 512 and any(_is_chapter(line) for line in lines))
+    def unmatched_text(side, gap_index):
+        lines = sequences[side].lines
+        ranges = (pair[side] for pair in components[gap_index])
+        return "".join(_content(lines[start:end]) for start, end in ranges)
+
     inspected = {n for _, n, _, _ in significant}
-    uninspected = sum(any(material(sequences[side].lines[a:b],
-                                  _content(sequences[side].lines[a:b]))
-                            for side, (a, b) in enumerate(ranges))
+    uninspected = sum(any(material(sequences[side].lines[a:b], unmatched_text(side, n))
+                          for side, (a, b) in enumerate(ranges))
                       for _, n, ranges, _ in gaps if n not in inspected)
     unresolved = uninspected > 0
     details = []; holes = set(); extensions = set(); unique_sides = set()
@@ -172,8 +181,7 @@ def assess_copy_pair(left, right):
         near_start, near_end = n == 0, end_n == len(alignment)
         paired_flanks = not near_start and not near_end and flank(n-1, -1) and flank(end_n, 1)
         contents = [_content(sequences[s].lines[a:b]) for s, (a, b) in enumerate(ranges)]
-        unmatched = ["".join(_content(sequences[s].lines[ranges[s][0]:ranges[s][1]])
-                              for ranges in components[n]) for s in (0, 1)]
+        unmatched = [unmatched_text(side, n) for side in (0, 1)]
         local_revision = False
         if min(map(len, contents)) >= 512 and max(map(len, contents)) <= 8_192:
             try:

@@ -197,7 +197,7 @@ def test_ordered_body_auto_quarantine_stores_its_pinned_proof(tmp_path):
     evidence = _evidence(state_db, op["operation_id"])
     assert evidence["evidence_source"] == "commit"
     assert evidence["forward_coverage_ppm"] >= 950_000
-    assert evidence["copy_selection_version"] == "copy-selection-v2"
+    assert evidence["copy_selection_version"] == "copy-selection-v3"
     assert evidence["coordinate_mode"] == "same_coordinates"
     assert evidence["pair_policy_version"]
     assert evidence["completeness"] in ("full", "one_direction")

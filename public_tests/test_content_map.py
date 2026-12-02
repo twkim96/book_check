@@ -251,6 +251,17 @@ def test_policy_ids_are_stable_and_follow_component_versions(monkeypatch):
     assert changed["policy_set_id"] != first["policy_set_id"]
     assert policy_manifest.judgment_major("sweep-1.0") == "sweep-1"
     assert policy_manifest.judgment_major("quarantine-cleanup-1.0") == "quarantine-cleanup-1"
+    assert policy_manifest.judgment_major("quarantine-cleanup-1.1") == "quarantine-cleanup-1"
+
+
+def test_copy_selection_revision_changes_judgment_without_invalidating_detection(monkeypatch):
+    import copy_selection
+
+    current = policy_manifest.policy_manifest()
+    monkeypatch.setattr(copy_selection, "COPY_SELECTION_VERSION", "copy-selection-v2")
+    previous = policy_manifest.policy_manifest()
+    assert previous["detection_policy_id"] == current["detection_policy_id"]
+    assert previous["policy_set_id"] != current["policy_set_id"]
 
 
 # ---- content map v2 (external review 2026-12-01)
@@ -289,6 +300,17 @@ def test_txt_anchors_point_at_raw_lines_for_every_encoding(tmp_path):
             assert normalized[norm_offset:norm_offset + len(token)] == token
             assert raw[:raw_offset].count(b"\n") == line - 1
         assert [c[3] for c in built.features["chapters"]] == ["제1화 시작", "제2화 다음"]
+
+
+def test_map_v2_keeps_its_chapter_profile_and_numbered_anchors(tmp_path):
+    path = tmp_path / "chapter.txt"
+    path.write_text("1. 번호가 붙은 문장\n제2화 제목\n", encoding="utf-8")
+    built = cm.build_txt_map(path, encoding="utf-8")
+
+    assert built.features["profile"] == "cmp-1e0b5f6a59011cb8"
+    assert [chapter[3] for chapter in built.features["chapters"]] == [
+        "1. 번호가 붙은 문장", "제2화 제목",
+    ]
 
 
 def test_damaged_text_reports_where_strict_decoding_failed(tmp_path):

@@ -21,6 +21,7 @@ import sqlite3
 import sys
 import unicodedata
 
+from copy_selection import COPY_SELECTION_VERSION, UNIQUE_MATERIAL_KINDS
 import quarantine_pipeline
 from mutation_io import inspect_regular_file, opened_regular_file_nofollow
 from text_preview import (
@@ -33,7 +34,7 @@ from state_repository import sqlite_file_uri
 
 TOOL_VERSION = "quarantine-review-1"
 # Major version gates reuse of recorded AI opinions (see design doc).
-POLICY_VERSION = "quarantine-cleanup-1.0"
+POLICY_VERSION = "quarantine-cleanup-1.1"
 SUPPORTED_SCHEMA_VERSIONS = (19, 20)
 QUARANTINE_ACTIONS = ("user_quarantine", "exact_quarantine", "human_quarantine")
 # Items cleared only because they sit in trash_bin/user_approved_discard.
@@ -47,10 +48,11 @@ DISPOSAL_ACTIONS = {
 }
 PURGE_REVALIDATION_ACTION = "user_approved_purge_revalidation"
 AUTO_COPY_ACTIONS = ("policy_default", "prefer_copy", "normalized_equal")
-# Missing or one-directional legacy evidence can be replaced by an in-memory
-# copy-selection run; any other reason still needs an AI read.
+# Incomplete or outdated machine evidence can be replaced by a fresh
+# copy-selection run. Existing evidence of unique material still needs a read.
 RECOMPUTABLE_REASONS = frozenset({
     "evidence_missing", "coverage_missing", "one_direction_evidence", "copy_selection_missing",
+    "copy_selection_policy_changed",
 })
 HOLD_DISPOSITIONS = frozenset({"preserve", "ai_followup", "human"})
 MAX_LINEAGE_DEPTH = 16
@@ -507,7 +509,9 @@ def _evidence_reasons(evidence):
         reasons.append(f"copy_selection_{action}")
     elif evidence.get("preferred_role") == "discard":
         reasons.append("copy_selection_prefers_discard")
-    from copy_selection import UNIQUE_MATERIAL_KINDS
+    if (action in {"policy_default", "prefer_copy"}
+            and evidence.get("copy_selection_version") != COPY_SELECTION_VERSION):
+        reasons.append("copy_selection_policy_changed")
     if any(isinstance(gap, dict) and gap.get("role") == "discard"
            and gap.get("kind") in UNIQUE_MATERIAL_KINDS for gap in evidence.get("gaps") or ()):
         # The quarantined copy holds text the keep lacks (e.g. a unique
@@ -547,6 +551,7 @@ def _evidence_rank(summary):
     return (
         summary.get("side_by_sha") is True,
         _valid_copy_selection(summary),
+        bool(summary.get("normalized_equal")) or summary.get("copy_selection_version") == COPY_SELECTION_VERSION,
         _bidirectional(summary),
         summary.get("forward_coverage") is not None,
         summary.get("reverse_coverage") is not None,
@@ -583,6 +588,7 @@ def summary_from_evidence_row(row):
         "copy_selection_reason": None, "preferred_role": row["copy_selection_preferred_role"],
         "gaps": gaps if isinstance(gaps, list) else [], "uninspected_material_gaps": None,
         "evidence_sha256": row["evidence_sha256"],
+        "bound_raw_sha256": {"discard": row["discard_raw_sha256"], "keep": row["keep_raw_sha256"]},
     }
 
 
@@ -609,7 +615,10 @@ def pair_candidates(review_rows, cache_rows, *, discard_file_id, discard_fp_id, 
                 candidates.append(summarize_evidence(
                     {"copy_selection": proof, "classification": payload.get("classification")},
                     discard_side=side, source="review_items",
-                    extra={**base, "side_by_sha": True, "revalidated": True}))
+                    extra={**base, "side_by_sha": True, "revalidated": True,
+                           "bound_raw_sha256": ({"discard": discard_raw, "keep": keep_raw}
+                               if proof.get("source_raw_sha256") and proof.get("keep_raw_sha256")
+                               else None)}))
         record = {k: v for k, v in payload.items() if k != "copy_selection_revalidated"}
         if not record:
             continue
@@ -623,7 +632,9 @@ def pair_candidates(review_rows, cache_rows, *, discard_file_id, discard_fp_id, 
             continue
         side, verified = bound
         candidates.append(summarize_evidence(record, discard_side=side, source="review_items",
-                                             extra={**base, "side_by_sha": verified}))
+                                             extra={**base, "side_by_sha": verified,
+                                                    "bound_raw_sha256": ({"discard": discard_raw, "keep": keep_raw}
+                                                                         if verified else None)}))
     for row in cache_rows:
         payload = _json(row["evidence_json"])
         row_fps = (row["left_fingerprint_id"], row["right_fingerprint_id"])
@@ -637,6 +648,7 @@ def pair_candidates(review_rows, cache_rows, *, discard_file_id, discard_fp_id, 
             "classification": row["classification"], "auditor_version": row["auditor_version"],
             "configuration_hash": row["configuration_hash"], "completed": bool(row["completed"]),
             "side_by_sha": verified, "against": target, "keep_file_id": keep_file_id,
+            "bound_raw_sha256": {"discard": discard_raw, "keep": keep_raw} if verified else None,
         }))
     return candidates
 
@@ -1285,13 +1297,13 @@ def packet(db_path, operation_id, *, compute_copy_selection=False, context_lines
             "normalized_chars": maps[role].total, "edges": _edge_excerpts(maps[role], edge_chars),
         }
     evidence = item.get("evidence") or {}
-    # Recorded gap coordinates belong to the keep they were computed against;
-    # after a lineage move they do not describe the current keep's text.
-    gaps_match_keep = evidence.get("against") == "current_keep" or not item.get("lineage_depth")
-    gaps = (evidence.get("gaps") or []) if gaps_match_keep else []
+    # Coordinates apply only to the exact bytes checked and read above.
+    checked_shas = {"discard": discard.get("current_sha256"), "keep": keep.get("current_sha256")}
+    gaps_match_pair = all(checked_shas.values()) and evidence.get("bound_raw_sha256") == checked_shas
+    gaps = (evidence.get("gaps") or []) if gaps_match_pair else []
     gap_source = "recorded" if gaps else None
-    if not gaps_match_keep and evidence.get("gaps"):
-        result["reading"]["recorded_gaps_skipped"] = "computed against an earlier keep"
+    if not gaps_match_pair and evidence.get("gaps"):
+        result["reading"]["recorded_gaps_skipped"] = "not bound to the checked discard and keep bytes"
     if not gaps and compute_copy_selection:
         computed = _compute_copy_evidence(discard, keep)
         if computed is None:

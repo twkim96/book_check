@@ -214,6 +214,17 @@ def test_recorded_bidirectional_copy_selection_auto_clears_and_holds_stay(tmp_pa
             )
     finally:
         conn.close()
+    stale = _items(quarantine_review.queue_report(state_db))[ops["body"]]
+    assert stale["category"] == "needs_ai"
+    assert "copy_selection_policy_changed" in stale["reasons"]
+
+    from copy_selection import COPY_SELECTION_VERSION
+
+    evidence["copy_selection"]["version"] = COPY_SELECTION_VERSION
+    with decision_store.connect_state_db(state_db) as conn:
+        with decision_store.transaction(conn):
+            conn.execute("UPDATE review_items SET evidence_json = ? WHERE candidate_file_id = ?",
+                         (json.dumps(evidence), ids["body"]))
     assert _items(quarantine_review.queue_report(state_db))[ops["body"]]["category"] == "auto_clear"
 
     # Discard-preferring selection or an AI hold folder never auto-clears.
@@ -370,3 +381,37 @@ def test_commit_evidence_keeps_the_pinned_reverse_proof():
         proof, reverse, classification="near_identical", coordinate_mode="same_coordinates",
     )
     assert summary["reverse_coverage"]["coverage_ppm"] == 985_000
+
+
+def test_packet_recomputes_recorded_gaps_after_keep_refingerprint(tmp_path):
+    state_db, ids, ops, paths, _ = _quarantine_fixture(tmp_path)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        op = conn.execute("SELECT * FROM operations WHERE operation_id = ?", (ops["body"],)).fetchone()
+        keep_sha = _sha(paths["keep"])
+        evidence = {"left_raw_sha256": op["source_sha256"], "right_raw_sha256": keep_sha,
+                    "copy_selection": {"version": "copy-selection-v2", "gaps": [
+                        {"side": "right", "normalized_range": [0, 10]}]}}
+        with decision_store.transaction(conn):
+            conn.execute(
+                "INSERT INTO review_items(candidate_file_id, reference_file_id, left_fingerprint_id, "
+                "right_fingerprint_id, classification, state, evidence_json) VALUES (?,?,?,?,?,?,?)",
+                (ids["body"], ids["keep"], op["expected_fingerprint_id"],
+                 op["expected_keep_fingerprint_id"], "ordered_body_match", "superseded", json.dumps(evidence)))
+        original = quarantine_review.packet(state_db, ops["body"])
+        assert original["reading"]["gap_source"] == "recorded"
+        assert original["reading"]["gap_excerpts"]
+        Path(paths["keep"]).write_text(_body("공통") + "새로운 장면\n" * 100, encoding="utf-8")
+        _register(conn, Path(paths["keep"]), "house")
+    finally:
+        conn.close()
+
+    result = quarantine_review.packet(state_db, ops["body"], compute_copy_selection=True)
+    assert result["item"]["lineage_depth"] == 0
+    assert "keep_changed_since_quarantine" in result["item"]["reasons"]
+    assert result["item"]["evidence"]["gaps"]
+    assert result["reading"]["gap_source"] == "computed"
+    assert result["computed_evidence"]["computed_on_sha256"]["keep"] == _sha(paths["keep"])
+    without_compute = quarantine_review.packet(state_db, ops["body"])
+    assert without_compute["reading"]["gap_excerpts"] == []
+    assert "recorded_gaps_skipped" in without_compute["reading"]

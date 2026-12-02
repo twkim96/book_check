@@ -2,6 +2,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
+
 import copy_selection
 import decision_store
 import duplicate_auditor
@@ -320,5 +322,126 @@ def test_a_cached_pre_policy_ordered_result_for_normalized_equal_txt_is_strong(t
     assert {r['classification'] for r in first.results} == {'text_equivalent'}
     with decision_store.connect_state_db(db) as c:   # as an older policy would have cached it
         c.execute("UPDATE pair_cache SET classification = 'ordered_body_match'")
+    args.cache_write = False
+    readonly = duplicate_auditor.run_audit(args)
+    assert readonly.stats["pair_cache_hits"] == 1
+    assert {r['classification'] for r in readonly.results} == {'text_equivalent'}
+    args.cache_write = True
     again = duplicate_auditor.run_audit(args)
     assert {r['classification'] for r in again.results} == {'text_equivalent'}
+
+
+def _middle_passage_cases(base):
+    fragments = [_lines(25000 + i * 4, 25004 + i * 4) for i in range(10)]
+    islands = [f"같은장면에들어있는공통문장입니다{i:02d}" for i in range(10)]
+    split = [line for passage, island in zip(fragments, islands) for line in [*passage, island]]
+    numbered = [f"{i}. {line}" for i, line in enumerate(_lines(25000, 25035), 1)]
+    return [(split, islands), (numbered, [])]
+
+
+@pytest.mark.parametrize("case", [0, 1], ids=["short-common-islands", "numbered-prose"])
+def test_material_middle_passage_is_preserved_during_intake(tmp_path, case):
+    base = _lines()
+    middle, shared = _middle_passage_cases(base)[case]
+    older = base[:2000] + middle + base[2000:]
+    newer = base[:2000] + shared + base[2000:] + ["101화"] + _lines(8000, 8100)
+    house, temp, db, index, reference = _prepare_managed_reference(
+        tmp_path, "장면누락 1-100 完.txt", "\n".join(older))
+    incoming = temp / "장면누락 1-100 完 [배포].txt"
+    incoming.write_text("\n".join(newer), encoding="utf-8")
+
+    summary = _run(house, temp, db, index)
+
+    assert summary["ordered_body_quarantine_count"] == 0
+    assert reference.is_file() and incoming.is_file()
+    with decision_store.connect_state_db_readonly(db) as conn:
+        [review] = conn.execute("SELECT evidence_json FROM review_items").fetchall()
+        selection = json.loads(review[0])["copy_selection"]
+        assert selection["action"] == "ai_review_merge"
+        assert any(gap["kind"] == "anchored_missing_passage_candidate"
+                   for gap in selection["gaps"])
+
+
+def test_folderling_keeps_copy_merge_review_in_temp(tmp_path):
+    from folderling import process_items
+
+    older = _lines()
+    newer = older[:2000] + older[2060:] + _lines(7000, 7200)
+    house, temp, db, _, reference = _prepare_managed_reference(
+        tmp_path, "합본검토 1-100 完.txt", "\n".join(older))
+    incoming = temp / "합본검토 1-100 完 [배포].txt"
+    incoming.write_text("\n".join(newer), encoding="utf-8")
+
+    result = process_items(str(temp), str(house), str(tmp_path), state_db_path=str(db))
+
+    assert result["failure_count"] == 0
+    with decision_store.connect_state_db_readonly(db) as conn:
+        [review] = conn.execute("SELECT state, evidence_json FROM review_items").fetchall()
+        assert review["state"] == "pending"
+        assert json.loads(review["evidence_json"])["copy_selection"]["action"] == "ai_review_merge"
+        assert not conn.execute("SELECT 1 FROM operations WHERE action='house_ingest'").fetchone()
+    assert reference.is_file() and incoming.is_file()
+
+
+def test_folderling_keeps_normalized_multi_representative_conflict_in_temp(tmp_path):
+    from folderling import process_items
+    from public_tests.test_strong_review_convergence_1_4_17 import _add_text
+
+    body = "\n".join(_lines())
+    house, temp, db, _, reference = _prepare_managed_reference(
+        tmp_path, "대표충돌 1-100 完.txt", body)
+    second = house / "other" / "다른제목 1-100 완.txt"
+    incoming = temp / "대표충돌 1-100 完 [배포].txt"
+    incoming.write_text(body.replace("\n", " \n"), encoding="utf-8")
+    with decision_store.connect_state_db(db) as conn:
+        representative = _add_text(conn, second, "house", body.replace("\n", "\r\n"))
+        with decision_store.transaction(conn):
+            work = conn.execute("INSERT INTO works(display_title) VALUES ('다른제목')").lastrowid
+            variant = conn.execute(
+                "INSERT INTO variants(work_bucket_id, variant_kind) VALUES (?, 'base')",
+                (work,)).lastrowid
+            conn.execute(
+                "UPDATE files SET variant_id=?, assignment_state='managed', "
+                "assignment_origin='human_decision', protected=1 WHERE file_id=?",
+                (variant, representative["file_id"]))
+            conn.execute(
+                "INSERT INTO representatives(variant_id, file_id) VALUES (?, ?)",
+                (variant, representative["file_id"]))
+
+    events = []
+    result = process_items(
+        str(temp), str(house), str(tmp_path), state_db_path=str(db), event_callback=events.append)
+
+    assert result["failure_count"] == 0
+    [dedup] = [event for event in events if event.get("phase") == "dedup_result"]
+    assert dedup["multi_representative_conflict_count"] == 1
+    assert reference.is_file() and second.is_file() and incoming.is_file()
+
+
+@pytest.mark.parametrize("byte_identical", [True, False], ids=["raw-exact", "normalized-equal"])
+def test_intake_does_not_quarantine_a_pair_the_user_restored_via_third_keep(tmp_path, byte_identical):
+    from public_tests.test_strong_review_convergence_1_4_17 import _add_text
+
+    body = "\n".join(_lines())
+    house, temp, db, index, reference = _prepare_managed_reference(
+        tmp_path, "세사본 1-100 完.txt", body)
+    first = house / "방금복원" / reference.name
+    second = house / "함께복원" / reference.name
+    with decision_store.connect_state_db(db) as conn:
+        a = _add_text(conn, first, "house", body if byte_identical else body.replace("\n", "\r\n"))
+        b = _add_text(conn, second, "house", body if byte_identical else body.replace("\n", " \n"))
+        shas = dict(conn.execute(
+            "SELECT file_id, raw_sha256 FROM fingerprints WHERE fingerprint_id IN (?, ?)",
+            (a["fingerprint_id"], b["fingerprint_id"])))
+        with decision_store.transaction(conn):
+            conn.execute(
+                "INSERT INTO review_items(candidate_file_id, reference_file_id, left_fingerprint_id, "
+                "right_fingerprint_id, classification, state, evidence_json) VALUES (?,?,?,?,?,?,?)",
+                (a["file_id"], b["file_id"], a["fingerprint_id"], b["fingerprint_id"],
+                 "near_identical", "superseded", json.dumps({
+                     "human_disposition": "user_selected_restore",
+                     "human_disposition_raw_sha256": shas})))
+
+    _run(house, temp, db, index)
+
+    assert first.is_file() and second.is_file() and reference.is_file()

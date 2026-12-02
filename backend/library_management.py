@@ -993,15 +993,20 @@ def _restore_quarantine_file(
     decision_store.assert_actual_run_path(actual_run, reference["canonical_path"], "house_root")
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(destination)
-    ensure_directory_nofollow(destination.parent)
     source_evidence = inspect_regular_file(source)
     if plan.get("verified_source") is not None and not evidence_matches(
         source_evidence, FileEvidence(**plan["verified_source"])
     ):
         raise RuntimeError("restore verified quarantine identity changed")
     reference_evidence = inspect_regular_file(reference["canonical_path"])
+    if approval and (
+        reference["current_fingerprint_id"] != plan["reference"]["current_fingerprint_id"]
+        or reference_evidence.sha256 != plan["reference"]["raw_sha256"]
+    ):
+        raise RuntimeError("restore approved reference changed")
     decision_store.assert_manifest_source(actual_run, source, "temp_root", source_evidence)
     decision_store.assert_manifest_source(actual_run, reference["canonical_path"], "house_root", reference_evidence)
+    ensure_directory_nofollow(destination.parent)
     with decision_store.transaction(conn):
         operation_id = decision_store.create_operation(
             conn, run_id=run_id, action="user_quarantine_restore",
@@ -1138,6 +1143,12 @@ def apply_restore(
             raise RuntimeError("restore confirmation is stale")
         if revalidate is not None:
             revalidate(plan)
+        if approval:
+            # The preview's confirmed fingerprint supplies the approved SHA.
+            # The run manifest must not establish a new reference snapshot.
+            reference = plan["reference"]
+            if inspect_regular_file(reference["canonical_path"]).sha256 != reference["raw_sha256"]:
+                raise RuntimeError("restore approved reference changed")
         conn = decision_store.connect_state_db(state_db)
         try:
             issues = decision_store.doctor_issues(conn)

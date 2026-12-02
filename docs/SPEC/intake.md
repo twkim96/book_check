@@ -15,7 +15,7 @@ manifest는 canonical `actual-UUID`/claim UUID를 사용해 고정된 관리 디
 - legacy `pass/`와 P/D 파일명 마커는 입고 승인이나 중복 우회 입력이 아니다.
 - 이동은 no-follow identity 검증과 no-clobber copy → SHA 검증 → source 소비 → journal 반영을 사용한다. 부모 symlink로 승인 root를 벗어나거나 기존 항목이 있으면 덮어쓰지 않는다.
 - queue/quarantine 이름은 끊어진 symlink까지 포함한 파일시스템 점유와 활성·비활성 DB `canonical_path` 점유를 함께 확인한다. 필요한 suffix는 이 격리 목적지에서만 사용하며 사용자 지정 house 목적지를 자동 변경하지 않는다.
-- 새 temp 판본이 기존 house 대표를 대체하면 새 파일 입고와 대표 관계 이전을 먼저 끝내고 기존 파일을 격리한다. 자동 판정은 [중복 정책](duplicate-policy.md)을 따른다.
+- 새 temp 판본이 기존 house 대표를 대체하면 새 파일 입고와 대표 관계 이전을 먼저 끝내고 기존 파일을 격리한다. 자동 판정은 [중복 정책](duplicate-policy.md)을 따른다. 사본 선택에서 AI·합본 검토가 필요하거나 신규 파일이 여러 관리 대표본과 일치하면 일반 입고를 보류한다. 보류 파일이 폴더 안에 있으면 디렉터리 단위 입고도 보류한다.
 - 순수 temp-temp exact는 처음부터 house keep이 있다고 가정하지 않는다. 같은 run에서 사본 하나가 journal 입고된 뒤 현재 raw SHA와 manifest를 재검증했을 때만 나머지를 격리한다.
 - 기존 작품의 같은 좌표에서 내용이 다른 신규 파일은 `warning/volume_coordinate_conflicts`로 journal 보류한다. 같은 batch의 겹치지 않는 신규 권은 계속 입고할 수 있다. PDF/EPUB 병행 형식 예외는 [시리즈 사양](titles-and-series.md#병행-포맷과-좌표-충돌)을 따른다.
 

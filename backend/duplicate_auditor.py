@@ -18,7 +18,7 @@ import time
 import unicodedata
 import zipfile
 import xml.etree.ElementTree as ElementTree
-from copy_selection import assess_copy_pair, needs_copy_review
+from copy_selection import COPY_SELECTION_VERSION, assess_copy_pair, needs_copy_review
 from content_recall import recall_signature_pairs
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
@@ -101,7 +101,7 @@ FINGERPRINT_NORMALIZER_COMPAT_VERSION = "1.3.0"
 # 1.4.16 suffix admits reversible legacy-byte fingerprints only to exact digest
 # equality; it never enables fuzzy/containment comparison for damaged text.
 # This invalidates pair decisions only; the base fingerprint policy stays 1.4.2.
-PAIR_POLICY_VERSION = "1.5.5-copy-selection-v2"
+PAIR_POLICY_VERSION = f"1.5.5-{COPY_SELECTION_VERSION}"
 LEGACY_ESCAPE_FINGERPRINT_SUFFIX = ":lossless-legacy-v1"
 PAIR_NORMALIZER_COMPAT_VERSION = "1.3.0"
 AUDITOR_VERSION = "1.5.5"
@@ -1346,6 +1346,37 @@ def _without_changed_inputs(candidates, results, changed):
 REVIEW_ANNOTATION_KEYS = ("ai_review_assessment",)
 
 
+def _cached_pair_result(cache, candidate):
+    left_id = cache.fingerprint_ids.get(candidate.left.path)
+    right_id = cache.fingerprint_ids.get(candidate.right.path)
+    if left_id is None or right_id is None or left_id == right_id:
+        cache.stats["pair_cache_misses"] += 1
+        return None
+    left_id, right_id = sorted((left_id, right_id))
+    row = cache.conn.execute(
+        """
+        SELECT classification, evidence_json FROM pair_cache
+        WHERE left_fingerprint_id = ? AND right_fingerprint_id = ?
+          AND auditor_version = ? AND configuration_hash = ? AND completed = 1
+        """,
+        (left_id, right_id, PAIR_POLICY_VERSION, cache.configuration_hash),
+    ).fetchone()
+    if row is None:
+        cache.stats["pair_cache_misses"] += 1
+        return None
+    cache.stats["pair_cache_hits"] += 1
+    classification = row["classification"]
+    if (classification in {"ordered_body_match", "ordered_body_review"}
+            and candidate.left.ext == candidate.right.ext == ".txt"):
+        hashes = cache.conn.execute(
+            "SELECT normalized_sha256 FROM fingerprints WHERE fingerprint_id IN (?, ?)",
+            (left_id, right_id),
+        ).fetchall()
+        if len(hashes) == 2 and hashes[0][0] and hashes[0][0] == hashes[1][0]:
+            classification = "text_equivalent"
+    return _basic_result(candidate, classification, json.loads(row["evidence_json"] or "{}"))
+
+
 class PersistentAuditCache:
     def __init__(
         self, state_db_path, entries, configuration_hash,
@@ -1848,43 +1879,9 @@ class PersistentAuditCache:
         )
 
     def pair_result(self, candidate):
-        left_id = self.fingerprint_ids.get(candidate.left.path)
-        right_id = self.fingerprint_ids.get(candidate.right.path)
-        if left_id is None or right_id is None or left_id == right_id:
-            self.stats["pair_cache_misses"] += 1
+        result = _cached_pair_result(self, candidate)
+        if result is None:
             return None
-        left_id, right_id = sorted((left_id, right_id))
-        row = self.conn.execute(
-            """
-            SELECT classification, evidence_json FROM pair_cache
-            WHERE left_fingerprint_id = ? AND right_fingerprint_id = ?
-              AND auditor_version = ? AND configuration_hash = ? AND completed = 1
-            """,
-            (left_id, right_id, PAIR_POLICY_VERSION, self.configuration_hash),
-        ).fetchone()
-        if row is None:
-            self.stats["pair_cache_misses"] += 1
-            return None
-        self.stats["pair_cache_hits"] += 1
-        classification = row["classification"]
-        if classification in {"ordered_body_match", "ordered_body_review"}:
-            # Rows cached before normalized-equal TXT stayed strong keep the
-            # same policy version; settle them from the stored fingerprints
-            # instead of re-reading every cached pair.
-            hashes = self.conn.execute(
-                "SELECT normalized_sha256 FROM fingerprints WHERE fingerprint_id IN (?, ?)",
-                (left_id, right_id),
-            ).fetchall()
-            if (
-                candidate.left.ext == ".txt" and candidate.right.ext == ".txt"
-                and len(hashes) == 2 and hashes[0][0] and hashes[0][0] == hashes[1][0]
-            ):
-                classification = "text_equivalent"
-        result = _basic_result(
-            candidate,
-            classification,
-            json.loads(row["evidence_json"] or "{}"),
-        )
         self.cache_hit_pair_ids.add(candidate.pair_id)
         return result
 
@@ -2394,29 +2391,7 @@ class ReadOnlyAuditCache:
         self.conn.close()
 
     def pair_result(self, candidate):
-        left_id = self.fingerprint_ids.get(candidate.left.path)
-        right_id = self.fingerprint_ids.get(candidate.right.path)
-        if left_id is None or right_id is None or left_id == right_id:
-            self.stats["pair_cache_misses"] += 1
-            return None
-        left_id, right_id = sorted((left_id, right_id))
-        row = self.conn.execute(
-            """
-            SELECT classification, evidence_json FROM pair_cache
-            WHERE left_fingerprint_id = ? AND right_fingerprint_id = ?
-              AND auditor_version = ? AND configuration_hash = ? AND completed = 1
-            """,
-            (left_id, right_id, PAIR_POLICY_VERSION, self.configuration_hash),
-        ).fetchone()
-        if row is None:
-            self.stats["pair_cache_misses"] += 1
-            return None
-        self.stats["pair_cache_hits"] += 1
-        return _basic_result(
-            candidate,
-            row["classification"],
-            json.loads(row["evidence_json"] or "{}"),
-        )
+        return _cached_pair_result(self, candidate)
 
     def analysis_with_details(self, entry, analysis):
         if entry.path not in self.deferred_detail_paths:

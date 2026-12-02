@@ -228,8 +228,10 @@ def assess(state_db, batch_path, *, house_dir, temp_dir, backup_dir=None, comput
 # -------------------------------------------------------------------- plan
 
 def _house_relative(path, house_dir):
+    from mutation_io import canonical_absolute_path
+
     try:
-        return Path(path).resolve().relative_to(Path(house_dir).resolve())
+        return canonical_absolute_path(path).relative_to(Path(house_dir).resolve())
     except (ValueError, OSError):
         return None
 
@@ -570,8 +572,6 @@ def _cross_item_rules(plan, keep_of):
 
 def _managed_previews(plan, state_db, house_dir, library_management):
     """Run the managed read-only previews and pin their plan SHAs."""
-    from mutation_io import inspect_regular_file
-
     kept = []
     for entry in plan["replace"]:
         preview = library_management.preferred_copy_preview(
@@ -595,7 +595,7 @@ def _managed_previews(plan, state_db, house_dir, library_management):
         reasons = [f"preview:{r}" for r in preview["blocked_reasons"]]
         if not reasons and (preview["verified_source"] or {}).get("sha256") != entry["discard_raw_sha256"]:
             reasons.append("preview:source_sha_changed")
-        if not reasons and inspect_regular_file(preview["reference"]["canonical_path"]).sha256 != entry["keep_raw_sha256"]:
+        if not reasons and preview["reference"]["raw_sha256"] != entry["keep_raw_sha256"]:
             reasons.append("preview:reference_sha_changed")
         if reasons:
             _block(plan, entry, "restore_planned", reasons)
@@ -647,6 +647,13 @@ def _still_planned(state_db, house_dir, submitted, key, entries):
                 f"{entry['operation_id']}: no longer in the approved {key} plan; build a new plan")
 
 
+def pending_replacement_problem(conn, batch_id):
+    pending = quarantine_pipeline.unfinished_replacements(conn, batch_id)
+    if pending:
+        return "replacement_resume_pending:" + ",".join(str(entry["operation_id"]) for entry in pending)
+    return None
+
+
 def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count, confirm_plan_sha256,
           progress=None):
     """Execute a confirmed plan through the managed paths; nothing on mismatch.
@@ -673,17 +680,23 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
     batch_id = submitted["batch_id"]
     done, error, problems = execute_plan(state_db, submitted, house_dir=house_dir, temp_dir=temp_dir,
                                          index_path=index_path, progress=progress)
-    summary = _batch_summary(state_db, batch_id, submitted, done, error)
+    summary = _batch_summary(state_db, batch_id, current, done, error)
     if problems and error is None:
         summary["status"] = "needs_review"
     summary["problems"] = problems
     if error is None:
-        conn = decision_store.connect_state_db(state_db)
-        try:
-            with decision_store.transaction(conn):
-                quarantine_pipeline.finish_batch(conn, batch_id, result=summary)
-        finally:
-            conn.close()
+        with mutation_lock_for_roots(house_dir, temp_dir, "quarantine-cleanup-finish"):
+            conn = decision_store.connect_state_db(state_db)
+            try:
+                with decision_store.transaction(conn):
+                    pending = pending_replacement_problem(conn, batch_id)
+                    if pending:
+                        summary["status"] = "needs_review"
+                        problems.append(pending)
+                    else:
+                        quarantine_pipeline.finish_batch(conn, batch_id, result=summary)
+            finally:
+                conn.close()
     return summary
 
 

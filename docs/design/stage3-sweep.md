@@ -39,7 +39,7 @@
 - 릴리스를 **1.6.0**으로 올린다(`library_server.SERVER_VERSION`).
 - `backend/policy_manifest.py`가 판정에 영향을 주는 버전을 한 곳에 모은다: normalizer, fingerprint·fingerprint 정책, 쌍 정책·auditor, copy_selection, 본문 스케치, sweep 탐지 정책, AI 판정 정책. canonical JSON의 SHA가 **정책 묶음 ID**다.
 - `review_batches.scope_json`과 `recall_watermarks.detection_policy_version`에 정책 묶음 ID를 남긴다. 탐지 정책이 바뀌면 watermark가 맞지 않아 full sweep이 필요하다는 신호가 된다.
-- AI 판정 재사용 키는 기존대로 양쪽 raw SHA와 판정 정책 주 버전이다. 1.6.0 sweep의 판정 정책은 `sweep-1.0`, 2단계 정리 정책은 `quarantine-cleanup-1.0`을 유지한다.
+- AI 판정 재사용 키는 기존대로 양쪽 raw SHA와 판정 정책 주 버전이다. 1.6.0 sweep의 판정 정책은 `sweep-1.0`, 2단계 정리에는 [현행 격리 정리 정책](../SPEC/state-and-index.md#상태-원본과-schema)을 사용한다.
 - 감사 수정으로 좌표 규칙이 바뀌었으므로 normalizer를 **1.3.4**로 올린다. 운영 사본 대조에서 영향은 활성 파일 15건의 부·권 좌표뿐이고 다음 스캔이 다시 쓴다.
 
 ## 2. 데이터 보강 (강화 sweep의 선행 단계)
@@ -144,7 +144,7 @@
 
 명령은 `quarantine_review.py sweep-assess`·`sweep-plan`·`sweep-apply`다.
 
-- **`sweep-assess --batch FILE`** (DB만): 입력은 `{"kind": "sweep_assessments", "inventory_sha256", "assessments": [...]}`. 쌍 판정은 `left_file_id`·`right_file_id`·양쪽 `*_raw_sha256`·`verdict`·`reason`·`preferred_file_id`(`one_copy_ok`는 필수)·`read_ranges`·선택 `evidence_path`/`evidence_sha256`이고, `human_needed`는 `question`과 두 개 이상의 `options`가 필수다. 분권 묶음 계획은 `volume_case_id`·`source_revision`·선택 `selected_file_ids`·`target_folder_name`·허용 플래그·`reason`이다. 이전 batch의 실행되지 않은 판정은 다시 받지 않고 이어받는다(`carried_assessments`). 그 밖에 3단계로 미룬 격리 판정은 2단계 형식(`operation_id`…)이다. root lock 아래에서 sweep을 다시 계산해 inventory SHA가 같아야 하고, 쌍은 `needs_ai`·`auto_one_copy`여야 한다. 하나라도 어긋나면 batch 전체를 거부한다. 통과하면 DB backup 1회 뒤 `periodic_sweep` batch(범위에 정책 묶음 ID·탐지 ID·sweep 수·판정받지 않은 `auto_one_copy` 쌍 목록)와 판정을 한 transaction에 쓴다. 쌍 판정의 정책은 `sweep-1.0`, 격리 판정은 2단계가 실행하므로 `quarantine-cleanup-1.0`이다.
+- **`sweep-assess --batch FILE`** (DB만): 입력은 `{"kind": "sweep_assessments", "inventory_sha256", "assessments": [...]}`. 쌍 판정은 `left_file_id`·`right_file_id`·양쪽 `*_raw_sha256`·`verdict`·`reason`·`preferred_file_id`(`one_copy_ok`는 필수)·`read_ranges`·선택 `evidence_path`/`evidence_sha256`이고, `human_needed`는 `question`과 두 개 이상의 `options`가 필수다. 분권 묶음 계획은 `volume_case_id`·`source_revision`·선택 `selected_file_ids`·`target_folder_name`·허용 플래그·`reason`이다. 이전 batch의 실행되지 않은 판정은 다시 받지 않고 이어받는다(`carried_assessments`). 그 밖에 3단계로 미룬 격리 판정은 2단계 형식(`operation_id`…)이다. root lock 아래에서 sweep을 다시 계산해 inventory SHA가 같아야 하고, 쌍은 `needs_ai`·`auto_one_copy`여야 한다. 하나라도 어긋나면 batch 전체를 거부한다. 통과하면 DB backup 1회 뒤 `periodic_sweep` batch(범위에 정책 묶음 ID·탐지 ID·sweep 수·판정받지 않은 `auto_one_copy` 쌍 목록)와 판정을 한 transaction에 쓴다. 쌍 판정의 정책은 `sweep-1.0`, 격리 판정에는 2단계 정리 정책을 기록한다.
 - **`sweep-plan --batch ID`** (읽기 전용): 판정 쌍과 batch의 자동 쌍마다 양쪽 파일이 활성 house이고 fingerprint·실제 바이트·identity가 판정 때와 같은지 다시 해시한다. 패치 이후 사람 decision이 생긴 쌍은 막는다.
   - 자동 쌍은 raw SHA 또는 fingerprint 정규화 SHA가 같으면(다시 해시한 현재 바이트) 길이와 상관없이 동일로 증명한다. 그 밖에는 TXT ordered-body 규칙(양방향 95%·copy_selection `policy_default`·`prefer_copy`)을 파일로 다시 증명한다. keep은 copy_selection의 선호 쪽, 없으면 기존 house 보관본 선택 규칙이다. 증명이 안 되면 `ordered_body_proof_failed`로 막고, 실행 결과의 `auto_proof_failed`에 남겨 다음 sweep이 그 쌍을 AI 대상으로 돌린다. EPUB 쌍은 자동으로 다루지 않는다.
   - 버릴 쪽이 보호·대표·managed 판본이면 막는다(`discard_protected`·`discard_managed_member`).

@@ -68,13 +68,15 @@ _PACK = struct.Struct("<qI")
 ANCHOR_EVERY_CHARS = 4096
 _ANCHOR = struct.Struct("<QQI")          # normalized offset, raw byte offset, line number
 LINE_ENCODINGS = frozenset({"utf-8", "utf-8-sig", "cp949"})   # b"\n" never inside a char
+# This pattern and the length gate are part of the content-map-2 profile.
+_MAP_CHAPTER = re.compile(r"^(?:[#<〈]*(?:EP[.]?|제)?\d+(?:화|회|장|권|[.>〉-])|외전\d+화)", re.I)
+
+
 def _profile_id(prefix, value):
     return prefix + hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:16]
 
 
 def _content_profile():
-    from copy_selection import _CHAPTER
-
     return {
         # Everything a stored map was read under: changing any of it means the
         # files must be read again (bump MAP_VERSION).
@@ -85,7 +87,7 @@ def _content_profile():
                   "max": MAX_CHUNK_CHARS, "sentence_end": SENTENCE_END.pattern,
                   "fallback_divisor": FALLBACK_DIVISOR,
                   "fallback_mark_sha256": hashlib.sha256(FALLBACK_MARK.pattern.encode()).hexdigest()},
-        "anchors": {"every_chars": ANCHOR_EVERY_CHARS, "chapter_pattern": _CHAPTER.pattern},
+        "anchors": {"every_chars": ANCHOR_EVERY_CHARS, "chapter_pattern": _MAP_CHAPTER.pattern},
         "epub": "spine visible text; metadata; manifest/spine/member crc32; asset references; spine titles",
     }
 
@@ -259,7 +261,6 @@ def _txt_lines(path, encoding, chunker, *, lossless=False):
     """
     import unicodedata
 
-    from copy_selection import _is_chapter
     from text_preview import LOSSLESS_LEGACY_DIGEST_DOMAIN, _WHITESPACE_RE, _open_regular
 
     errors = "surrogateescape" if lossless else "strict"
@@ -308,7 +309,7 @@ def _txt_lines(path, encoding, chunker, *, lossless=False):
                 if norm_offset >= next_anchor:
                     anchors.append((norm_offset, raw_offset, line_no))
                     next_anchor = norm_offset + ANCHOR_EVERY_CHARS
-                if _is_chapter(token):
+                if len(token) <= 160 and _MAP_CHAPTER.match(token):
                     title = text.strip()[:80]
                     chapters.append([norm_offset, raw_offset, line_no,
                                      _ESCAPED.sub("\ufffd", title) if lossless else title])

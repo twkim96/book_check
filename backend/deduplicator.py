@@ -6,10 +6,12 @@ import shutil
 import sys
 import time
 from collections import Counter, defaultdict
+from contextlib import closing
 from datetime import datetime
 from difflib import SequenceMatcher
 from pathlib import Path
 from copy_selection import needs_copy_review
+from duplicate_auditor import PAIR_POLICY_VERSION
 
 from normalizer import (
     SUPPORTED_EXTENSIONS,
@@ -106,7 +108,7 @@ FOLDERLING_REBASELINE_DEEP_PAIRS_PER_FILE = 128
 FOLDERLING_REBASELINE_STOP_REASONS = frozenset({
     "body_budget_exhausted", "deep_check_deferred",
 })
-STRONG_PROOF_POLICY_VERSION = "1.5.5-copy-selection-v2"
+STRONG_PROOF_POLICY_VERSION = PAIR_POLICY_VERSION
 HOUSE_NEAR_DUPLICATE_MIN_COVERAGE_PPM = 990_000
 _DISTRIBUTION_SUFFIX_RE = re.compile(
     r"(?:^|[-_\s])(?:현|로)?판\d{6}(?=(?:[^0-9]|$))", re.IGNORECASE
@@ -1161,7 +1163,7 @@ def _auditor_rebaseline_reasons(report):
 
 
 def build_auditor_suspect_groups(
-    report, entries, excluded_paths=(), blocked_relations=None
+    report, entries, excluded_paths=(), blocked_relations=None, *, state_conn=None
 ):
     """Build mutation groups from strong TXT/EPUB equivalence edges only.
 
@@ -1307,8 +1309,18 @@ def build_auditor_suspect_groups(
         move_entries = []
         same_house_entries = []
         classifications = set()
+        vetoed_pair = _component_human_veto_pair(state_conn, members) if state_conn is not None else None
+        if vetoed_pair and blocked_relations is not None:
+            blocked_relations.append({
+                "origin": "auditor_aux",
+                "left": vetoed_pair[0],
+                "right": vetoed_pair[1],
+                "reason": "component_human_decision_veto",
+                "mutation_eligible": False,
+            })
         component_blocked = (
-            len(managed_house_representatives) > 1
+            vetoed_pair is not None
+            or len(managed_house_representatives) > 1
             or
             len(protected) > 1
             or not any(entry.get("source") == "house" for entry in members)
@@ -1549,6 +1561,7 @@ def _managed_exact_records(
     dry_run,
     actual_run_id=None,
     blocked_candidate_paths=(),
+    copy_review_hold_paths=(),
 ):
     import decision_store
     from dedup_mutations import (
@@ -1584,6 +1597,7 @@ def _managed_exact_records(
                     ),
                 )
 
+            component_human_veto = _component_human_veto_pair(conn, component_members)
             component_coordinate_conflict = any(
                 not pair_coordinates_compatible(left, right)
                 for index, left in enumerate(component_members)
@@ -1599,6 +1613,12 @@ def _managed_exact_records(
                     "dest_path": None,
                     "size": entry["size"],
                 }
+                if entry["path"] in copy_review_hold_paths:
+                    continue
+                if component_human_veto:
+                    record["action"] = "human_decision_veto"
+                    records.append(record)
+                    continue
                 keep_state = keep.get("assignment_state")
                 entry_state = entry.get("assignment_state")
                 queue_keep_eligible = bool(
@@ -1685,10 +1705,6 @@ def _managed_exact_records(
                     or managed_relation_conflict
                 ):
                     record["action"] = "managed_report_only"
-                    records.append(record)
-                    continue
-                if _human_veto(conn, entry["file_id"], keep["file_id"]):
-                    record["action"] = "human_decision_veto"
                     records.append(record)
                     continue
                 if dry_run:
@@ -2181,6 +2197,17 @@ def _human_veto(conn, discard_file_id, keep_file_id):
     from dedup_mutations import human_veto_reason
 
     return human_veto_reason(conn, discard_file_id, keep_file_id)
+
+
+def _component_human_veto_pair(conn, members):
+    # A third identical copy must not make either endpoint of an existing
+    # human keep-both decision eligible for consumption.
+    registered = [entry for entry in members if entry.get("file_id")]
+    for index, left in enumerate(registered):
+        for right in registered[index + 1:]:
+            if _human_veto(conn, left["file_id"], right["file_id"]):
+                return left, right
+    return None
 
 
 def _review_id_for_pair(conn, candidate_file_id, reference_file_id):
@@ -3860,7 +3887,11 @@ def _clean_duplicates_impl(
         time.perf_counter() - stage_started_at, 6
     )
     multi_representative_paths = set()
+    copy_review_hold_paths = set()
     if managed_mode:
+        for relation in build_auditor_report_relations(auditor_report, entries, epub_analysis_hold_paths):
+            if needs_copy_review(relation["evidence"].get("copy_selection")):
+                copy_review_hold_paths.update(relation[side]["path"] for side in ("left", "right"))
         multi_representative_paths = find_multi_representative_candidates(
             exact_groups, auditor_report, entries
         )
@@ -3877,6 +3908,7 @@ def _clean_duplicates_impl(
             dry_run,
             actual_run_id,
             blocked_candidate_paths=multi_representative_paths,
+            copy_review_hold_paths=copy_review_hold_paths,
         )
         excluded_paths.update(
             record["entry"]["path"] for record in exact_records
@@ -3922,10 +3954,19 @@ def _clean_duplicates_impl(
         already_queued = excluded_paths | {
             record["entry"]["path"] for record in suspect_move_records
         }
-        auditor_groups = build_auditor_suspect_groups(
-            auditor_report, entries, excluded_paths=already_queued,
-            blocked_relations=blocked_strong_relations,
-        )
+        if managed_mode:
+            import decision_store
+
+            with closing(decision_store.connect_state_db_readonly(state_db_path)) as state_conn:
+                auditor_groups = build_auditor_suspect_groups(
+                    auditor_report, entries, excluded_paths=already_queued | copy_review_hold_paths,
+                    blocked_relations=blocked_strong_relations, state_conn=state_conn,
+                )
+        else:
+            auditor_groups = build_auditor_suspect_groups(
+                auditor_report, entries, excluded_paths=already_queued,
+                blocked_relations=blocked_strong_relations,
+            )
         auditor_relations = build_auditor_report_relations(
             auditor_report, entries, excluded_paths=already_queued,
         )
@@ -3936,7 +3977,7 @@ def _clean_duplicates_impl(
                 state_db_path,
                 temp_dir,
                 dry_run,
-                already_queued,
+                already_queued | copy_review_hold_paths,
                 actual_run_id,
                 house_dir,
             ))
@@ -4023,7 +4064,11 @@ def _clean_duplicates_impl(
     managed_report_only_records = [
         record for record in exact_records if record.get("action") == "managed_report_only"
     ]
-    blocked_intake_paths = sorted({
+    temp_copy_review_paths = {
+        entry["path"] for entry in entries
+        if entry.get("source") == "temp" and entry["path"] in copy_review_hold_paths
+    }
+    blocked_intake_paths = sorted(multi_representative_paths | temp_copy_review_paths | {
         record["entry"]["path"]
         for record in managed_report_only_records
         if record.get("entry", {}).get("source") == "temp"
@@ -4084,6 +4129,7 @@ def _clean_duplicates_impl(
         "managed_report_only_count": len(managed_report_only_records),
         "managed_temp_report_only_count": len(blocked_intake_paths),
         "blocked_intake_paths": blocked_intake_paths,
+        "copy_review_hold_paths": sorted(temp_copy_review_paths),
         "post_intake_exact_candidate_paths": (
             post_intake_exact_candidate_paths
         ),

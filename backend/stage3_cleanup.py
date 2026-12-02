@@ -852,6 +852,10 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
                 scope = json.loads(conn.execute("SELECT scope_json FROM review_batches WHERE batch_id = ?",
                                                 (batch_id,)).fetchone()[0] or "{}")
                 mark = scope.get("watermark") or {}
+                pending = quarantine_cleanup.pending_replacement_problem(conn, batch_id)
+                if pending:
+                    problems.append(pending)
+                    summary["status"] = "needs_review"
                 # The watermark says detection is complete up to an entry
                 # operation. Hold it while anything found is still unread,
                 # unmapped, unjudged, unexecuted or unchecked.
@@ -863,12 +867,13 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
                 if mark.get("detection_policy_id") and not residue:
                     scopes = ["incremental_recall"] if scope.get("source") == "recall" else [
                         "full_sweep", "incremental_recall"]
-                with decision_store.transaction(conn):
-                    quarantine_pipeline.finish_batch(conn, batch_id, result=summary)
-                    for name in scopes:
-                        quarantine_pipeline.advance_watermark(
-                            conn, name, detection_policy_version=mark["detection_policy_id"],
-                            batch_id=batch_id, covered_ingest_operation_id=mark.get("covered_ingest_operation_id"))
+                if not pending:
+                    with decision_store.transaction(conn):
+                        quarantine_pipeline.finish_batch(conn, batch_id, result=summary)
+                        for name in scopes:
+                            quarantine_pipeline.advance_watermark(
+                                conn, name, detection_policy_version=mark["detection_policy_id"],
+                                batch_id=batch_id, covered_ingest_operation_id=mark.get("covered_ingest_operation_id"))
                 summary["watermarks"] = scopes
             finally:
                 conn.close()

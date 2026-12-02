@@ -4,7 +4,7 @@
 
 SQLite가 stable file ID, 작품/판본/대표, 사람 decision, review, fingerprint/pair, actual run과 operation 이력의 원본이다. 파일명 마커·과거 TXT 로그·Chrome index는 decision 원본이 아니다. schema DDL은 `backend/state_schema.py`, 연결·validation·transaction은 `backend/state_repository.py`가 소유한다.
 
-현재 서버/UI 세대는 1.6.0(`policy_manifest.RELEASE_VERSION`), auditor 정책 세대는 1.5.5, normalizer는 1.3.4, schema는 20이다(운영 DB는 2026-12-01 변환). 판정에 영향을 주는 버전 묶음은 `backend/policy_manifest.py`가 정한다.
+현재 서버/UI 세대는 1.6.0(`policy_manifest.RELEASE_VERSION`), auditor 정책 세대는 1.5.5, normalizer는 1.3.4, schema는 20이다(운영 DB는 2026-12-01 변환). 판정에 영향을 주는 버전 묶음은 `backend/policy_manifest.py`가 정한다. 현재 쌍 정책은 `1.5.5-copy-selection-v3`, 사본 선택은 `copy-selection-v3`, 2단계 정리는 `quarantine-cleanup-1.1`이다. 사본 판정 변경은 기존 쌍 캐시 사용을 중단한다. `content-map-2`는 별도의 고정 회차 패턴을 쓰므로 기존 지도와 탐지 watermark를 재사용한다.
 
 `validate_schema`는 필요한 열·인덱스·trigger를 손으로 적은 목록이 아니라 `SCHEMA_SQL`로 만든 기준 schema에서 얻는다. 모든 표의 열, 모든 인덱스(고유 pair 인덱스 포함), trigger·인덱스 정의 본문이 이 빌드와 같아야 한다. 이름만 같고 본문이 이전 schema인 guard도 거부한다. schema 20에서는 `settings.quarantine_pipeline_cutoff`가 있어야 하고 형식이 맞아야 한다. 새로 만든 DB는 `{0, 0}`으로 시작한다. 변환 원본(schema 19) 검증은 schema 20 파이프라인 객체와 버전에 묶인 fingerprint guard 본문만 제외한다.
 

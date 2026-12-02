@@ -1,6 +1,7 @@
 """Stage-2 cleanup: assess (DB only), plan (read-only), apply (managed paths only)."""
 import hashlib
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -171,6 +172,99 @@ def test_plan_apply_purges_restores_with_relation_and_finishes_batch(tmp_path):
     assert actions == {"quarantine_purge", "user_quarantine_restore"}
     [batch] = _rows(state_db, "SELECT * FROM review_batches WHERE batch_id = ?", (result["batch_id"],))
     assert batch["finished_at"] and json.loads(batch["result_json"])["done"]["purged"] == 1
+
+
+@pytest.mark.parametrize("change_at", ["before_backup", "after_claim", "after_claim_ordinary", "before_consume"])
+def test_restore_keeps_approved_reference_bytes_pinned(tmp_path, monkeypatch, change_at):
+    import mutation_io
+
+    state_db, ids, ops, paths, house, temp = _setup(tmp_path)
+    result = _assess(tmp_path, state_db, house, temp, {ops["body"]: "both_preserve_variant"})
+    plan, path = _plan(tmp_path, state_db, house, result["batch_id"])
+    keep = Path(paths["keep"])
+    original = house / plan["restore"][0]["destination_rel"]
+    source = Path(paths["body"])
+    source_bytes = source.read_bytes()
+    keep_bytes, before = keep.read_bytes(), keep.stat()
+    run_count = _rows(state_db, "SELECT COUNT(*) AS n FROM actual_runs")[0]["n"]
+    changes = []
+
+    def change_keep():
+        changes.append(change_at)
+        if change_at == "after_claim_ordinary":
+            keep.write_bytes(keep_bytes + b"ordinary edit")
+        else:
+            keep.write_bytes(bytes([keep_bytes[0] ^ 1]) + keep_bytes[1:])
+            os.utime(keep, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = keep.stat()
+            assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+                before.st_ino, before.st_size, before.st_mtime_ns)
+
+    if change_at == "before_backup":
+        still_planned = quarantine_cleanup._still_planned
+
+        def revalidate(*args, **kwargs):
+            still_planned(*args, **kwargs)
+            change_keep()
+
+        monkeypatch.setattr(quarantine_cleanup, "_still_planned", revalidate)
+    elif change_at.startswith("after_claim"):
+        prepare = decision_store.prepare_actual_run
+
+        def change_after_claim(step):
+            if step == "claim_committed":
+                change_keep()
+
+        def prepare_with_change(*args, **kwargs):
+            return prepare(*args, **kwargs, _test_failpoint=change_after_claim)
+
+        monkeypatch.setattr(decision_store, "prepare_actual_run", prepare_with_change)
+    else:
+        consume = mutation_io.consume_copied_source
+
+        def change_before_consume(*args, **kwargs):
+            change_keep()
+            return consume(*args, **kwargs)
+
+        monkeypatch.setattr(mutation_io, "consume_copied_source", change_before_consume)
+
+    summary = _apply(state_db, plan, path, house, temp, tmp_path)
+
+    assert changes == [change_at]
+    assert summary["status"] == "failed" and summary["done"]["restored"] == 0
+    assert _state(state_db, ops["body"]) == "restore_planned"
+    assert source.read_bytes() == source_bytes and not original.exists()
+    assert _rows(state_db, "SELECT verdict FROM decisions WHERE active = 1") == []
+    journal = _rows(state_db, "SELECT state FROM operations WHERE action = 'user_quarantine_restore'")
+    if change_at == "before_consume":
+        assert "restore reference changed before consume" in summary["error"]
+        assert journal == [{"state": "failed"}]
+    else:
+        assert "restore approved reference changed" in summary["error"]
+        assert journal == []
+    if change_at == "before_backup":
+        assert _rows(state_db, "SELECT COUNT(*) AS n FROM actual_runs")[0]["n"] == run_count
+
+
+def test_restore_does_not_redirect_into_dangling_symlink_target(tmp_path):
+    state_db, ids, ops, paths, house, temp = _setup(tmp_path)
+    result = _assess(tmp_path, state_db, house, temp, {ops["body"]: "both_preserve_variant"})
+    source = Path(paths["body"])
+    original = Path(_rows(state_db, "SELECT source_path FROM operations WHERE operation_id = ?",
+                          (ops["body"],))[0]["source_path"])
+    target = house / "unrelated-missing-file.txt"
+    original.symlink_to(target)
+
+    plan, path = _plan(tmp_path, state_db, house, result["batch_id"])
+
+    assert plan["restore"] == []
+    blocked = next(entry for entry in plan["blocked"] if entry["operation_id"] == ops["body"])
+    assert blocked["blocked_reasons"] == ["restore_destination_occupied"]
+    summary = _apply(state_db, plan, path, house, temp, tmp_path)
+    assert summary["done"]["restored"] == 0
+    assert _state(state_db, ops["body"]) == "restore_planned"
+    assert original.is_symlink() and original.readlink() == target and not target.exists()
+    assert source.is_file()
 
 
 def test_apply_refuses_a_plan_whose_state_moved(tmp_path):
@@ -638,18 +732,38 @@ def test_resume_is_blocked_when_the_displaced_copy_changed_on_disk(tmp_path, mon
     evidence = tmp_path / "audit.json"
     evidence.write_text("{}", encoding="utf-8")
     digest = hashlib.sha256(evidence.read_bytes()).hexdigest()
-    result = _assess(tmp_path, state_db, house, temp, {ops["body"]: "keep_direction_wrong"},
+    result = _assess(tmp_path, state_db, house, temp, {
+        ops["body"]: "keep_direction_wrong", ops["old_keep"]: "distinct_work"},
                      extra={ops["body"]: {"evidence_path": str(evidence), "evidence_sha256": digest}})
     plan, path = _plan(tmp_path, state_db, house, result["batch_id"])
     monkeypatch.setattr(library_management, "user_quarantine",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("crash")))
     assert _apply(state_db, plan, path, house, temp, tmp_path)["status"] == "failed"
     monkeypatch.undo()
-    Path(paths["keep"]).write_text("디스크에서만 바뀐 보관본", encoding="utf-8")
-    resume, _ = _plan(tmp_path, state_db, house, result["batch_id"], name="plan-resume.json")
+    keep = Path(paths["keep"])
+    original, before = keep.read_bytes(), keep.stat()
+    keep.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    os.utime(keep, ns=(before.st_atime_ns, before.st_mtime_ns))
+    resume, resume_path = _plan(tmp_path, state_db, house, result["batch_id"], name="plan-resume.json")
     assert resume["resume_replace"] == []
-    reasons = [r for e in resume["blocked"] for r in e["blocked_reasons"]]
-    assert any(r.startswith("resume_displaced_") for r in reasons)
+    blocked = next(entry for entry in resume["blocked"] if entry["operation_id"] == ops["body"])
+    assert blocked["blocked_reasons"] == ["resume_displaced_changed"]
+    summary = _apply(state_db, resume, resume_path, house, temp, tmp_path)
+    assert summary["status"] == "needs_review", summary["error"]
+    assert summary["problems"] == [f"replacement_resume_pending:{ops['body']}"]
+    assert [entry["operation_id"] for entry in summary["details"]["restored"]] == [ops["old_keep"]]
+    [batch] = _rows(state_db, "SELECT finished_at FROM review_batches WHERE batch_id = ?", (result["batch_id"],))
+    assert batch["finished_at"] is None
+
+    keep.write_bytes(original)
+    os.utime(keep, ns=(before.st_atime_ns, before.st_mtime_ns))
+    retry, retry_path = _plan(tmp_path, state_db, house, result["batch_id"], name="plan-retry.json")
+    assert [entry["operation_id"] for entry in retry["resume_replace"]] == [ops["body"]]
+    summary = _apply(state_db, retry, retry_path, house, temp, tmp_path)
+    assert summary["status"] == "succeeded", summary["error"]
+    assert summary["done"]["resumed"] == 1 and summary["done"]["restored"] == 0
+    [batch] = _rows(state_db, "SELECT finished_at FROM review_batches WHERE batch_id = ?", (result["batch_id"],))
+    assert batch["finished_at"]
 
 
 def test_commit_evidence_keeps_status_and_lengths():

@@ -32,6 +32,8 @@ def _components():
         "normalizer": normalizer.NORMALIZER_VERSION,
         "sweep_detection": SWEEP_DETECTION_VERSION,
     }
+    # Keep judgment-only revisions out of the detection ID so existing maps
+    # and detection watermarks can still be used.
     judgment = {
         "auditor": duplicate_auditor.AUDITOR_VERSION,
         "copy_selection": copy_selection.COPY_SELECTION_VERSION,

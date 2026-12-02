@@ -465,3 +465,67 @@ def test_outer_quarantine_never_removes_the_keep_of_a_nested_operation(library, 
     assert [e["operation_id"] for e in plan["operations"]["purge"]] == [op_id]
     assert ids["orig"] not in {e["discard_file_id"] for e in plan["quarantine"]}
     assert any("keep_of_planned_operation" in b["reasons"] for b in plan["blocked"])
+
+
+def test_sweep_can_resume_a_nested_replacement_after_temporary_drift(tmp_path, monkeypatch):
+    import os
+    from contextlib import closing
+    from pathlib import Path
+
+    import content_map
+    import library_management
+    from test_quarantine_cleanup import _setup
+
+    state_db, _, ops, paths, house, temp = _setup(tmp_path)
+    with closing(decision_store.connect_state_db(state_db)) as conn, decision_store.transaction(conn):
+        quarantine_pipeline.transition_item(
+            conn, ops["body"], "cleared",
+            reason="backfill:user_approved_discard_folder", actor="migration")
+    cache = tmp_path / "maps.sqlite3"
+    content_map.connect_cache(cache).close()
+    report = stage3_sweep.sweep_report(state_db, cache, house_dir=house)
+    [deferred] = report["quarantine_ops"]
+    entry = {
+        **deferred["inventory"],
+        "verdict": "keep_direction_wrong",
+        "reason": "read both copies",
+        "keep_file_id": deferred["inventory"]["current_keep_file_id"],
+        "keep_raw_sha256": deferred["inventory"]["current_keep_raw_sha256"],
+        "evidence_sha256": "f" * 64,
+    }
+    batch = stage3_cleanup.assess(
+        state_db, cache, _batch(tmp_path, report, [entry]), house_dir=house, temp_dir=temp)
+    batch_id = batch["batch_id"]
+
+    def apply_current_plan():
+        plan = stage3_cleanup.build_plan(state_db, batch_id, house_dir=house, temp_dir=temp)
+        path = tmp_path / "plan.json"
+        path.write_text(json.dumps(plan), encoding="utf-8")
+        return plan, stage3_cleanup.apply(
+            state_db, path, house_dir=house, temp_dir=temp, index_path=tmp_path / "index.json",
+            confirm_count=plan["action_count"], confirm_plan_sha256=plan["plan_sha256"])
+
+    def stop_before_displacing(*_args, **_kwargs):
+        raise RuntimeError("interrupted replacement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(library_management, "user_quarantine", stop_before_displacing)
+        _, interrupted = apply_current_plan()
+        assert interrupted["status"] == "failed"
+        assert "interrupted replacement" in interrupted["error"]
+
+    keep = Path(paths["keep"])
+    original, before = keep.read_bytes(), keep.stat()
+    keep.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    os.utime(keep, ns=(before.st_atime_ns, before.st_mtime_ns))
+    blocked, summary = apply_current_plan()
+    assert not blocked["operations"]["resume_replace"]
+    assert summary["status"] == "needs_review"
+    assert summary["watermarks"] == []
+    assert f"replacement_resume_pending:{ops['body']}" in summary["problems"]
+
+    keep.write_bytes(original)
+    os.utime(keep, ns=(before.st_atime_ns, before.st_mtime_ns))
+    _, resumed = apply_current_plan()
+    assert resumed["status"] == "succeeded", resumed["error"]
+    assert resumed["done"]["operations_resumed"] == 1
