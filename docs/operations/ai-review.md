@@ -127,6 +127,55 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py merge-apply --p
 - `human_needed`에는 사람에게 물을 **질문 한 줄**(`question`)과 **선택지 둘 이상**(`options`)이 필수다. 사람이 두 사본을 다시 읽지 않고 고를 수 있게 쓴다.
 - 합본 원본에 후기·인삿말처럼 합본에 넣지 않은 구간만 남으면, 합류 검토의 `disposable_spans`(줄 범위·종류·이유)로 지정한다. 지정 구간은 원본 크기의 10%까지이며, 그 밖의 줄은 모두 합본에 있어야 원본이 격리된다.
 
+## 3단계 판정 실행 절차 (단독 실행용, 2026-12-03)
+
+강화 3단계의 AI 판정을 한 모델이 혼자 진행할 때의 순서다. 판정 기준은 위 [판정 지침](#판정-지침-가치-있는-내용과-버려도-되는-차이-2026-12-01)과 [경계 사례](#경계-사례-2026-12-01-네온-리뷰-보완), 입력 형식의 원본은 [3단계 설계 4~5장](../design/stage3-sweep.md#4-판정-기록과-실행-assessplanapply의-file_pair-확장)이다.
+
+**권한 경계.** 이 절차가 바꾸는 것은 상태 DB의 판정 기록(`sweep-assess`, 자동 backup)뿐이다. `sweep-plan`까지 진행하고 멈춰 사용자에게 수량과 계획 SHA를 보고한다. `sweep-apply`·`merge-apply`·2단계 `apply`는 사용자가 대화에서 그 계획을 승인한 뒤에만 실행한다. DB를 직접 고치거나 파일을 옮기고 지우지 않는다. 명령이 거부하면 메시지대로 입력을 고치고, 우회하지 않는다. 도서 제목·경로·본문은 공개 문서와 Git에 넣지 않는다.
+
+**실행 위치.** 3단계 코드(`codex/stage3-sweep`)가 합쳐진 checkout의 프로젝트 루트에서 실행한다. `--db`와 `--cache`의 기본값은 실행한 checkout 기준(`backend/project_paths.py`)이라, 다른 worktree에서 실행하면 운영 경로를 반드시 명시한다. 산출물은 비공개 폴더(예: `.dedup_state/audits/stage3-<날짜>/`, `mkdir -m 700`)에 둔다. 시작 전에 입고·정리 작업이 실행 중이 아닌지 확인한다.
+
+```bash
+Q="PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py --db .dedup_state/dedup_decisions.sqlite3"
+```
+
+1. **목록.** `$Q sweep --cache .dedup_state/content_maps.sqlite3 --house <house> --output <비공개>/sweep-<n>.json` (약 2분, 읽기 전용). 판정할 것:
+   - `pairs` 중 `category`가 `needs_ai`인 쌍(`reasons`가 읽을 초점). 같은 `component`의 쌍은 한 batch에 함께 넣는다(keep 사슬이 batch 안에서 수렴한다).
+   - `quarantine_ops`: 2단계가 3단계로 미룬 격리.
+   - `volume_cases` 중 `classification`이 `review_required`인 분권 후보.
+   - `approved_pending`(이전 판정 대기)·`pending_followup`·`format_preserved`·`no_relation`은 판정하지 않는다.
+2. **읽기.**
+   - TXT 쌍: `$Q pair-packet --cache .dedup_state/content_maps.sqlite3 --left <file_id> --right <file_id> --output <비공개>/pp-<id>.json`. 양방향 빈 구간의 원문 발췌·회차 표지가 나온다. `gaps_truncated`이거나 발췌로 판단이 서지 않으면 packet의 줄 위치로 원문 파일을 직접 읽는다(읽기만).
+   - EPUB 쌍: `PYTHONPATH=backend .venv/bin/python backend/ai_review_tools.py --left <경로> --right <경로>`. spine 순서·자산·결함 정보를 본다. 지도의 `problems`(깨진 패키지)도 확인한다.
+   - 지도가 없는 파일(`unmappable:*`): 원문을 직접 읽는다. `damaged_text`는 어느 쪽이 정상 문자를 더 갖는지가 초점이다.
+3. **판정 작성.** 한 batch 파일(`kind: sweep_assessments`)에 판정을 모은다. `inventory_sha256`은 **이번 판정의 근거가 된 바로 그 sweep 출력**의 값이다.
+
+```json
+{"kind": "sweep_assessments", "inventory_sha256": "<sweep 출력의 값>", "source": "sweep",
+ "assessments": [
+  {"left_file_id": "…", "right_file_id": "…", "left_raw_sha256": "…", "right_raw_sha256": "…",
+   "verdict": "one_copy_ok", "preferred_file_id": "<남길 쪽>",
+   "reason": "오른쪽에만 작가 후기 12줄; 본문 차이 없음", "read_ranges": [{"chars": 18000}]},
+  {"left_file_id": "…", "right_file_id": "…", "left_raw_sha256": "…", "right_raw_sha256": "…",
+   "verdict": "human_needed", "reason": "성인판과 전연령판, 장면이 다름",
+   "question": "어느 판을 남길까요?", "options": ["성인판", "전연령판"], "read_ranges": [{"chars": 30000}]},
+  {"operation_id": 123, "verdict": "one_copy_ok", "keep_file_id": "…", "discard_raw_sha256": "…",
+   "keep_raw_sha256": "…", "reason": "…", "read_ranges": [{"chars": 9000}]},
+  {"volume_case_id": "…", "source_revision": "…", "selected_file_ids": ["…", "…"],
+   "target_folder_name": "…", "reason": "1~3권이 같은 작품의 연속 권"}
+ ]}
+```
+
+   - 쌍 값(`*_file_id`·`*_raw_sha256`)은 sweep의 쌍에서, 격리 값은 `quarantine_ops[].inventory`에서, 분권 값은 `volume_cases[]`에서 그대로 옮긴다.
+   - 판정: `one_copy_ok`(남길 쪽 `preferred_file_id` 필수) · `merge_needed`(빠진 회차 채우기, 아래 5) · `both_preserve_variant`(실질적으로 다른 판본·다른 권) · `distinct_work` · `foreign_insert` · `technical_unresolved` · `human_needed`(`question`과 선택지 둘 이상 필수). 판단이 애매하다는 이유로 둘 다 유지하지 않는다.
+   - `reason`에는 버리는 쪽에만 있던 차이와 버려도 되는 이유를, `read_ranges`에는 실제 읽은 문자 수를 적는다.
+   - batch 크기는 성분 단위로 수십 쌍. 기록할 때마다 sweep이 다시 계산되므로 너무 잘게 나누지 않는다.
+4. **기록.** `$Q sweep-assess --cache .dedup_state/content_maps.sqlite3 --house <house> --temp <temp> --batch <batch.json>`. lock 안에서 sweep을 다시 계산해 inventory SHA가 같아야 하고, 하나라도 어긋나면 batch 전체를 거부한다(그 사이 파일이 바뀌었으면 1부터). 기록된 쌍은 다음 sweep에서 `approved_pending`·`pending_followup`으로 바뀌어 다시 읽지 않는다. 남은 `needs_ai`가 없어질 때까지 1~4를 반복하되, 같은 batch ID에 이어 쓰지 않고 batch마다 새 sweep을 쓴다. 이전 batch의 실행되지 않은 판정은 다음 batch가 이어받는다.
+5. **합본(`merge_needed`).** 쌍 판정을 기록한 뒤, 기준본(가장 온전한 판)과 채울 원문 구간으로 manifest를 쓰고 `$Q merge-build --manifest <m.json> --output-dir <비공개 0700>` → 삽입 경계·중간·마지막 회차를 읽고 `merge_join_review`(필요하면 `disposable_spans`) 작성 → `$Q merge-plan --build <build.json> --review <review.json> --output <plan.json>`. 형식은 [설계 5장](../design/stage3-sweep.md#5-합본-절차-merge).
+6. **계획과 보고(여기서 멈춤).** `$Q sweep-plan --batch <batch_id> --house <house> --temp <temp> --output <비공개>/plan-<n>.json`. 사용자에게 보고한다: 격리(`quarantine`)·관계(`relation`)·관계 취소(`cancel_decisions`)·분권(`volume`)·보류(`hold`)·사람 검토(`human`, 질문과 선택지 목록)·차단(`blocked`, 사유별) 수, `action_count`, `plan_sha256`, 합본 계획의 같은 값.
+7. **승인 뒤 실행(사용자 승인 필수).** `$Q sweep-apply --plan <plan.json> --house <house> --temp <temp> --confirm-count <N> --confirm-plan-sha256 <SHA>` → 합본 `merge-apply`(같은 확인 값) → 2단계 정리로 격리본 영구 삭제([운영 주기](#운영-주기)의 `queue`·`assess`·`plan --include-cleared`·`apply`, 이것도 계획 승인 후). 실행 결과가 `needs_review`면 문제 목록을 보고하고 멈춘다.
+8. **완료 보고.** 판정 수(종류별)·AI가 읽은 쌍과 문자 수·실행·보류·사람 검토·차단 수를 구분해 보고하고, 남은 `needs_ai`와 사람 질문 목록을 넘긴다.
+
 ## 후보와 직접 읽기
 
 1. 지정 범위에서 활성 house의 중복 후보를 수집한다. raw/정규화 동일성, 제목·좌표·alias/work 관계와 **제목에 독립적인** 분산 본문 signature를 함께 살펴본다. 해당 run의 queue·격리 이동뿐 아니라 승인 범위에 속한 과거 및 inactive quarantine을 포함한다. 각 원 keep에서 후속 교체 journal을 따라 현재 활성 보존본까지 연결하고, 입증할 수 없는 계보는 미해결로 남긴다.
