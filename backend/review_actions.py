@@ -11,6 +11,7 @@ before doctor runs; the disposition then executes under Folderling's one-time ru
 
 from __future__ import annotations
 
+import json
 import unicodedata
 import uuid
 from dataclasses import dataclass
@@ -173,6 +174,20 @@ def _generic_missing_match(conn, path, evidence, already_claimed):
         """,
         (evidence.size, evidence.sha256),
     ).fetchall()
+    # A rename keeps the inode: a tracked file whose path is gone and whose
+    # (dev, ino) is this action file was moved here, even when a byte-equal
+    # copy still exists elsewhere (a copy has its own inode).
+    moved = [
+        row for row in rows
+        if row["file_id"] not in already_claimed
+        and not Path(row["canonical_path"]).exists()
+        and (row["dev"], row["ino"]) == (evidence.dev, evidence.ino)
+    ]
+    if len(moved) == 1:
+        row = moved[0]
+        if row["protected"] or row["representative"]:
+            raise RuntimeError(f"protected/representative action source refused: {path}")
+        return row
     existing = [row for row in rows if Path(row["canonical_path"]).exists()]
     if existing:
         raise RuntimeError(
@@ -189,6 +204,72 @@ def _generic_missing_match(conn, path, evidence, already_claimed):
     return row
 
 
+PENDING_BATCH_MOVES_KEY = "review_batch_pending_moves"
+
+
+def pending_batch_moves(conn):
+    """Inbox moves an approved review batch made: destination -> approval."""
+    row = conn.execute(
+        "SELECT value FROM settings WHERE key = ?", (PENDING_BATCH_MOVES_KEY,)
+    ).fetchone()
+    return json.loads(row["value"]) if row else {}
+
+
+def _store_pending_batch_moves(conn, moves):
+    if moves:
+        conn.execute(
+            """
+            INSERT INTO settings(key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (PENDING_BATCH_MOVES_KEY, json.dumps(moves, ensure_ascii=False, sort_keys=True)),
+        )
+    else:
+        conn.execute("DELETE FROM settings WHERE key = ?", (PENDING_BATCH_MOVES_KEY,))
+
+
+def record_pending_batch_moves(conn, entries):
+    """Record approved inbox moves (caller's transaction) before they happen.
+
+    Each entry: destination, file_id, raw_sha256, action, batch_id. The next
+    claim binds the inbox file to exactly that file and SHA, or stops.
+    """
+    moves = pending_batch_moves(conn)
+    for entry in entries:
+        moves[decision_store.canonicalize_path(entry["destination"])] = {
+            key: entry[key] for key in ("file_id", "raw_sha256", "action", "batch_id")
+        }
+    _store_pending_batch_moves(conn, moves)
+
+
+def _approved_batch_row(conn, approval, path, evidence, disposition):
+    if {"accept": "house", "discard": "delete"}.get(approval["action"]) != disposition:
+        raise RuntimeError(f"review action is not in the inbox the batch approved: {path}")
+    if evidence.sha256 != approval["raw_sha256"]:
+        raise RuntimeError(f"review action changed after the approved batch: {path}")
+    row = conn.execute(
+        """
+        SELECT f.*, fp.raw_sha256 AS fingerprint_raw_sha256,
+               CASE WHEN rep.file_id IS NULL THEN 0 ELSE 1 END AS representative
+        FROM files AS f
+        JOIN fingerprints AS fp ON fp.fingerprint_id = f.current_fingerprint_id
+        LEFT JOIN representatives AS rep ON rep.file_id = f.file_id
+        WHERE f.file_id = ? AND f.active = 1
+        """,
+        (approval["file_id"],),
+    ).fetchone()
+    if (
+        row is None or row["fingerprint_raw_sha256"] != approval["raw_sha256"]
+        or Path(row["canonical_path"]).exists()
+        or (row["dev"], row["ino"]) != (evidence.dev, evidence.ino)
+    ):
+        raise RuntimeError(f"review action is not the file the batch approved: {path}")
+    if row["protected"] or row["representative"]:
+        raise RuntimeError(f"protected/representative action source refused: {path}")
+    return row
+
+
 def claim_external_action_moves(conn, temp_dir):
     """Bind action files to stable IDs, or register genuinely new inputs.
 
@@ -196,7 +277,11 @@ def claim_external_action_moves(conn, temp_dir):
     and then stopped at doctor/activation without moving the action file.
     """
     action_files = _action_files(temp_dir)
+    approved = pending_batch_moves(conn)
     if not action_files:
+        if approved:
+            with decision_store.transaction(conn):
+                _store_pending_batch_moves(conn, {})
         return []
     rows = _queue_origins(conn)
     claims = []
@@ -217,6 +302,15 @@ def claim_external_action_moves(conn, temp_dir):
             """,
             (canonical,),
         ).fetchone()
+        approval = approved.get(canonical)
+        if existing is None and approval is not None:
+            row = _approved_batch_row(conn, approval, path, evidence, disposition)
+            claims.append(ActionClaim(
+                disposition, path, evidence, row, row["source"] == "queue", False
+            ))
+            claimed_ids.add(row["file_id"])
+            claimed_paths.add(canonical)
+            continue
         if existing is not None:
             expected = (
                 existing["dev"], existing["ino"],
@@ -350,6 +444,10 @@ def claim_external_action_moves(conn, temp_dir):
             claim.row = conn.execute(
                 "SELECT * FROM files WHERE file_id = ?", (row["file_id"],)
             ).fetchone()
+        # Every inbox file is now bound to its file ID (and the approved SHA);
+        # from here the tracked snapshot carries the approval.
+        if approved:
+            _store_pending_batch_moves(conn, {})
     return [
         {
             "disposition": claim.disposition,

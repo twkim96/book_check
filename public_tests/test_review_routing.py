@@ -117,10 +117,13 @@ def test_routes_staleness_inheritance_and_no_human_decision(tmp_path):
     with decision_store.transaction(conn):
         decision_store.reconcile_file_metadata(conn, house / '0.txt', source='house')
     _ensure_intake_fingerprint(conn, _file_state(conn, ids[0]))
-    assert library_catalog.review_queue_listing(db, temp)['total_visible'] == 2
+    # A stale or missing AI assessment sends the relation back to the AI
+    # (stage 2), not to a person: the queue agrees with the dashboard.
+    assert library_catalog.review_queue_listing(db, temp)['total_visible'] == 0
+    assert library_catalog.review_queue_listing(db, temp, audience='ai_followup')['total_visible'] == 2
     # Pages of one: each item carries its pair's file IDs for the compare link.
-    first = library_catalog.review_queue_listing(db, temp, limit=1)
-    second = library_catalog.review_queue_listing(db, temp, limit=1, cursor=first['next_cursor'])
+    first = library_catalog.review_queue_listing(db, temp, audience='ai_followup', limit=1)
+    second = library_catalog.review_queue_listing(db, temp, audience='ai_followup', limit=1, cursor=first['next_cursor'])
     assert first['next_cursor'] == '1' and second['next_cursor'] is None
     paged = first['items'] + second['items']
     assert len({item['review_id'] for item in paged}) == 2
@@ -148,7 +151,10 @@ def test_preserve_malformed_and_physical_dedup(tmp_path):
     assert library_catalog.review_queue_listing(db, temp, audience='preserve')['total_visible'] == 1
     with decision_store.transaction(conn):
         conn.execute('UPDATE review_items SET evidence_json=? WHERE review_id=?', ('{bad', review))
-    assert library_catalog.review_queue_listing(db, temp)['total_visible'] == 1
+    # A malformed assessment is no assessment: the AI reads the relation again.
+    assert library_catalog.review_queue_listing(db, temp)['total_visible'] == 0
+    malformed = library_catalog.review_queue_listing(db, temp, audience='ai_followup')
+    assert [item['route'] for item in malformed['items']] == ['unclassified']
     conn.close()
 
 
@@ -304,10 +310,12 @@ def test_closed_relation_keeps_active_queue_file_in_ai_backlog(tmp_path):
         conn.execute("UPDATE review_items SET state='superseded', queue_path=? WHERE review_id=?", (str(path), old))
     conn.close()
     followup = library_catalog.review_queue_listing(db, temp, audience='ai_followup')
-    assert followup['total_visible'] == 1
-    assert followup['items'][0]['route'] == 'unclassified'
-    assert followup['items'][0]['path'] == str(path)
-    assert followup['audience_counts']['human'] == 1
+    queued = [item for item in followup['items'] if item.get('path') == str(path)]
+    assert len(queued) == 1 and queued[0]['route'] == 'unclassified'
+    # The fixture's open relation has no AI assessment yet: it waits for the
+    # AI (stage 2), as the dashboard counts it, not for a person.
+    assert followup['total_visible'] == 2
+    assert followup['audience_counts']['human'] == 0
 
 
 def test_dashboard_separates_ai_pending_from_ai_sent_to_a_person(tmp_path):

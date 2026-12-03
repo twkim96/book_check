@@ -22,7 +22,7 @@
 
 - **3단계를 보류 강등으로 전환(2026-12-03 사용자 결정)**: [단계 모델](operations/ai-review.md#운영-주기)대로 3단계는 서재 전체의 중복 후보를 열린 검토 관계로 강등하고, 판정·처분은 2단계(격리 정리·[열린 검토 정리](operations/ai-review.md#열린-검토-정리-2단계))에 맡긴다. 남은 일: `sweep` 후보를 `review_items`로 여는 실행 경로, `sweep-assess`·`sweep-apply`의 격리 흐름과 합본·분권 계획을 2단계로 옮길지 결정, `user_approved_discard` 격리 22건(backfill)을 `sweep_deferred`에서 2단계 AI 판정으로 이동(`quarantine_review`·`quarantine_cleanup`·`stage3_sweep`·`stage3_cleanup`과 `test_user_approved_discard_folder_waits_for_the_stage_3_sweep`). 선행 조건인 내용 지도 보강(2026-12-01 TXT 16,135개 중 82개, EPUB 0개)과 첫 전체 실행은 아래 1.6.0 항목을 따른다.
 
-- **열린 검토 정리의 첫 실행(미검증)**: `review_batch.py`의 plan·apply와 대시보드 분리(`AI 검토 대기`·`검토 사람 확인`)는 합성 회귀로만 확인했다. 실제 열린 관계(2026-12-03 기준 사람 경로 101건: 입고 대기·warning이 걸린 37건, 서재끼리 64건)로 AI 판정 → 승인 → apply → Folderling 처리함 반영까지 한 번 확인한다. 입고 대기 파일의 `distinct_work` 결정 뒤 다음 원버튼이 보류를 풀고 입고하는지도 함께 본다.
+- **열린 검토 정리의 첫 실행(진행 중)**: 2026-12-03 실제 열린 관계 101건을 AI가 판정해 106단계 배치를 승인·apply했다(결정 66건, 처리함 이동 40개 중 2개는 아래 이유로 원위치). DB 사본에서 처리함 인수 38개가 모두 묶이고 Doctor가 깨끗한 것을 확인했다. 남은 확인: 원버튼 한 번으로 버림 34개 격리·입고 4개 반영, 다음 격리 정리에서 영구 삭제. 둘 다 유지(`same_work_distinct_variant`)로 결정한 warning 파일 2개는 결정이 대표·보호로 만들어 처리함이 거부했으므로 warning에 남아 있다. 결정된 queue 파일을 입고하는 경로(`restore_suspects.py --review-id` 뒤 원버튼 입고 여부)를 확인하고 배치 절차에 넣는다.
 
 - **DB 기반 최근 입고 웹 화면**: 폐기한 물리 `_최근` 링크를 대신해 committed 입고 시각과 file ID를 기준으로 논리적 최근 목록을 제공한다. 이후 시리즈 이동·제목 변경은 현재 활성 경로로 연결하고, 격리·삭제 상태와 부분 실패 run의 실제 입고 여부를 구별한다. 물리 링크를 재생성하지 않는다. 정렬·필터·기간/페이지 이동과 이동 후 조회의 UI 인수까지 확인하면 완료다. [입고 계약](SPEC/intake.md#디렉터리unpack최근-입고) 참고.
 

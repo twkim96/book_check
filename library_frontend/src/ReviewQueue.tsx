@@ -44,7 +44,7 @@ export function ReviewQueue() {
     <div className="toolbar">
       <form className="search-form" onSubmit={(event) => { event.preventDefault(); update({ search: draft.trim() }); }}><input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="파일명·후보 경로 검색" /><button className="button secondary">검색</button></form>
       <select value={audience} onChange={(event) => update({ audience: event.target.value })}>
-        {([["human", "사람 검토"], ["ai_followup", "AI 후속"], ["preserve", "보존"], ["all", "전체"]] as const).map(([value, label]) => <option key={value} value={value}>{label} {formatNumber(listing?.audience_counts[value] ?? 0)}</option>)}
+        {([["human", "사람 검토"], ["ai_followup", "AI 검토"], ["preserve", "보존"], ["all", "전체"]] as const).map(([value, label]) => <option key={value} value={value}>{label} {formatNumber(listing?.audience_counts[value] ?? 0)}</option>)}
       </select>
       <select value={category} onChange={(event) => update({ category: event.target.value })}>
         <option value="all">전체 검토 큐</option><option value="database">DB review</option><option value="warning">warning</option><option value="author_conflicts">작가 충돌</option><option value="suspected_duplicates">중복 의심</option><option value="ordered_body_duplicates">본문 95% 자동 격리</option><option value="exact_quarantine">정확 중복 격리</option><option value="exact_duplicates">legacy 정확 중복</option>

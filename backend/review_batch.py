@@ -168,6 +168,21 @@ def build_plan(conn, temp_dir, batch):
     decided = [step["review_id"] for step in steps if step["action"] == "decide"]
     if len(decided) != len(set(decided)):
         raise ReviewBatchError("a review is decided more than once")
+    # A decision can make a file managed, protected or a representative, which
+    # the inbox then refuses to move: never decide on a file this batch moves.
+    decided_files = {
+        file_id for step in steps if step["action"] == "decide"
+        for file_id in (step["candidate_file_id"], step["reference_file_id"])
+    }
+    if decided_files & set(moved):
+        raise ReviewBatchError("a file is both decided on and moved; split them into two batches")
+    # Every discard keeps the other file of its relation.
+    discarded = {step["file_id"] for step in steps if step["action"] == "discard"}
+    for step in steps:
+        if step["action"] == "discard" and set(step["raw_sha256"]) <= discarded:
+            raise ReviewBatchError(
+                f"review {step['review_id']}: both files are discarded; one must be kept"
+            )
     counts = {action: sum(step["action"] == action for step in steps) for action in STEP_ACTIONS}
     plan_sha = _plan_sha(steps)
     return {
@@ -202,6 +217,14 @@ def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sh
             }, ensure_ascii=False, sort_keys=True)
             decisions = []
             with decision_store.transaction(conn):
+                # The next Folderling claim binds each inbox file to this file
+                # ID and approved SHA, or stops (no silent new discard).
+                review_actions.record_pending_batch_moves(conn, [
+                    {"destination": step["destination"], "file_id": step["file_id"],
+                     "raw_sha256": step["raw_sha256"][step["file_id"]],
+                     "action": step["action"], "batch_id": f"review-batch-{confirm_sha[:12]}"}
+                    for step in current["entries"] if step["action"] != "decide"
+                ])
                 for step in current["entries"]:
                     if step["action"] != "decide":
                         continue

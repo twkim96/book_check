@@ -744,6 +744,8 @@ def test_review_queue_merges_database_relation_with_its_physical_queue_file(
         state_db,
         temp,
         physical="quarantined",
+        # An unassessed relation waits for the AI, not in the human inbox.
+        audience="ai_followup",
     )
 
     assert listing["total_visible"] == 1

@@ -311,7 +311,7 @@ def review_queue_listing(
         raise ValueError("unknown review queue physical filter")
     if audience not in {"human", "ai_followup", "preserve", "all"}:
         raise ValueError("unknown review audience")
-    from review_routing import get_review_route
+    from review_routing import assessed_review_route
     needle = search.casefold()
     all_items = []
     linked_queue_paths = set()
@@ -363,7 +363,9 @@ def review_queue_listing(
             haystack = " ".join(str(row[key] or "") for key in row.keys()).casefold()
             if needle and needle not in haystack:
                 continue
-            route = get_review_route(conn, row) if is_open else "resolved"
+            # Not yet assessed by the AI: AI backlog (stage 2), like the
+            # dashboard's AI-pending count; only the AI routes to a person.
+            route = (assessed_review_route(conn, row) or "unclassified") if is_open else "resolved"
             physical_state = "relation_only" if path is None else "quarantined" if path.is_file() else "queue_missing"
             item = {
                 "kind": "database", "category": row["classification"],

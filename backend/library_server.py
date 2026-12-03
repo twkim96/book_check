@@ -723,7 +723,7 @@ def dashboard_snapshot(config: LibraryServerConfig, runner: JobRunner) -> dict:
             "code": "review_queue",
             "label": f"AI 검토 대기 {ai_pending_reviews:,}건",
             "detail": "입고 보류·warning·서재 관계입니다. AI에게 2단계 정리를 요청하면 판정 목록을 한 번 승인받아 처리합니다.",
-            "href": "/review/queue",
+            "href": "/review/queue?audience=ai_followup",
             "severity": "action",
         })
     if human_check_reviews:
@@ -731,7 +731,7 @@ def dashboard_snapshot(config: LibraryServerConfig, runner: JobRunner) -> dict:
             "code": "review_human_check",
             "label": f"검토 사람 확인 {human_check_reviews:,}건",
             "detail": "AI가 판정할 수 없어 사람에게 넘긴 관계입니다.",
-            "href": "/review/queue",
+            "href": "/review/queue?audience=human",
             "severity": "warning",
         })
     if quarantine_human_review:

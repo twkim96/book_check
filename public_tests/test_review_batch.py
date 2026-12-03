@@ -175,3 +175,78 @@ def test_cli_plan_is_read_only(tmp_path, capsys):
     assert plan["action_count"] == 2
     assert db.read_bytes() == before
     assert (temp / "가상 작품 1-100.txt").exists()
+
+
+def _apply(db, house, temp, batch):
+    plan = _plan(db, temp, batch)
+    review_batch.apply_plan(db, house, temp, plan, confirm_count=plan["action_count"],
+                            confirm_sha=plan["plan_sha256"])
+    return plan
+
+
+def _claim(db, temp):
+    conn = decision_store.connect_state_db(db)
+    try:
+        return review_actions.claim_external_action_moves(conn, temp)
+    finally:
+        conn.close()
+
+
+def test_claim_binds_a_discarded_copy_whose_bytes_equal_a_house_file(tmp_path):
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    twin = temp / "가상 작품 사본.txt"
+    twin.write_bytes((house / "ㄱ" / "가상 작품 1-100 완.txt").read_bytes())
+    conn = decision_store.connect_state_db(db)
+    with decision_store.transaction(conn):
+        row = decision_store.reconcile_file_metadata(conn, twin, source="temp")
+    _ensure_intake_fingerprint(conn, _file_state(conn, row["file_id"]))
+    review = decision_store.add_review_item(
+        conn, candidate_file_id=row["file_id"], reference_file_id=ids["house"],
+        classification="text_equivalent",
+    )
+    conn.close()
+    _apply(db, house, temp, {"kind": "open_review_batch", "entries": [{
+        "review_id": review, "action": "discard", "file_id": row["file_id"],
+        "raw_sha256": _sha(db, row["file_id"], ids["house"]), "reason": "same bytes"}]})
+
+    # The house copy still exists with the same bytes; the moved file is
+    # still the tracked copy, not a new input copied from the house.
+    claims = _claim(db, temp)
+    assert [(c["disposition"], c["file_id"]) for c in claims] == [("delete", row["file_id"])]
+    conn = decision_store.connect_state_db_readonly(db)
+    try:
+        assert conn.execute("SELECT value FROM settings WHERE key = ?",
+                            (review_actions.PENDING_BATCH_MOVES_KEY,)).fetchone() is None
+    finally:
+        conn.close()
+
+
+def test_claim_stops_when_an_inbox_file_changed_after_the_approval(tmp_path):
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    _apply(db, house, temp, {"kind": "open_review_batch", "entries": [
+        _batch(db, ids, held_review, house_review)["entries"][0]]})
+    inbox = review_actions.action_directories(temp)["delete"] / "가상 작품 1-100.txt"
+    inbox.write_text("승인 뒤 바뀐 본문", encoding="utf-8")
+    before = db.read_bytes()
+
+    with pytest.raises(RuntimeError, match="changed after the approved batch"):
+        _claim(db, temp)
+    # Nothing was registered as a new discard input.
+    assert db.read_bytes() == before
+
+
+def test_batch_refuses_a_moved_file_it_decides_on_or_a_relation_losing_both_files(tmp_path):
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    decide = _batch(db, ids, held_review, house_review)["entries"][1]
+    for extra, message in (
+        ({"review_id": house_review, "action": "discard", "file_id": ids["other"],
+          "raw_sha256": decide["raw_sha256"], "reason": "x"}, "both decided on and moved"),
+        ({"review_id": held_review, "action": "discard", "file_id": ids["house"],
+          "raw_sha256": _sha(db, ids["held"], ids["house"]), "reason": "x"}, "both files are discarded"),
+    ):
+        entries = [extra] if "both files" not in message else [
+            _batch(db, ids, held_review, house_review)["entries"][0], extra]
+        if "decided" in message:
+            entries = [decide, extra]
+        with pytest.raises(review_batch.ReviewBatchError, match=message):
+            _plan(db, temp, {"kind": "open_review_batch", "entries": entries})

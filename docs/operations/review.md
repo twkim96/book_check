@@ -31,7 +31,7 @@ PYTHONPATH=backend .venv/bin/python backend/dedup_decisions.py defer --review-id
 
 - house: house 출신은 원위치, temp 출신은 일반 입고. 현재 raw SHA pair에 사람 보존 판정을 남겨 같은 내용의 재검토를 억제한다.
 - delete: 대표를 보존하고 `user_discard_quarantine`으로 논리 삭제한다. 즉시 unlink하지 않는다.
-- tracked 원본을 남긴 복사는 거부한다. 기존 ID는 SHA/operation 근거로 재결합하고 DB 밖 일반 파일은 새 ID를 만든다.
+- tracked 원본을 남긴 복사는 거부한다. 기존 ID는 SHA/operation 근거로 재결합하고 DB 밖 일반 파일은 새 ID를 만든다. 원래 경로가 없고 dev·inode가 같은 tracked 파일은 이름 변경으로 본다(바이트가 같은 다른 사본이 남아 있어도 같다). 승인된 AI 배치(`review_batch.py`)가 옮긴 파일은 배치가 기록한 file ID·SHA와 맞을 때만 인수한다.
 - 두 inbox는 일반 스캔에서 제외되며 Finder metadata는 입력으로 처리하지 않는다.
 
 AI가 판정하고 사용자가 한 번 승인한 열린 검토 배치는 `review_batch.py apply`가 같은 처리함으로 옮긴다. 사람이 옮긴 것과 같은 경로로 처리된다([열린 검토 정리](ai-review.md#열린-검토-정리-2단계)).
