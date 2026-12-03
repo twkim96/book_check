@@ -250,3 +250,57 @@ def test_batch_refuses_a_moved_file_it_decides_on_or_a_relation_losing_both_file
             entries = [decide, extra]
         with pytest.raises(review_batch.ReviewBatchError, match=message):
             _plan(db, temp, {"kind": "open_review_batch", "entries": entries})
+
+
+def _held_in_warning(tmp_path):
+    """A temp file Folderling held in warning against a house file."""
+    import dedup_mutations
+    from mutation_io import mutation_lock_for_roots
+
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    original = temp / "가상 작품 1-100.txt"
+    with mutation_lock_for_roots(house, temp, "test-hold"):
+        conn = decision_store.connect_state_db(db)
+        try:
+            backup = decision_store.backup_state_db(conn, tmp_path / "before-hold.sqlite3")
+            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house, temp_dir=temp)
+            run_id = decision_store.prepare_actual_run(db, house, temp)[0]
+            dedup_mutations.queue_candidate(
+                conn, candidate_file_id=ids["held"], reference_file_id=ids["house"],
+                classification="ordered_body_review", queue_dir=temp / "trash_bin" / "warning",
+                run_id=run_id, review_id=held_review, allow_unassigned_reference=True,
+            )
+            decision_store.finish_actual_run(conn, run_id, success=True)
+        finally:
+            conn.close()
+    assert not original.exists()
+    return db, house, temp, ids, held_review, original
+
+
+def test_a_decided_held_file_returns_to_its_origin_in_the_same_approval(tmp_path):
+    db, house, temp, ids, held_review, original = _held_in_warning(tmp_path)
+    plan = _apply(db, house, temp, {"kind": "open_review_batch", "entries": [{
+        "review_id": held_review, "action": "decide", "verdict": "same_work_distinct_variant",
+        "raw_sha256": _sha(db, ids["held"], ids["house"]), "reason": "keep both editions"}]})
+    assert [target["file_id"] for target in plan["restores"]] == [ids["held"]]
+
+    # Back in temp, where the auditor reads it and the next run takes it in;
+    # left in warning as a managed representative it would stop the auditor.
+    assert original.is_file()
+    conn = decision_store.connect_state_db_readonly(db)
+    try:
+        row = conn.execute("SELECT source, canonical_path FROM files WHERE file_id = ?",
+                           (ids["held"],)).fetchone()
+        assert row["source"] == "temp" and row["canonical_path"] == str(original)
+        assert conn.execute("SELECT state FROM actual_runs ORDER BY rowid DESC LIMIT 1").fetchone()[0] == "finished"
+        assert decision_store.doctor_issues(conn) == []
+    finally:
+        conn.close()
+
+
+def test_a_held_file_with_the_same_content_is_discarded_not_decided(tmp_path):
+    db, house, temp, ids, held_review, original = _held_in_warning(tmp_path)
+    with pytest.raises(review_batch.ReviewBatchError, match="discarded, not decided"):
+        _plan(db, temp, {"kind": "open_review_batch", "entries": [{
+            "review_id": held_review, "action": "decide", "verdict": "same_content",
+            "raw_sha256": _sha(db, ids["held"], ids["house"]), "reason": "same"}]})

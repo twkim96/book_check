@@ -5,8 +5,9 @@ command turns the batch into a plan bound to the current raw SHA of both
 files of every relation, and after the user confirms the plan's count and SHA
 it performs exactly what a person would do by hand:
 
-* ``decide``: record a final relation verdict (``dedup_decisions.py decide``),
-  e.g. ``distinct_work`` so a held temp book is ingested by the next run;
+* ``decide``: record a final relation verdict (``dedup_decisions.py decide``);
+  a held (queue) file of the relation is returned to where it was held from
+  in the same approval, so the next run takes it in;
 * ``discard``: move the file into ``txt_temp/review_actions/delete/``;
 * ``accept``: move a temp/queue file into ``txt_temp/review_actions/house/``.
 
@@ -51,6 +52,29 @@ def _current_raw_sha(conn, file_row):
         (file_row["current_fingerprint_id"],),
     ).fetchone()
     return row["raw_sha256"] if row else None
+
+
+QUEUE_ORIGIN_ACTIONS = ("suspected_move", "warning_move", "house_review_move")
+
+
+def _restore_target(conn, label, row):
+    origin = conn.execute(
+        f"""
+        SELECT source_path FROM operations
+        WHERE file_id = ? AND state = 'committed'
+          AND action IN ({",".join("?" for _ in QUEUE_ORIGIN_ACTIONS)})
+        ORDER BY operation_id DESC LIMIT 1
+        """,
+        (row["file_id"], *QUEUE_ORIGIN_ACTIONS),
+    ).fetchone()
+    if origin is None:
+        raise ReviewBatchError(f"{label}: held file {row['file_id']} has no committed queue origin")
+    path, destination = Path(row["canonical_path"]), Path(origin["source_path"])
+    if not path.is_file() or path.is_symlink():
+        raise ReviewBatchError(f"{label}: held file {path} is missing")
+    if destination.exists() or destination.is_symlink():
+        raise ReviewBatchError(f"{label}: restore destination {destination} is already taken")
+    return {"file_id": row["file_id"], "path": str(path), "destination": str(destination)}
 
 
 def _check_step(conn, temp_dir, entry):
@@ -110,6 +134,17 @@ def _check_step(conn, temp_dir, entry):
             verdict=verdict,
             variant_kind=variant_kind,
         )
+        held = [files[file_id] for file_id in pair if files[file_id]["source"] == "queue"]
+        if held:
+            # A decision makes a held (queue) file managed and representative,
+            # which the auditor only reads in house and temp: the same approval
+            # returns it to where it was held from, so the next Folderling run
+            # takes it in (or holds it again for a relation not yet decided).
+            if verdict == "same_content":
+                raise ReviewBatchError(
+                    f"{label}: a held file with the same content is discarded, not decided"
+                )
+            step["restore"] = [_restore_target(conn, label, row) for row in held]
         return step
 
     file_id = entry.get("file_id")
@@ -176,6 +211,13 @@ def build_plan(conn, temp_dir, batch):
     }
     if decided_files & set(moved):
         raise ReviewBatchError("a file is both decided on and moved; split them into two batches")
+    restores = {}
+    for step in steps:
+        for target in step.get("restore", ()):
+            restores.setdefault(target["file_id"], target)
+    destinations = targets + [target["destination"] for target in restores.values()]
+    if len(destinations) != len(set(destinations)):
+        raise ReviewBatchError("two steps put files at the same destination")
     # Every discard keeps the other file of its relation.
     discarded = {step["file_id"] for step in steps if step["action"] == "discard"}
     for step in steps:
@@ -189,6 +231,7 @@ def build_plan(conn, temp_dir, batch):
         "kind": PLAN_KIND,
         "entries": steps,
         "counts": counts,
+        "restores": sorted(restores.values(), key=lambda target: target["file_id"]),
         "action_count": len(steps),
         "plan_sha256": plan_sha,
         "confirm": f"--confirm-count {len(steps)} --confirm-plan-sha256 {plan_sha}",
@@ -243,6 +286,8 @@ def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sh
                         (evidence, decision_id),
                     )
                     decisions.append(decision_id)
+            restored = _restore_held_files(state_db, house_dir, temp_dir, conn, backup,
+                                           current["restores"])
         finally:
             conn.close()
         moved = []
@@ -262,9 +307,35 @@ def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sh
     return {
         "backup": str(backup),
         "decision_ids": decisions,
+        "restored": restored,
         "moved": moved,
-        "next": "Run Folderling once to process the review inboxes." if moved else None,
+        "next": "Run Folderling once to process the review inboxes and restored files."
+        if moved or restored else None,
     }
+
+
+def _restore_held_files(state_db, house_dir, temp_dir, conn, backup, restores):
+    """Return decided held files to their origin under one fresh actual run
+    (the managed queue restore; the caller holds the roots lock)."""
+    if not restores:
+        return []
+    decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
+    run_id, _manifest = decision_store.prepare_actual_run(
+        state_db, house_dir, temp_dir, manifest_paths=[target["path"] for target in restores],
+    )
+    restored = []
+    try:
+        for target in restores:
+            decision_store.restore_committed_queue_file(conn, target["file_id"], run_id=run_id)
+            restored.append(target)
+        issues = decision_store.doctor_issues(conn, allowed_active_run_id=run_id)
+        if issues:
+            raise RuntimeError(f"doctor failed after restore: {issues[0]['kind']}")
+    except BaseException as exc:
+        decision_store.finish_actual_run(conn, run_id, success=False, error=str(exc))
+        raise
+    decision_store.finish_actual_run(conn, run_id, success=True)
+    return restored
 
 
 def _read_json(path):

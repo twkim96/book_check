@@ -75,10 +75,10 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py merge-apply --p
 2. **읽기 전 분류.** 입고 대기·warning이 걸린 관계를 먼저 본다. 저장된 본문 증거(coverage·copy_selection)로 결론이 나는 것은 읽지 않는다. 제목만 같은 관계(`metadata_only`)는 본문 비교로 양쪽 다 거의 겹치지 않으면 다른 작품으로 닫는다.
 3. **AI 판정.** 필요한 쌍만 [후보와 직접 읽기](#후보와-직접-읽기) 기준으로 읽는다. 판정마다 review ID, 양쪽 file ID와 현재 raw SHA, 사유를 남긴다.
 4. **배치 작성.** 판정을 `open_review_batch` JSON으로 쓴다. 항목은 `review_id`·`action`·`raw_sha256`(두 파일 모두)·`reason`이다.
-   - `decide`: 관계를 닫는다(`verdict`: `distinct_work`·`same_work_distinct_variant`·`same_content`, 선택 `variant_kind`). 결정된 입고 대기 파일이 입고되는 경로는 [TODO](../TODO.md)에서 확인 중이다. 서재끼리 둘 다 유지도 이것으로 닫는다(파일을 옮기지 않아 동기화 폴더가 흔들리지 않는다).
+   - `decide`: 관계를 닫는다(`verdict`: `distinct_work`·`same_work_distinct_variant`·`same_content`, 선택 `variant_kind`). 결정 대상에 입고 대기(queue) 파일이 있으면 같은 승인 안에서 그 파일을 보류 전 위치로 되돌린다(관리형 queue 복원, 새 actual run). 결정이 그 파일을 관리 대표로 만들고 auditor는 서재·temp만 읽기 때문이다. 다음 원버튼이 이 파일을 입고하거나, 아직 결정되지 않은 다른 관계로 다시 보류한다. 같은 내용(`same_content`) 판정은 입고 대기 파일에 쓰지 않고 `discard`를 쓴다. 서재끼리 둘 다 유지도 이것으로 닫는다(파일을 옮기지 않아 동기화 폴더가 흔들리지 않는다).
    - `discard`: 버릴 파일(`file_id`)을 `txt_temp/review_actions/delete/`로 옮긴다. 보호·대표 파일은 거부한다.
    - `accept`: 입고 대기·warning 파일(`file_id`)을 `txt_temp/review_actions/house/`로 옮긴다. 새 파일이 더 나으면 `accept`와 기존 파일의 `discard`를 함께 쓴다.
-   - 계획은 같은 배치에서 결정을 기록하는 파일을 옮기는 것(결정이 파일을 관리·보호·대표로 만들어 처리함이 이동을 거부한다)과 한 관계의 두 파일을 모두 버리는 것을 거부한다. 입고 대기 파일을 둘 다 유지하며 입고하려면 `decide`만 쓰고, 입고 경로는 아래 미검증 항목을 따른다.
+   - 계획은 같은 배치에서 결정을 기록하는 파일을 옮기는 것(결정이 파일을 관리·보호·대표로 만들어 처리함이 이동을 거부한다)과 한 관계의 두 파일을 모두 버리는 것을 거부한다. 입고 대기 파일을 둘 다 유지하며 입고하려면 `decide`만 쓴다(위 복원이 따라온다).
    - AI가 판정할 수 없는 관계는 배치에 넣지 않고 `review_routing.record_ai_review_assessment`로 `human` 평가를 남긴다.
 5. **계획과 승인.** `review_batch.py plan`은 읽기 전용이다. 현재 fingerprint와 실제 바이트가 판정한 SHA와 같은지, 처리함 목적지가 비었는지 확인하고 수량·계획 SHA를 낸다. 사용자에게 목록을 보이고 한 번 승인받는다.
 6. **실행.** `review_batch.py apply`는 root lock 아래 같은 계획을 다시 계산해 수량·SHA가 같을 때만 Doctor·DB backup 뒤 결정을 기록하고 파일을 처리함으로 옮긴다(inode를 유지하는 이름 변경). 관계 결정은 승인된 AI 판정(`actor=user_approval`)으로 기록되어 사람 결정처럼 고정되지 않고, 3단계 스윕이 다시 판정할 수 있다. 파일을 격리·입고·삭제하지는 않는다. 다음 Folderling 실행이 [실제 파일 처리함](review.md#실제-파일-처리함) 경로로 처리한다. apply는 옮길 파일의 file ID와 승인 SHA를 DB에 남기고, 다음 Folderling의 처리함 인수는 그 파일과 SHA에만 묶는다. 승인 뒤 바뀐 파일이나 다른 파일이면 아무것도 등록하지 않고 멈춘다. 처리함 `delete`의 격리는 사람 결정으로 분류되어 다음 격리 정리의 영구 삭제 대상이 된다. 영구 삭제 자체는 그 격리 정리 계획의 수량·계획 SHA 승인으로 실행한다(배치 승인은 처리함 이동까지다).
