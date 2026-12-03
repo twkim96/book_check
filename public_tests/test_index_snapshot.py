@@ -6,6 +6,7 @@ import decision_store
 import deduplicator
 import duplicate_auditor
 import folderling
+import normalizer
 import scanner
 from dedup_mutations import _ensure_intake_fingerprint, _file_state
 from library_review import TitleCorrectionProvider
@@ -589,10 +590,10 @@ def test_projection_reuses_name_parse_without_leaking_db_values(tmp_path, monkey
             )
     finally:
         conn.close()
-    scanner._analyze_name_cached.cache_clear()
+    normalizer._analyze_name_memo.cache_clear()
     parsed = []
-    real = scanner.analyze_name
-    monkeypatch.setattr(scanner, "analyze_name", lambda name: parsed.append(name) or real(name))
+    real = normalizer.analyze_name
+    monkeypatch.setattr(normalizer, "analyze_name", lambda name: parsed.append(name) or real(name))
 
     for _ in range(2):
         entries, _revision = build_index_entries_from_state_db(house, state_db)
@@ -600,4 +601,30 @@ def test_projection_reuses_name_parse_without_leaking_db_values(tmp_path, monkey
         assert entry["core_title"] == "사람교정제목"
     # Each name is parsed once; the DB override never reaches the cache.
     assert parsed.count(first.name) == 1
-    assert scanner._analyze_name_cached(first.name)["core_title"] != "사람교정제목"
+    assert normalizer.analyze_name_shared(first.name)["core_title"] != "사람교정제목"
+
+
+def test_folderling_loaders_reuse_the_projection_name_parse(tmp_path, monkeypatch):
+    state_db, house, _temp, _file_list, index, first = _fixture(tmp_path)
+    normalizer._analyze_name_memo.cache_clear()
+    parsed = []
+    real = normalizer.analyze_name
+    monkeypatch.setattr(normalizer, "analyze_name", lambda name: parsed.append(name) or real(name))
+
+    snapshot = validate_index_snapshot(house, index, state_db)
+    assert snapshot["valid"]
+    after_projection = list(parsed)
+    dedup_entries = deduplicator.load_index_entries(str(house), str(index), rescan=False)
+    audit_entries, invalid = duplicate_auditor.load_verified_house_entries(
+        snapshot["auditor_inventory"], house
+    )
+
+    assert invalid == []
+    assert {entry["name"] for entry in dedup_entries} == {entry.name for entry in audit_entries}
+    # The dedup index load and the auditor inventory parse no house name again.
+    assert parsed == after_projection
+    assert parsed.count(first.name) == 1
+    # Each caller gets its own dict: a caller's edit never reaches the memo.
+    edited = normalizer.analyze_name_shared(first.name)
+    edited["core_title"] = "caller edit"
+    assert normalizer.analyze_name_shared(first.name)["core_title"] != "caller edit"

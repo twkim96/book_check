@@ -261,7 +261,7 @@ def _txt_lines(path, encoding, chunker, *, lossless=False):
     """
     import unicodedata
 
-    from text_preview import LOSSLESS_LEGACY_DIGEST_DOMAIN, _WHITESPACE_RE, _open_regular
+    from text_preview import LOSSLESS_LEGACY_DIGEST_DOMAIN, _open_regular, strip_whitespace
 
     errors = "surrogateescape" if lossless else "strict"
     lossless_hasher = hashlib.sha256(LOSSLESS_LEGACY_DIGEST_DOMAIN) if lossless else None
@@ -297,7 +297,7 @@ def _txt_lines(path, encoding, chunker, *, lossless=False):
             if first:
                 text = text.lstrip("\ufeff")
                 first = False
-            token = _WHITESPACE_RE.sub("", unicodedata.normalize("NFC", text))
+            token = strip_whitespace(unicodedata.normalize("NFC", text))
             if lossless and token:
                 lossless_hasher.update(token.encode("utf-8", errors="surrogatepass"))
                 for found in _ESCAPED.finditer(token):
@@ -326,7 +326,7 @@ def _lossless_utf16(path, codec, chunker):
     """A lossless UTF-16 text (odd trailing byte): bounded in-memory read, no anchors."""
     import unicodedata
 
-    from text_preview import _WHITESPACE_RE, lossless_legacy_text_fingerprint
+    from text_preview import lossless_legacy_text_fingerprint, strip_whitespace
 
     result = lossless_legacy_text_fingerprint(path)
     if result is None or result["encoding"] != codec:
@@ -339,7 +339,7 @@ def _lossless_utf16(path, codec, chunker):
     text = (payload[:-1] if trailing else payload).decode(codec, errors="strict")
     if trailing:
         text += chr(0xDC00 + trailing[0])
-    text = _WHITESPACE_RE.sub("", unicodedata.normalize("NFC", text).lstrip("\ufeff"))
+    text = strip_whitespace(unicodedata.normalize("NFC", text).lstrip("\ufeff"))
     # The odd trailing byte is kept as U+DC00 + byte (any byte value).
     damage = {"count": len(_ESCAPED_UTF16.findall(text)),
               "positions": [[m.start(), None] for m in _ESCAPED_UTF16.finditer(text)][:MAX_DAMAGE_POSITIONS]}

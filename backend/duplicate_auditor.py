@@ -34,7 +34,7 @@ from dedup_episode_relation import (
 from fingerprint_payloads import load_fingerprint_anchor_payload
 from normalizer import (
     NORMALIZER_VERSION,
-    analyze_name,
+    analyze_name_shared,
     has_pass_marker,
     is_supported_file,
     normalize_filename,
@@ -341,7 +341,7 @@ def _entry_from_stat(
     core_title_override=None, analysis_override=None, title_override=False,
 ):
     stat = os.stat(path, follow_symlinks=False)
-    info = analyze_name(name)
+    info = analyze_name_shared(name)
     if analysis_override:
         info.update({
             key: value for key, value in analysis_override.items()
@@ -397,7 +397,7 @@ def _index_contextual_bare_analysis(name, raw):
 
     if bool(value("title_override", False)):
         return None
-    baseline = analyze_name(name)
+    baseline = analyze_name_shared(name)
     candidate = parse_bare_volume_candidate(name, analysis=baseline)
     indexed_volume = value("volume_number")
     if indexed_volume is None:
@@ -568,7 +568,7 @@ def load_verified_house_entries(inventory, house_root):
         ):
             raise ValueError("verified house inventory path is outside house")
         seen.add(rel_path)
-        info = analyze_name(name)
+        info = analyze_name_shared(name)
         contextual_analysis = _index_contextual_bare_analysis(name, raw)
         if contextual_analysis is not None:
             info.update(contextual_analysis)
@@ -2881,7 +2881,7 @@ def _epub_title_coordinate(title):
     synthetic = f"{normalize_nfc(title).strip()}.epub"
     candidate = parse_bare_volume_candidate(synthetic)
     if candidate is None:
-        core = str(analyze_name(synthetic).get("core_title") or "").strip()
+        core = str(analyze_name_shared(synthetic).get("core_title") or "").strip()
         return (core, None) if core else None
     try:
         coordinate = Decimal(str(candidate.volume_number))

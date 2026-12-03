@@ -17,7 +17,7 @@ from normalizer import (
     SUPPORTED_EXTENSIONS,
     NORMALIZER_VERSION,
     add_disambig_marker,
-    analyze_name,
+    analyze_name_shared,
     has_pass_marker,
     has_legacy_marker,
     is_supported_file,
@@ -409,7 +409,7 @@ def load_index_entries(
 
         # 핵심 분류 필드는 항상 현재 normalizer 결과를 우선한다.
         # name/rel_path/size 같은 파일시스템 메타만 index/stat 값을 사용.
-        info = analyze_name(name)
+        info = analyze_name_shared(name)
         if entry.get("title_override") and entry.get("core_title"):
             # Scanner가 DB의 사용자 제목 override를 검증해 기록한 경우에만
             # 깨끗한 실제 파일명에서 다시 제거된 제목보다 인덱스 key를 우선한다.
@@ -487,7 +487,7 @@ def scan_temp_files(temp_dir):
             clean_name = normalize_filename(raw_name)
             if not clean_name or not is_supported_file(clean_name):
                 continue
-            info = analyze_name(clean_name)
+            info = analyze_name_shared(clean_name)
             try:
                 size = os.path.getsize(src_path)
             except OSError:
@@ -1579,8 +1579,8 @@ def _managed_exact_records(
             component_members = [keep, *group["duplicates"]]
 
             def pair_coordinates_compatible(left, right):
-                left_core = analyze_name(left.get("name", "")).get("core_title")
-                right_core = analyze_name(right.get("name", "")).get("core_title")
+                left_core = analyze_name_shared(left.get("name", "")).get("core_title")
+                right_core = analyze_name_shared(right.get("name", "")).get("core_title")
                 if left_core and right_core and left_core != right_core:
                     return True
                 relation = classify_dedup_coordinate_relation(
@@ -1952,7 +1952,7 @@ def cleanup_pending_queue_strong_reviews(
     def entry(prefix, row):
         path = row[f"{prefix}_path"]
         assignment_state = row[f"{prefix}_assignment_state"]
-        parsed = analyze_name(os.path.basename(path))
+        parsed = analyze_name_shared(os.path.basename(path))
         stored_complete = row[f"{prefix}_complete"]
         return {
             "file_id": row[f"{prefix}_file_id"],
@@ -2704,7 +2704,7 @@ def count_actionable_pending_strong_reviews(state_db_path):
         def entry(prefix, row):
             state = row[f"{prefix}_assignment_state"]
             path = row[f"{prefix}_path"]
-            parsed = analyze_name(os.path.basename(path))
+            parsed = analyze_name_shared(os.path.basename(path))
             stored_complete = row[f"{prefix}_complete"]
             return {
                 "file_id": row[f"{prefix}_file_id"],

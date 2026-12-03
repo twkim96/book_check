@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass
 
-from normalizer import analyze_name, extract_episode_spans, select_main_episode_span
+from normalizer import analyze_name_shared, extract_episode_spans, select_main_episode_span
 
 
 DEDUP_SPECIAL_COORDINATE_MODES = frozenset({
@@ -180,7 +180,7 @@ def _aggregate_suffix_profile(name: str):
     extra = int(match.group("extra"))
     if base < 10 or extra < 1 or extra > base:
         return None
-    title_core = analyze_name(match.group("title"))["core_title"]
+    title_core = analyze_name_shared(match.group("title"))["core_title"]
     if not title_core:
         return None
     suffix = match.group(0)
@@ -209,7 +209,7 @@ def _season_total_profile(name: str):
     end = int(match.group("end"))
     if end < 100:
         return None
-    title_core = analyze_name(match.group("title"))["core_title"]
+    title_core = analyze_name_shared(match.group("title"))["core_title"]
     if not title_core:
         return None
     return title_core, _aggregate_profile(end)
@@ -220,7 +220,7 @@ def _loose_upgrade_core(name: str) -> str:
     season = _season_total_profile(cleaned)
     if season is not None:
         return season[0].casefold()
-    return str(analyze_name(cleaned)["core_title"] or "").casefold()
+    return str(analyze_name_shared(cleaned)["core_title"] or "").casefold()
 
 
 def _loose_core_compatible(left: str, right: str) -> bool:
@@ -232,8 +232,8 @@ def _loose_core_compatible(left: str, right: str) -> bool:
 def _special_coordinate_profiles(left_name: str, right_name: str):
     left_compound = _compound_part_profile(left_name)
     right_compound = _compound_part_profile(right_name)
-    left_core = analyze_name(left_name)["core_title"]
-    right_core = analyze_name(right_name)["core_title"]
+    left_core = analyze_name_shared(left_name)["core_title"]
+    right_core = analyze_name_shared(right_name)["core_title"]
     if (
         left_compound is not None
         and right_compound is not None
@@ -256,7 +256,7 @@ def _special_coordinate_profiles(left_name: str, right_name: str):
 
     if left_plus is not None:
         right = episode_profile(right_name, span_ambiguous=False)
-        right_core = analyze_name(right_name)["core_title"]
+        right_core = analyze_name_shared(right_name)["core_title"]
         if (
             right is not None
             and right.unit == "화"
@@ -267,7 +267,7 @@ def _special_coordinate_profiles(left_name: str, right_name: str):
             return "aggregate_suffix_contained", left_plus[2], right
     if right_plus is not None:
         left = episode_profile(left_name, span_ambiguous=False)
-        left_core = analyze_name(left_name)["core_title"]
+        left_core = analyze_name_shared(left_name)["core_title"]
         if (
             left is not None
             and left.unit == "화"
@@ -330,8 +330,8 @@ def classify_loose_title_upgrade_relation(
         if relation.preferred_side == "left"
         else (left_name, right_name)
     )
-    short_info = analyze_name(short_name)
-    long_info = analyze_name(long_name)
+    short_info = analyze_name_shared(short_name)
+    long_info = analyze_name_shared(long_name)
     if (
         short_info["is_side_story"]
         or not long_info["complete"]

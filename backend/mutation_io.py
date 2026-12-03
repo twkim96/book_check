@@ -31,6 +31,7 @@ from text_preview import (
     OrderedBodyCoverage,
     lossless_legacy_text_fingerprint_bytes,
     ordered_body_coverage_with_refinement,
+    strip_whitespace,
 )
 
 
@@ -117,7 +118,6 @@ def contained_anchor_proof_sufficient(proof: ContainedTextEvidence) -> bool:
     )
 
 
-_WHITESPACE_RE = re.compile(r"\s+")
 _LOCK_REGISTRY = {}
 _LOCK_REGISTRY_GUARD = threading.RLock()
 
@@ -601,13 +601,13 @@ def inspect_normalized_text(path):
                     if first:
                         emit = emit.lstrip("\ufeff")
                         first = False
-                    cleaned = _WHITESPACE_RE.sub("", emit)
+                    cleaned = strip_whitespace(emit)
                     if cleaned:
                         digest.update(cleaned.encode("utf-8"))
                 final = unicodedata.normalize("NFC", carry + decoder.decode(b"", final=True))
                 if first:
                     final = final.lstrip("\ufeff")
-                final = _WHITESPACE_RE.sub("", final)
+                final = strip_whitespace(final)
                 if final:
                     digest.update(final.encode("utf-8"))
                 normalized_sha = digest.hexdigest()
@@ -653,13 +653,13 @@ def _iter_normalized_chunks_from_fd(fd: int, encoding: str):
         if first:
             emit = emit.lstrip("\ufeff")
             first = False
-        cleaned = _WHITESPACE_RE.sub("", emit)
+        cleaned = strip_whitespace(emit)
         if cleaned:
             yield cleaned
     final = unicodedata.normalize("NFC", carry + decoder.decode(b"", final=True))
     if first:
         final = final.lstrip("\ufeff")
-    final = _WHITESPACE_RE.sub("", final)
+    final = strip_whitespace(final)
     if final:
         yield final
 
@@ -771,9 +771,7 @@ def _normalized_line_sequence_from_fd(fd, encoding, path, info):
                 if first:
                     raw_line = raw_line.lstrip("\ufeff")
                     first = False
-                token = _WHITESPACE_RE.sub(
-                    "", unicodedata.normalize("NFC", raw_line)
-                )
+                token = strip_whitespace(unicodedata.normalize("NFC", raw_line))
                 if not token:
                     continue
                 lines.append(token)

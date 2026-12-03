@@ -28,7 +28,7 @@ from text_preview import (
     ORDERED_BODY_MATCH_THRESHOLD_PPM,
     ORDERED_BODY_MAX_GAP_PPM,
     ORDERED_BODY_MIN_SOURCE_CHARS,
-    _WHITESPACE_RE,
+    strip_whitespace,
 )
 from state_repository import sqlite_file_uri
 
@@ -1157,7 +1157,7 @@ class _TextMap:
         self.tokens, self.token_lines, self.starts = [], [], []
         offset = 0
         for number, line in enumerate(self.lines):
-            token = _WHITESPACE_RE.sub("", unicodedata.normalize("NFC", line))
+            token = strip_whitespace(unicodedata.normalize("NFC", line))
             if not token:
                 continue
             self.tokens.append(token)
@@ -1184,7 +1184,7 @@ class _TextMap:
     def chapter_before(self, line_number):
         from copy_selection import _is_chapter
         for number in range(min(line_number, len(self.lines) - 1), -1, -1):
-            token = _WHITESPACE_RE.sub("", unicodedata.normalize("NFC", self.lines[number]))
+            token = strip_whitespace(unicodedata.normalize("NFC", self.lines[number]))
             if token and _is_chapter(token):
                 return {"line": number + 1, "text": self.lines[number].strip()[:120]}
         return None

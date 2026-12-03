@@ -2,6 +2,7 @@ import os
 import re
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 from urllib.parse import unquote
 
 from title_cleanup_rules import apply_title_cleanup_rules
@@ -1160,3 +1161,20 @@ def analyze_name(name):
         "title_literal_tokens": extract_title_literal_tokens(core_name),
         "structure_hint_tokens": extract_structure_hint_tokens(core_name),
     }
+
+
+@lru_cache(maxsize=32768)
+def _analyze_name_memo(name):
+    return analyze_name(name)
+
+
+def analyze_name_shared(name):
+    """``analyze_name`` through one process-wide memo of the name parse.
+
+    The parse is a pure function of the name and every value it returns is
+    immutable, so callers get a fresh dict of the remembered parse.  Library
+    jobs run in the server process: Folderling's index load, auditor
+    inventory and index projection then parse the same ~20k house names
+    once instead of once per stage and run.
+    """
+    return dict(_analyze_name_memo(name))
