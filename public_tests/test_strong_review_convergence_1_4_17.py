@@ -1466,3 +1466,45 @@ def test_a_multi_representative_conflict_is_never_an_automatic_endpoint():
     ):
         assert select({"classification": classification, "left": house,
                        "right": incoming, "evidence": evidence}) is None
+
+
+def _queue_house_near_pair(queue_name):
+    common = {
+        "variant_id": None,
+        "protected": False,
+        "representative": False,
+        "assignment_state": "unassigned",
+        "span_ambiguous": False,
+        "normalized_length": 400_000,
+        "char_count": 400_000,
+        "size": 1_200_000,
+        "author": None,
+        "complete": True,
+        "core_title": "가상의밤길기록",
+    }
+    return {
+        "classification": "longer_unresolved",
+        "left": {**common, "name": queue_name, "source": "queue"},
+        "right": {
+            **common, "name": "가상의 밤길 기록 1-250 (완).txt", "source": "house",
+        },
+        "evidence": {},
+    }
+
+
+def test_near_direction_reads_ranges_from_the_name_the_mutation_revalidates():
+    # The raw underscore spelling hides "-250" from the episode parser, but
+    # apply_ordered_body_quarantine revalidates the normalized name, where
+    # both sides declare a range.  Planning on the raw name sent this pair to
+    # the mutation, which raised and aborted the whole Folderling run.
+    assert deduplicator._bidirectional_near_direction(
+        _queue_house_near_pair("가상의_밤길_기록__-250_완_.txt")
+    ) is None
+
+    # A queue name with no range in either spelling stays one-sided.
+    direction = deduplicator._bidirectional_near_direction(
+        _queue_house_near_pair("가상의_밤길_기록_완_.txt")
+    )
+    assert direction is not None
+    assert direction[0]["source"] == "queue"
+    assert direction[2] == "one_sided_unknown_coordinates"

@@ -2424,7 +2424,7 @@ def _ordered_body_direction(relation):
         if exact_core else classify_loose_title_upgrade_relation
     )
     coordinate_relation = classifier(
-        left["name"], right["name"],
+        _coordinate_name(left), _coordinate_name(right),
         left_span_ambiguous=bool(left.get("span_ambiguous")),
         right_span_ambiguous=bool(right.get("span_ambiguous")),
     )
@@ -2503,6 +2503,17 @@ def _ordered_body_direction(relation):
     return discard, keep, coordinate_relation.mode
 
 
+def _coordinate_name(entry):
+    """The filename the mutation boundary revalidates coordinates against.
+
+    ``apply_ordered_body_quarantine`` reads declared ranges from the
+    normalized display name (``1_280`` -> ``1 280``), not the physical
+    spelling.  Planning on the raw name let a queue file look range-less
+    here and ranged there, so the mutation aborted the whole run.
+    """
+    return normalize_filename(entry.get("name", ""))
+
+
 def _bidirectional_near_direction(relation):
     """Return a narrowly safe direction for a bidirectional near duplicate.
 
@@ -2576,7 +2587,7 @@ def _bidirectional_near_direction(relation):
         return None
 
     coordinate = classify_dedup_coordinate_relation(
-        discard["name"], keep["name"],
+        _coordinate_name(discard), _coordinate_name(keep),
         left_span_ambiguous=bool(discard.get("span_ambiguous")),
         right_span_ambiguous=bool(keep.get("span_ambiguous")),
     )
@@ -2589,11 +2600,11 @@ def _bidirectional_near_direction(relation):
     else:
         profiles = (
             episode_profile(
-                discard["name"],
+                _coordinate_name(discard),
                 span_ambiguous=bool(discard.get("span_ambiguous")),
             ),
             episode_profile(
-                keep["name"],
+                _coordinate_name(keep),
                 span_ambiguous=bool(keep.get("span_ambiguous")),
             ),
         )
