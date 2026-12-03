@@ -191,19 +191,35 @@ def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sh
             if (current["action_count"], current["plan_sha256"]) != (confirm_count, confirm_sha):
                 raise ReviewBatchError("the plan changed since it was approved; plan again")
             backup = decision_store.managed_cli_preflight(conn, "review-batch")
+            # The verdicts are the AI's, approved as one batch: record them as
+            # ``actor=user_approval`` (not a human decision), so a later
+            # stage-3 sweep may judge the pair again, as for an approved
+            # stage-3 relation.
+            evidence = json.dumps({
+                "actor": "user_approval", "source": "stage2_review_batch",
+                "batch_id": f"review-batch-{confirm_sha[:12]}",
+                "plan_sha256": confirm_sha,
+            }, ensure_ascii=False, sort_keys=True)
             decisions = []
-            for step in current["entries"]:
-                if step["action"] != "decide":
-                    continue
-                decisions.append(decision_store.apply_decision(
-                    conn,
-                    review_id=step["review_id"],
-                    candidate_file_id=step["candidate_file_id"],
-                    reference_file_id=step["reference_file_id"],
-                    verdict=step["verdict"],
-                    variant_kind=step["variant_kind"],
-                    note=f"AI review batch (user approved): {step['reason']}",
-                ))
+            with decision_store.transaction(conn):
+                for step in current["entries"]:
+                    if step["action"] != "decide":
+                        continue
+                    decision_id = decision_store.apply_decision(
+                        conn,
+                        review_id=step["review_id"],
+                        candidate_file_id=step["candidate_file_id"],
+                        reference_file_id=step["reference_file_id"],
+                        verdict=step["verdict"],
+                        variant_kind=step["variant_kind"],
+                        note=f"AI review batch (user approved): {step['reason']}",
+                    )
+                    # Same transaction: the decision never exists without its actor.
+                    conn.execute(
+                        "UPDATE decisions SET evidence_json = ? WHERE decision_id = ?",
+                        (evidence, decision_id),
+                    )
+                    decisions.append(decision_id)
         finally:
             conn.close()
         moved = []

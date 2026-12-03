@@ -80,7 +80,7 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py merge-apply --p
    - `accept`: 입고 대기·warning 파일(`file_id`)을 `txt_temp/review_actions/house/`로 옮긴다. 새 파일이 더 나으면 `accept`와 기존 파일의 `discard`를 함께 쓴다.
    - AI가 판정할 수 없는 관계는 배치에 넣지 않고 `review_routing.record_ai_review_assessment`로 `human` 평가를 남긴다.
 5. **계획과 승인.** `review_batch.py plan`은 읽기 전용이다. 현재 fingerprint와 실제 바이트가 판정한 SHA와 같은지, 처리함 목적지가 비었는지 확인하고 수량·계획 SHA를 낸다. 사용자에게 목록을 보이고 한 번 승인받는다.
-6. **실행.** `review_batch.py apply`는 root lock 아래 같은 계획을 다시 계산해 수량·SHA가 같을 때만 Doctor·DB backup 뒤 결정을 기록하고 파일을 처리함으로 옮긴다(inode를 유지하는 이름 변경). 파일을 격리·입고·삭제하지는 않는다. 다음 Folderling 실행이 [실제 파일 처리함](review.md#실제-파일-처리함) 경로로 처리한다. 처리함 `delete`의 격리는 사람 결정으로 분류되어 다음 격리 정리에서 바로 영구 삭제 대상이 된다.
+6. **실행.** `review_batch.py apply`는 root lock 아래 같은 계획을 다시 계산해 수량·SHA가 같을 때만 Doctor·DB backup 뒤 결정을 기록하고 파일을 처리함으로 옮긴다(inode를 유지하는 이름 변경). 관계 결정은 승인된 AI 판정(`actor=user_approval`)으로 기록되어 사람 결정처럼 고정되지 않고, 3단계 스윕이 다시 판정할 수 있다. 파일을 격리·입고·삭제하지는 않는다. 다음 Folderling 실행이 [실제 파일 처리함](review.md#실제-파일-처리함) 경로로 처리한다. 처리함 `delete`의 격리는 사람 결정으로 분류되어 다음 격리 정리에서 바로 영구 삭제 대상이 된다.
 
 ```bash
 PYTHONPATH=backend .venv/bin/python backend/review_batch.py plan --batch <비공개 경로>/review_batch.json --output <비공개 경로>/review_plan.json

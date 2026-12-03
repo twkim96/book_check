@@ -4,6 +4,7 @@ import os
 import pytest
 
 import decision_store
+import quarantine_pipeline
 import review_actions
 import review_batch
 from dedup_mutations import _ensure_intake_fingerprint, _file_state
@@ -107,9 +108,14 @@ def test_approved_batch_decides_and_fills_the_review_inbox(tmp_path):
             "SELECT state FROM review_items WHERE review_id = ?", (house_review,)
         ).fetchone()[0]
         assert state == "decided"
-        assert conn.execute(
-            "SELECT verdict FROM decisions WHERE decision_id = ?", (result["decision_ids"][0],)
-        ).fetchone()[0] == "distinct_work"
+        decision = conn.execute(
+            "SELECT * FROM decisions WHERE decision_id = ?", (result["decision_ids"][0],)
+        ).fetchone()
+        assert decision["verdict"] == "distinct_work"
+        # An approved AI verdict, not a human one: a later sweep may revisit it.
+        assert json.loads(decision["evidence_json"])["actor"] == "user_approval"
+        cutoff = quarantine_pipeline.pipeline_cutoff(conn)
+        assert not quarantine_pipeline.is_human_decision(decision, cutoff)
     finally:
         conn.close()
 
