@@ -23,6 +23,22 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
+# Fields that can grow to megabytes per job; the full record stays on /api/jobs/<id>.
+_SUMMARY_OMITTED_FIELDS = ("result", "last_event")
+
+
+def job_summary(record: Mapping[str, object] | None) -> dict | None:
+    """Return a list-view copy of a job record without its heavy result fields."""
+    if record is None:
+        return None
+    summary = {
+        key: value for key, value in record.items()
+        if key not in _SUMMARY_OMITTED_FIELDS
+    }
+    summary["has_result"] = record.get("result") is not None
+    return summary
+
+
 class JobActiveError(RuntimeError):
     def __init__(self, job_id: str):
         self.job_id = str(job_id)

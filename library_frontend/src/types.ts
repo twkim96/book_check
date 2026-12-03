@@ -191,6 +191,9 @@ export interface JobRecord {
   jobs_ahead?: number;
 }
 
+/** List views (/api/jobs, dashboard, service cards) omit result and last_event. */
+export type JobSummary = Omit<JobRecord, "result" | "last_event"> & { has_result: boolean };
+
 export interface JobEvent {
   recorded_at: string;
   phase: string;
@@ -246,8 +249,8 @@ export interface ServiceDescriptor {
   configured: boolean;
   doctor_ok: boolean;
   preview: Record<string, unknown>;
-  active_job: JobRecord | null;
-  latest_job: JobRecord | null;
+  active_job: JobSummary | null;
+  latest_job: JobSummary | null;
 }
 
 export interface DashboardData {
@@ -280,7 +283,7 @@ export interface DashboardData {
     href: string;
     severity: "action" | "warning" | "error" | "info";
   }>;
-  jobs: JobRecord[];
+  jobs: JobSummary[];
 }
 
 export interface CatalogPlatform {

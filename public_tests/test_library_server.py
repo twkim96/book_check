@@ -1186,6 +1186,35 @@ def test_scanner_service_runs_as_persistent_job_with_events_and_log(tmp_path):
     assert (config.house_dir / "file_index.json").is_file()
 
 
+def test_job_list_views_omit_heavy_result_but_detail_keeps_it(tmp_path):
+    app, _ = _server_fixture(tmp_path)
+    client = app.test_client()
+    store = app.extensions["library_job_runner"].store
+    job_id = store.create("service_scanner", {"source": "dashboard"})["job_id"]
+    store.append_event(job_id, {"phase": "scanner_result", "files": 1})
+    store.update(job_id, state="succeeded", result={"files": 1, "paths": ["x"] * 50})
+
+    listed = next(
+        job for job in client.get("/api/jobs").get_json()["data"]
+        if job["job_id"] == job_id
+    )
+    dashboard_job = next(
+        job for job in client.get("/api/dashboard").get_json()["data"]["jobs"]
+        if job["job_id"] == job_id
+    )
+    latest = client.get("/api/services/scanner").get_json()["data"]["latest_job"]
+    for summary in (listed, dashboard_job, latest):
+        assert summary["job_id"] == job_id
+        assert summary["state"] == "succeeded"
+        assert summary["has_result"] is True
+        assert "result" not in summary
+        assert "last_event" not in summary
+
+    detail = client.get(f"/api/jobs/{job_id}").get_json()["data"]
+    assert detail["result"]["files"] == 1
+    assert detail["last_event"]["phase"] == "scanner_result"
+
+
 def test_blocked_service_start_returns_current_descriptor(tmp_path):
     app, _ = _server_fixture(tmp_path)
     response = app.test_client().post(

@@ -19,7 +19,7 @@
 | POST `/api/review/volumes/{preview,apply}` | 시리즈 구성·이동 계획 |
 | POST `/api/management/relationships/{preview,apply}` | 현재 fingerprint의 사람 관계 |
 | POST `/api/management/quarantine/...`, `/files/relocate/...`, `/folders/...`, `/works/...` | management prefix 아래 격리·복원·purge·폴더·work 계획/변경 |
-| GET `/api/jobs`, `/api/jobs/<id>/{log,events}` | persistent job·bounded 로그/event 조회 (화면 로그는 runtime 로그 폴더 안의 마지막 2 MiB와 `truncated`; 전체는 download) |
+| GET `/api/jobs`, `/api/jobs/<id>`, `/api/jobs/<id>/{log,events}` | persistent job·bounded 로그/event 조회. 목록(`/api/jobs`, 대시보드 `jobs`, 서비스 `active_job`·`latest_job`)은 `result`·`last_event`를 빼고 `has_result`만 싣는 요약이며, 전체 기록은 `/api/jobs/<id>`에서 읽는다. 화면 로그는 runtime 로그 폴더 안의 마지막 2 MiB와 `truncated`; 전체는 download |
 | POST `/api/jobs/<id>/cancel` | queued 작업만 취소 |
 | GET `/api/reports/dedup`, `/api/reports/dedup/<name>[/download]` | 구조화·legacy 보고서와 export |
 | GET/PUT/DELETE `/api/settings/appearance` | 테마 조회·저장·초기화 |

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable, Mapping
 
 import decision_store
-from library_jobs import ACTIVE_STATES, JobRunner
+from library_jobs import ACTIVE_STATES, JobRunner, job_summary
 from normalizer import should_exclude_dir, should_exclude_file
 from project_paths import FILE_INDEX, HOUSE_DIR, PROJECT_ROOT, STATE_DB, TEMP_DIR
 
@@ -669,8 +669,10 @@ class LibraryServiceRegistry:
             "configured": configured,
             "doctor_ok": doctor_ok,
             "preview": preview,
-            "active_job": active,
-            "latest_job": self._latest_job(definition, jobs=context["jobs"]),
+            "active_job": job_summary(active),
+            "latest_job": job_summary(
+                self._latest_job(definition, jobs=context["jobs"])
+            ),
         }
 
     def descriptors(self) -> list[dict]:

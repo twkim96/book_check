@@ -39,7 +39,7 @@ from library_explorer import (
     folder_listing,
     quarantine_listing,
 )
-from library_jobs import JobActiveError, JobNeedsReview, JobRunner, JobStore
+from library_jobs import JobActiveError, JobNeedsReview, JobRunner, JobStore, job_summary
 from library_organize import (
     apply_confirmed_title_corrections,
     apply_folder_quarantine,
@@ -729,7 +729,7 @@ def dashboard_snapshot(config: LibraryServerConfig, runner: JobRunner) -> dict:
             "index": _index_counts(config.index_path),
         },
         "next_actions": next_actions,
-        "jobs": jobs,
+        "jobs": [job_summary(job) for job in jobs],
     }
 
 
@@ -1970,7 +1970,10 @@ def create_app(
 
     @app.get("/api/jobs")
     def jobs():
-        return jsonify({"ok": True, "data": runner.list(limit=request.args.get("limit", 50, type=int))})
+        return jsonify({"ok": True, "data": [
+            job_summary(record)
+            for record in runner.list(limit=request.args.get("limit", 50, type=int))
+        ]})
 
     @app.get("/api/reports/dedup")
     def dedup_reports():

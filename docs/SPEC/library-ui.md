@@ -46,7 +46,7 @@ UI는 숫자 ID 직접 입력 대신 작품 검색·폴더 추천을 사용한�
 
 같은 서버의 변경 job은 하나의 worker가 직렬 실행한다. HTTP에서 바로 쓰는 일반 도서 검토(`/api/general-books/review·recheck`)는 실행 중인 job이 있거나 root lock이 잡혀 있으면 `job_active`(409)로 거부한다. 관리 변경 뒤 index 갱신은 root lock 안에서 하며, 프로젝트 표준 index일 때 확장용 사본도 갱신한다. 갱신이 실패하거나 사후 Doctor 이슈가 있으면 job은 `needs_review`다. 서버 종료 시 실행 중인 job만 마치고 대기 job은 시작하지 않으며(다음 기동 때 interrupted), 그 뒤에 WAL 감시와 읽기 연결을 닫는다. Folderling 준비 상태는 검토 처리함(`review_actions/house·delete`) 파일도 대상으로 센다. UI 관리 작업은 preview의 intent/plan을 대기열에 넣고 실행 시 현재 상태를 다시 확인한다. 같은 활성 intent는 중복 등록하지 않는다. stale 계획은 자동 실행하지 않고 `needs_review`로 남긴다(`… is blocked:`·`changed after confirmation/approval/preview` 재확인 실패 포함). 플랫폼 서비스가 조회 오류(`error`)를 남기면 성공 대신 `needs_review`다(같은 오류를 두 집계에서 한 번만 센다). 관리 변경 뒤 index 갱신이 실패하면 job은 `needs_review`이고, 종료 상태를 기록한 뒤의 로그 쓰기 실패는 job을 실패로 바꾸지 않는다. job 상태 기록은 fsync하고, 로그·이벤트를 쓰지 못해도 종료 상태는 기록한다. queued만 취소할 수 있다. 서비스 원버튼은 다른 실행이 있을 때 기존 exclusive 차단을 유지한다.
 
-상태·JSONL event·raw log는 서버 재시작 뒤에도 남는다. interrupted Folderling과 actual-run 연결은 [입고 사양](intake.md#완료실패중단)의 증거를 따른다. 대기열 UI의 실제 인수는 [TODO](../TODO.md#실제-환경-인수)에 남는다.
+상태·JSONL event·raw log는 서버 재시작 뒤에도 남는다. 작업 이력 목록은 결과 본문 없는 요약을 받아 대기·실행 중 작업이 있을 때만 1.5초, 그 밖에는 15초 간격으로 갱신하고, 숨겨진 탭에서는 작업 목록·상세 모두 갱신하지 않는다. interrupted Folderling과 actual-run 연결은 [입고 사양](intake.md#완료실패중단)의 증거를 따른다. 대기열 UI의 실제 인수는 [TODO](../TODO.md#실제-환경-인수)에 남는다.
 
 전체 진행은 [입고의 6개 구간](intake.md#실행-흐름과-승인)과 세부 수량을 구분한다. 하위 100%나 resource 재검사를 전체 완료로 표시하지 않으며 실패·중단·재확인·event 누락도 구별한다.
 

@@ -18,6 +18,7 @@ import type {
   DedupReportListing,
   JobEvent,
   JobRecord,
+  JobSummary,
   PlatformStatus,
   ServiceDescriptor,
   TitleCase,
@@ -50,6 +51,11 @@ type PendingVolumeJob = {
 };
 
 const platformLabels = { series: "시리즈", kakao: "카카오", novelpia: "노벨피아" };
+
+const ACTIVE_JOB_STATES = ["queued", "validating", "running", "verifying"];
+const TERMINAL_JOB_STATES = ["succeeded", "failed", "needs_review", "interrupted", "cancelled"];
+const JOB_LIST_ACTIVE_POLL_MS = 1_500;
+const JOB_LIST_IDLE_POLL_MS = 15_000;
 
 function formatNumber(value: number): string {
   return new Intl.NumberFormat("ko-KR").format(value);
@@ -1302,14 +1308,36 @@ function VolumePreviewDialog({ value, onClose, onStarted, onTitleStarted }: { va
 }
 
 function Jobs() {
-  const [jobs, setJobs] = useState<JobRecord[]>();
+  const [jobs, setJobs] = useState<JobSummary[]>();
   const [error, setError] = useState("");
-  const load = () => api<JobRecord[]>("/api/jobs").then(setJobs).catch((reason) => setError(reason.message));
+  const pending = useRef(false);
+  const load = async () => {
+    if (pending.current) return;
+    pending.current = true;
+    try {
+      setJobs(await api<JobSummary[]>("/api/jobs"));
+      setError("");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "작업 이력을 불러오지 못했습니다.");
+    } finally {
+      pending.current = false;
+    }
+  };
+  // Poll fast only while a job is queued or running, slowly otherwise (a job
+  // may start from another screen), and never while the tab is hidden.
+  const hasActiveJob = Boolean(jobs?.some((job) => ACTIVE_JOB_STATES.includes(job.state)));
   useEffect(() => {
-    load();
-    const id = window.setInterval(load, 1500);
-    return () => window.clearInterval(id);
-  }, []);
+    if (jobs === undefined) void load();
+    const id = window.setInterval(() => {
+      if (!document.hidden) void load();
+    }, hasActiveJob ? JOB_LIST_ACTIVE_POLL_MS : JOB_LIST_IDLE_POLL_MS);
+    const refreshWhenVisible = () => { if (!document.hidden) void load(); };
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
+    };
+  }, [hasActiveJob]);
   return (
     <>
       <PageHeader eyebrow="JOB HISTORY" title="작업 이력" description="페이지를 닫거나 서버를 다시 열어도 실행 결과와 복구 근거가 남습니다." action={<button className="button secondary" onClick={load}>새로고침</button>} />
@@ -1778,9 +1806,14 @@ function JobDetail() {
     load();
   }, [jobId]);
   useEffect(() => {
-    if (!job || ["succeeded", "failed", "needs_review", "interrupted", "cancelled"].includes(job.state)) return;
-    const id = window.setInterval(load, 1500);
-    return () => window.clearInterval(id);
+    if (!job || TERMINAL_JOB_STATES.includes(job.state)) return;
+    const id = window.setInterval(() => { if (!document.hidden) load(); }, 1500);
+    const refreshWhenVisible = () => { if (!document.hidden) load(); };
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
+    };
   }, [job?.state, jobId]);
   if (error && !job) return <ErrorPanel message={error} retry={load} />;
   if (!job) return <Loading />;
@@ -1858,7 +1891,7 @@ function JobDetail() {
   </>;
 }
 
-function JobList({ jobs, empty, detailed = false }: { jobs: JobRecord[]; empty: string; detailed?: boolean }) {
+function JobList({ jobs, empty, detailed = false }: { jobs: JobSummary[]; empty: string; detailed?: boolean }) {
   if (!jobs.length) return <div className="empty">{empty}</div>;
   return <div className="job-list">{jobs.map((job) => {
     const percent = job.progress.total ? Math.round(job.progress.current / job.progress.total * 100) : 0;
@@ -1869,7 +1902,7 @@ function JobList({ jobs, empty, detailed = false }: { jobs: JobRecord[]; empty: 
         <span>{job.state === "queued" ? `대기열 ${job.queue_position ?? "?"}번째 · 앞 작업 ${job.jobs_ahead ?? 0}개` : job.message}</span>
         {job.progress.total > 0 && <div className="progress"><i style={{ width: `${percent}%` }} /><small>{job.progress.current}/{job.progress.total}</small></div>}
         {job.error && <div className="job-error">{job.error.message}</div>}
-        {detailed && job.result && <div className="job-result">완료 결과가 저장되었습니다 · 작업 ID {job.job_id}</div>}
+        {detailed && job.has_result && <div className="job-result">완료 결과가 저장되었습니다 · 작업 ID {job.job_id}</div>}
       </div>
       <time>{new Date(job.updated_at).toLocaleString("ko-KR")}</time>
     </NavLink>;
