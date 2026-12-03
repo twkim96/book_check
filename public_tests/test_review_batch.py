@@ -189,7 +189,8 @@ def test_cli_plan_is_read_only(tmp_path, capsys):
 
 def _apply(db, house, temp, batch):
     plan = _plan(db, temp, batch)
-    review_batch.apply_plan(db, house, temp, plan, confirm_count=plan["action_count"],
+    # Strings, as the CLI passes them (a Path-only purge once failed here).
+    review_batch.apply_plan(str(db), str(house), str(temp), plan, confirm_count=plan["action_count"],
                             confirm_sha=plan["plan_sha256"])
     return plan
 

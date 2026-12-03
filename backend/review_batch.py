@@ -344,6 +344,8 @@ def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sh
     adopt merges; fill the accept inbox (in that order)."""
     if confirm_count != plan.get("action_count") or confirm_sha != plan.get("plan_sha256"):
         raise ReviewBatchError("confirmation does not match the plan")
+    # The CLI passes strings; the managed purge and adoption take paths.
+    state_db, house_dir, temp_dir = Path(state_db), Path(house_dir), Path(temp_dir)
     batch_label = f"review-batch-{confirm_sha[:12]}"
     with mutation_lock_for_roots(house_dir, temp_dir, "review-batch"):
         conn = decision_store.connect_state_db(state_db)
