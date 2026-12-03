@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { api, postJson } from "./api";
+import { formatDateTime } from "./format";
 import type { GeneralBookInfo } from "./types";
 import "./GeneralBookMetadata.css";
 
@@ -93,7 +94,7 @@ export function GeneralBookMetadata({ onMutation, collectionRevision }: {
         {["review", "not_found", "error", "held"].includes(row.status) && <button className="button secondary" disabled={busy} onClick={() => void mutate(row)}>재확인 요청</button>}
       </div>
       {row.reason && <p className="general-book-reason">{row.reason}</p>}
-      {row.retry_at && <small>재시도 예정: {row.retry_at}</small>}
+      {row.retry_at && <small>재시도 예정: {formatDateTime(row.retry_at)}</small>}
       {row.metadata && <div className="general-book-current"><h4>현재 정보</h4><GeneralBookDetails metadata={row.metadata} /></div>}
       {row.candidates?.length > 0 && <div className="general-book-candidates"><h4>검색 후보</h4>{row.candidates.map((candidate, index) => <div className="general-book-candidate" key={candidate.id}>
         <span className="general-book-rank">후보 {index + 1}</span><GeneralBookDetails metadata={candidate} />

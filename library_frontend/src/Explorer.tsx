@@ -2,12 +2,11 @@ import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { NavLink, useSearchParams } from "react-router-dom";
 
 import { api } from "./api";
-import { fileBasename, formatBytes, formatNumber } from "./format";
+import { fileBasename, formatBytes, formatDateTime, formatNumber } from "./format";
 import { reviewCategoryLabel as reviewClassLabel } from "./labels";
 import { useModalDismiss } from "./modalDismiss";
 import { TERMINAL_JOB_STATES, jobOutcome, jobOutcomeMessage, useJobOutcome } from "./jobOutcome";
 import { FileRelocateManager, FolderQuarantineManager, ManagedFolderAdoptManager, ManagedFolderManager, ManagedFolderRelocateManager, PurgeManager, QuarantineManager, QuickTitleCorrectionManager, RelationshipManager, RestoreManager } from "./ManagementModals";
-import { APP_VERSION } from "./version";
 import type {
   ExplorerComparison,
   ExplorerFile,
@@ -125,7 +124,7 @@ export function CatalogTabs({ active }: { active: CatalogTab }) {
 
 function Header({ title, description }: { title: string; description: string }) {
   return <header className="page-header">
-    <div><span className="eyebrow">LIBRARY MANAGEMENT · {APP_VERSION}</span><h1>{title}</h1><p>{description}</p></div>
+    <div><span className="eyebrow">LIBRARY MANAGEMENT</span><h1>{title}</h1><p>{description}</p></div>
     <span className="readonly-pill">PLAN → CONFIRM</span>
   </header>;
 }
@@ -147,7 +146,7 @@ function Pager({ cursor, next, limit, setCursor }: { cursor: string; next: strin
 function History({ label, items }: { label: string; items: ExplorerHistoryItem[] }) {
   return <section className="explorer-history"><h3>{label} <small>{items.length}</small></h3>{items.length ? items.map((item, index) => <article key={`${label}-${index}`}>
     <strong>{item.classification ?? item.verdict ?? item.action ?? item.state ?? "기록"}</strong>
-    <small>{item.run_id ? `${item.run_id} · ` : ""}{item.updated_at ?? item.decided_at ?? item.created_at ?? "시각 없음"}</small>
+    <small>{item.run_id ? `${item.run_id} · ` : ""}{formatDateTime(item.updated_at ?? item.decided_at ?? item.created_at, "시각 없음")}</small>
     {item.note && <p>{item.note}</p>}
   </article>) : <p className="muted">기록 없음</p>}</section>;
 }
@@ -403,7 +402,7 @@ function QuarantineInspector({ item, close }: { item: ExplorerQuarantineListing[
       <code>{item.source_path ?? "기록 없음"}</code>
       <small>이 작업 직전에 파일이 있던 위치입니다. 최초 house 원본 위치를 뜻하지는 않습니다.</small>
     </section>
-    <div className="quarantine-detail-meta"><span>격리 분류 <b>{item.category}</b></span><span>생성 <b>{item.created_at ?? "기록 없음"}</b></span><span>갱신 <b>{item.updated_at ?? "기록 없음"}</b></span></div>
+    <div className="quarantine-detail-meta"><span>격리 분류 <b>{item.category}</b></span><span>생성 <b>{formatDateTime(item.created_at, "기록 없음")}</b></span><span>갱신 <b>{formatDateTime(item.updated_at, "기록 없음")}</b></span></div>
   </Modal>;
 }
 

@@ -42,11 +42,13 @@
 }
 
 * { box-sizing: border-box; }
-body { margin: 0; min-width: 1180px; min-height: 100vh; color: var(--text); background: var(--bg); }
+body { margin: 0; min-width: 900px; min-height: 100vh; color: var(--text); background: var(--bg); }
 button, input, select { font: inherit; }
 small { font-size: max(13px, .833em); }
 button { cursor: pointer; }
 button:disabled { cursor: not-allowed; opacity: .45; }
+/* Keyboard focus must stay visible; mouse clicks do not show the ring. */
+a:focus-visible, button:focus-visible, summary:focus-visible, input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible { outline: 2px solid var(--blue-2); outline-offset: 2px; }
 
 .shell { display: grid; grid-template-columns: 238px 1fr; min-height: 100vh; }
 .sidebar { position: sticky; top: 0; height: 100vh; border-right: 1px solid var(--line); background: var(--sidebar); padding: 26px 18px; display: flex; flex-direction: column; }
@@ -798,6 +800,17 @@ th:nth-child(2) { width: 24%; } th:nth-child(3) { width: 15%; } th:nth-child(4) 
   .main { padding-left: 28px; padding-right: 28px; }
   .shell { grid-template-columns: 210px 1fr; }
   .settings-layout { grid-template-columns: 1fr; }
+}
+
+/* Narrow desktop windows (down to the 900px body minimum): fold card rows. */
+@media (max-width: 1180px) {
+  .stat-grid, .explorer-fact-grid, .explorer-quarantine-summary, .quarantine-detail-summary, .management-impact,
+  .volume-summary-grid, .folderling-summary-grid, .platform-summary-grid, .sheet-summary-grid,
+  .folderling-timeline, .sheet-timeline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .review-queue-list article { grid-template-columns: 120px minmax(160px, .7fr) minmax(220px, 1.3fr) auto auto; }
+  .page-header { flex-wrap: wrap; align-items: flex-start; }
+  .explorer-quarantine-list article { grid-template-columns: 28px 70px minmax(200px, 1fr) 150px auto; }
+  .quarantine-row-actions { flex-direction: column; align-items: stretch; }
 }
 
 .folderling-overall { margin-bottom: 16px; }

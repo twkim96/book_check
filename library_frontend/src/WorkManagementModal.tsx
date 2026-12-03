@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 
 import { api, postJson } from "./api";
+import { formatDateTime } from "./format";
 import { Modal, PlanCheck, Top } from "./ManagementModals";
 import type {
   JobRecord,
@@ -141,7 +142,7 @@ export function WorkManagementModal({
 
   const invalidateSplit = () => setSplitPlan(undefined);
   return <Modal close={close} busy={busy} hasPlan={Boolean(mergePlan || splitPlan || aliasPlan || retirePlan || representativePlan)}>
-    <Top eyebrow="WORK RELATIONSHIP · 1.3.7" title={`작품 #${workId} 관리`} close={close}/>
+    <Top eyebrow="WORK RELATIONSHIP" title={`작품 #${workId} 관리`} close={close}/>
     {error && <div className="inline-error">{error}</div>}
     {!detail ? !error && <div className="loading"><span/>작품 관계를 확인하고 있습니다.</div> : <>
       <div className="management-impact">
@@ -151,7 +152,7 @@ export function WorkManagementModal({
         <span>관리 폴더<strong>{detail.folders.filter((item) => item.state === "active").length}개</strong></span>
         <span>활성 별칭<strong>{detail.aliases.filter((item) => item.active).length}개</strong></span>
       </div>
-      {detail.events.length > 0 && <div className="management-choice-list"><strong>최근 관계 이력</strong>{detail.events.slice(0, 8).map((event, index) => <label key={String(event.event_id ?? index)}><span>#{String(event.event_id ?? "-")} {String(event.action ?? "event")} · {String(event.created_at ?? "")}</span></label>)}</div>}
+      {detail.events.length > 0 && <div className="management-choice-list"><strong>최근 관계 이력</strong>{detail.events.slice(0, 8).map((event, index) => <label key={String(event.event_id ?? index)}><span>#{String(event.event_id ?? "-")} {String(event.action ?? "event")} · {formatDateTime(event.created_at == null ? null : String(event.created_at), "")}</span></label>)}</div>}
 
       <details className="management-work-section" open>
         <summary>별칭과 입고 목적 폴더</summary>

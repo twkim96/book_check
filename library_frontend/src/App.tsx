@@ -2,7 +2,7 @@ import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent } from "
 import { NavLink, Navigate, Route, Routes, useParams, useSearchParams } from "react-router-dom";
 
 import { ApiError, api, postJson } from "./api";
-import { fileBasename, formatBytes, formatNumber } from "./format";
+import { fileBasename, formatBytes, formatDate, formatDateTime, formatNumber, formatTime } from "./format";
 import { ACTIVE_JOB_STATES, TERMINAL_JOB_STATES, jobOutcome, jobOutcomeMessage, useJobOutcome } from "./jobOutcome";
 import { jobStateLabel, reviewCategoryLabel, reviewStateLabel } from "./labels";
 import { useModalDismiss } from "./modalDismiss";
@@ -324,7 +324,6 @@ function WorksCatalog() {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [manageWorkId, setManageWorkId] = useState<number>();
   const [jobNotice, setJobNotice] = useState<JobRecord>();
-  const [workIdDraft, setWorkIdDraft] = useState("");
   const search = params.get("search") ?? "";
   const status = params.get("status") ?? "all";
   const cursor = params.get("cursor") ?? "";
@@ -346,7 +345,7 @@ function WorksCatalog() {
   };
   if (error && !listing) return <ErrorPanel message={error} retry={load} />;
   return <>
-    <PageHeader eyebrow="WORK CATALOG · 1.3.7" title="보유 작품 카탈로그" description="현재 house 파일·core title·플랫폼 수집 상태를 찾고, DB work가 있는 작품은 병합·분리·별칭·입고 경로를 관리합니다." />
+    <PageHeader eyebrow="WORK CATALOG" title="보유 작품 카탈로그" description="현재 house 파일·core title·플랫폼 수집 상태를 찾고, DB work가 있는 작품은 병합·분리·별칭·입고 경로를 관리합니다." />
     <CatalogTabs active="works" />
     {error && <div className="inline-error">{error}</div>}
     {jobNotice && <div className="inline-notice"><span>{acceptedJobMessage(jobNotice, "작품 관계")} 현재 화면에서 계속 확인할 수 있습니다.</span><NavLink to={`/jobs/${jobNotice.job_id}`}>작업 이력 열기</NavLink></div>}
@@ -359,7 +358,6 @@ function WorksCatalog() {
         <option value="not_found">모두 검색 결과 없음</option>
         <option value="error">오류 포함</option>
       </select>
-      <form className="search-form" onSubmit={(event) => { event.preventDefault(); if (Number(workIdDraft) > 0) setManageWorkId(Number(workIdDraft)); }}><input type="number" min="1" value={workIdDraft} onChange={(event) => setWorkIdDraft(event.target.value)} placeholder="work ID 직접 열기"/><button className="button secondary" disabled={!workIdDraft}>작품 관리</button></form>
     </div>
     <section className="table-panel catalog-panel">
       <div className="table-summary"><span>현재 조건 <strong>{formatNumber(listing?.total ?? 0)}</strong>작품</span><span>행을 열면 실제 보유 파일과 마지막 수집 시각을 확인합니다.</span></div>
@@ -376,7 +374,7 @@ function WorksCatalog() {
             </tr>
             {isOpen && <tr className="catalog-detail-row"><td colSpan={6}><div className="catalog-detail-grid">
               <section><strong>보유 파일 {item.files.length}개 · 판본 {item.variant_ids.length}개</strong>{item.work_bucket_ids.length > 1 && <div className="catalog-relation-note"><b>여러 work가 같은 제목 행에 표시됨</b>{item.work_bucket_ids.map((workId) => <button className="button secondary" key={workId} onClick={() => setManageWorkId(workId)}>work #{workId} 관리</button>)}</div>}{item.folders.length > 1 && <div className="catalog-relation-note"><b>여러 폴더에 분산</b>{item.folders.map((folder) => <small key={folder}>{folder}</small>)}</div>}{item.files.map((file) => <NavLink className="catalog-file" to={`/catalog?tab=files&search=${encodeURIComponent(file.file_id)}`} key={file.file_id}><b>{file.name}{item.representative_file_ids.includes(file.file_id) ? " · 대표" : ""}</b><small title={file.path}>{file.path}</small></NavLink>)}</section>
-              <section><strong>플랫폼 수집 근거</strong>{(["series", "kakao", "novelpia"] as const).map((platform) => { const value = item.platforms[platform]; const tags = value.tags?.length ? value.tags.map((tag) => `#${tag}`).join(" ") : ""; return <div className="catalog-platform-detail" key={platform}><b>{platformLabels[platform]} · {statusLabel(value.status)}</b><small>{value.remote_title ?? "원문 제목 없음"}</small>{value.remote_author && <small>작가 {value.remote_author}</small>}{value.genre && <small className="catalog-genre">장르 {value.genre}</small>}{tags && <small className="catalog-tags">{tags}</small>}{value.synopsis && <p className="catalog-synopsis" aria-label="작품 소개글">{value.synopsis}</p>}<small>마지막 시도 {value.last_attempt_at ? new Date(value.last_attempt_at).toLocaleString("ko-KR") : "없음"}</small>{value.genre_collected_at && <small>장르 확인 {new Date(value.genre_collected_at).toLocaleString("ko-KR")}</small>}{value.tags_collected_at && <small>태그 확인 {new Date(value.tags_collected_at).toLocaleString("ko-KR")}</small>}{value.error_message && <small className="blocked">{value.error_message}</small>}</div>; })}</section>
+              <section><strong>플랫폼 수집 근거</strong>{(["series", "kakao", "novelpia"] as const).map((platform) => { const value = item.platforms[platform]; const tags = value.tags?.length ? value.tags.map((tag) => `#${tag}`).join(" ") : ""; return <div className="catalog-platform-detail" key={platform}><b>{platformLabels[platform]} · {statusLabel(value.status)}</b><small>{value.remote_title ?? "원문 제목 없음"}</small>{value.remote_author && <small>작가 {value.remote_author}</small>}{value.genre && <small className="catalog-genre">장르 {value.genre}</small>}{tags && <small className="catalog-tags">{tags}</small>}{value.synopsis && <p className="catalog-synopsis" aria-label="작품 소개글">{value.synopsis}</p>}<small>마지막 시도 {value.last_attempt_at ? formatDateTime(value.last_attempt_at) : "없음"}</small>{value.genre_collected_at && <small>장르 확인 {formatDateTime(value.genre_collected_at)}</small>}{value.tags_collected_at && <small>태그 확인 {formatDateTime(value.tags_collected_at)}</small>}{value.error_message && <small className="blocked">{value.error_message}</small>}</div>; })}</section>
               {item.files.some((file) => file.general_book_metadata) && <section>
                 <strong>일반도서 정보</strong>
                 {item.files.map((file) => file.general_book_metadata && <div className="catalog-platform-detail" key={file.file_id}>
@@ -528,7 +526,7 @@ function Services() {
   const categories = [...new Set(items.map((item) => item.category))];
   return <>
     <PageHeader
-      eyebrow="OPERATION SERVICES · 1.3.0"
+      eyebrow="OPERATION SERVICES"
       title="서비스"
       description="기존 컨트롤서버와 같은 도메인 로직을 실행합니다. 대상과 쓰기 범위, 사전 검사와 최근 결과를 확인할 수 있습니다."
       action={<button className="button secondary" onClick={load}>상태 새로고침</button>}
@@ -1063,7 +1061,7 @@ function VolumeReview() {
   return (
     <>
       <PageHeader
-        eyebrow="SERIES GROUPING · 1.4.3"
+        eyebrow="SERIES GROUPING"
         title="분권·다권본 묶기"
         description="권·부·회차 분할본과 기존 폴더를 분석합니다. Folderling은 본편 좌표가 하나 이상인 외전 관계까지 자동 적용하고, 외전끼리만 있는 관계는 승인 대기로 남깁니다."
         action={<span className="readonly-pill">STAGING + JOURNAL</span>}
@@ -1392,7 +1390,7 @@ function DedupReports() {
             <span className={`report-kind report-kind-${item.kind}`}>{reportKindLabel(item.kind)}</span>
             {item.structured_available && <span className="report-format">JSON</span>}
           </div>
-          <div><strong>{new Date(item.created_at).toLocaleString("ko-KR")}</strong><small>{item.summary || item.name}</small></div>
+          <div><strong>{formatDateTime(item.created_at)}</strong><small>{item.summary || item.name}</small></div>
           <span>{formatBytes(item.size)}</span>
         </NavLink>)}
       </div> : <div className="empty">조건에 맞는 보고서가 없습니다.</div>}
@@ -1430,13 +1428,13 @@ function DedupReport() {
     <PageHeader
       eyebrow="HISTORICAL REPORT"
       title={reportKindLabel(data.kind)}
-      description={`${new Date(data.created_at).toLocaleString("ko-KR")} · ${data.name}`}
+      description={`${formatDateTime(data.created_at)} · ${data.name}`}
       action={<NavLink className="button secondary" to="/reports/dedup">보고서 목록</NavLink>}
     />
     {error && <div className="inline-error">{error}</div>}
     <section className="job-detail-summary">
       <article className="panel"><span>종류</span><strong>{reportKindLabel(data.kind)}</strong><small>읽기 전용</small></article>
-      <article className="panel"><span>생성 시각</span><strong>{new Date(data.created_at).toLocaleDateString("ko-KR")}</strong><small>{new Date(data.created_at).toLocaleTimeString("ko-KR")}</small></article>
+      <article className="panel"><span>생성 시각</span><strong>{formatDate(data.created_at)}</strong><small>{formatTime(data.created_at)}</small></article>
       <article className="panel"><span>크기</span><strong>{formatBytes(data.size)}</strong><small>{data.name}</small></article>
     </section>
     {data.structured_summary && <section className="panel result-panel">
@@ -1624,7 +1622,7 @@ function FolderlingJobOutput({ events, result }: { events: JobEvent[]; result: R
         const grouped = group.count > 1;
         return <article key={`${group.firstRecordedAt}-${event.phase}-${index}`}>
           <i className={`folderling-dot folderling-dot-${status}`} />
-          <div><strong>{folderlingPhaseLabels[event.phase] ?? event.phase}</strong><small>{new Date(event.recorded_at).toLocaleTimeString("ko-KR")}</small></div>
+          <div><strong>{folderlingPhaseLabels[event.phase] ?? event.phase}</strong><small>{formatTime(event.recorded_at)}</small></div>
           {grouped
             ? <span className="folderling-event-count" title={`연속 이벤트 ${group.count}개`}>×{formatNumber(group.count)}</span>
             : <span className={`folderling-status folderling-status-${status}`}>{jobStateLabel(status)}</span>}
@@ -1724,7 +1722,7 @@ function PlatformJobOutput({ events, result }: { events: JobEvent[]; result: Rec
         const total = Number(event.selected_titles ?? event.total ?? 0);
         const percent = Number(event.percent ?? (total ? current / total * 100 : 0));
         return <article key={`${event.recorded_at}-${event.phase}-${index}`}>
-          <time>{new Date(event.recorded_at).toLocaleTimeString("ko-KR")}</time>
+          <time>{formatTime(event.recorded_at)}</time>
           <strong>{platformPhaseLabels[event.phase] ?? event.phase}</strong>
           <div>{total > 0 && <><span>{formatNumber(current)}/{formatNumber(total)}</span><div className="progress"><i style={{ width: `${Math.min(100, percent)}%` }} /></div></>}</div>
           {Boolean(event.error_message) && <small className="blocked">{eventText(event.error_message)}</small>}
@@ -1760,7 +1758,7 @@ function SheetJobOutput({ events, result }: { events: JobEvent[]; result: Record
       <div className="panel-title"><div><span className="eyebrow">SHEET TIMELINE</span><h2>안전 교체 단계</h2></div><span>기존 Spreadsheet 링크 유지</span></div>
       <div className="sheet-timeline">{events.map((event, index) => <article key={`${event.recorded_at}-${event.phase}-${index}`}>
         <i className={`folderling-dot folderling-dot-${eventText(event.status) || (event.phase === "job_failed" ? "failed" : "succeeded")}`} />
-        <div><strong>{sheetPhaseLabels[event.phase] ?? event.phase}</strong><small>{new Date(event.recorded_at).toLocaleTimeString("ko-KR")}</small></div>
+        <div><strong>{sheetPhaseLabels[event.phase] ?? event.phase}</strong><small>{formatTime(event.recorded_at)}</small></div>
         {event.works_rows !== undefined && <span>도서 {formatNumber(Number(event.works_rows))}행</span>}
         {event.error_rows !== undefined && <span>오류 {formatNumber(Number(event.error_rows))}행</span>}
         {Boolean(event.error_message) && <p className="blocked">{eventText(event.error_message)}</p>}
@@ -1845,7 +1843,7 @@ function JobDetail() {
     </section>}
     <section className="job-detail-summary">
       <article className="panel"><span>상태</span><strong className={`state-text state-text-${job.state}`}>{jobStateLabel(job.state)}</strong><small>{job.message}</small></article>
-      <article className="panel"><span>현재 단계</span><strong>{jobStateLabel(job.stage)}</strong><small>{job.updated_at ? new Date(job.updated_at).toLocaleString("ko-KR") : "-"}</small></article>
+      <article className="panel"><span>현재 단계</span><strong>{jobStateLabel(job.stage)}</strong><small>{job.updated_at ? formatDateTime(job.updated_at) : "-"}</small></article>
       <article className="panel"><span>{overall ? "현재 세부 단계 진행률" : "진행률"}</span><strong>{job.progress.total ? `${percent}%` : overall ? (overall.complete ? "완료" : overall.stopped ? "중단" : overall.waiting ? "대기" : "진행 중") : "대기"}</strong><small>{overall && !job.progress.total ? "이 단계는 수량을 집계하지 않습니다" : `${job.progress.current}/${job.progress.total}`}</small></article>
     </section>
     {job.progress.total > 0 && <div className="progress job-detail-progress"><i style={{ width: `${percent}%` }} /><small>{job.progress.current}/{job.progress.total}</small></div>}
@@ -1856,7 +1854,7 @@ function JobDetail() {
     <details className="panel event-panel" open={job.job_type !== "service_folderling"}>
       <summary className="panel-title"><div><span className="eyebrow">STRUCTURED EVENTS</span><h2>전체 구조화 이벤트</h2></div><span>{events.length}개 이벤트</span></summary>
       {events.length ? <div className="event-list">{events.map((event, index) => <article key={`${event.recorded_at}-${index}`}>
-        <time>{new Date(event.recorded_at).toLocaleTimeString("ko-KR")}</time>
+        <time>{formatTime(event.recorded_at)}</time>
         <strong>{String(event.phase ?? "event")}</strong>
         <code>{JSON.stringify(event)}</code>
       </article>)}</div> : <div className="empty">아직 구조화 이벤트가 없습니다.</div>}
@@ -1892,7 +1890,7 @@ function JobList({ jobs, empty, detailed = false }: { jobs: JobSummary[]; empty:
         {job.error && <div className="job-error">{job.error.message}</div>}
         {detailed && job.has_result && <div className="job-result">완료 결과가 저장되었습니다 · 작업 ID {job.job_id}</div>}
       </div>
-      <time>{new Date(job.updated_at).toLocaleString("ko-KR")}</time>
+      <time>{formatDateTime(job.updated_at)}</time>
     </NavLink>;
   })}</div>;
 }
