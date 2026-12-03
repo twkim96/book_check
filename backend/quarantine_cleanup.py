@@ -663,6 +663,7 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
     """
     import library_management
 
+    state_db = Path(state_db)  # the CLI passes a string
     submitted = _load_json(plan_path)
     if submitted.get("kind") != "quarantine_cleanup_plan":
         raise QuarantineReviewError("plan kind must be 'quarantine_cleanup_plan'")

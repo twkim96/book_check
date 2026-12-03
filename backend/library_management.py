@@ -39,9 +39,10 @@ def _hash(payload: Mapping[str, object]) -> str:
     ).encode("utf-8")).hexdigest()
 
 
-def _backup_path(state_db: Path, label: str) -> Path:
+def _backup_path(state_db, label: str) -> Path:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    return state_db.parent / "backups" / f"before_{label}_{stamp}_{uuid.uuid4().hex[:8]}.sqlite3"
+    # CLIs pass the state DB as a string.
+    return Path(state_db).parent / "backups" / f"before_{label}_{stamp}_{uuid.uuid4().hex[:8]}.sqlite3"
 
 
 def _file_row(conn, file_id: str, *, active: bool | None = None):

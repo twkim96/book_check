@@ -54,7 +54,7 @@ def _batch_file(tmp_path, state_db, verdicts, *, name="assess.json", extra=None)
 
 
 def _assess(tmp_path, state_db, house, temp, verdicts, extra=None):
-    return quarantine_cleanup.assess(state_db, _batch_file(tmp_path, state_db, verdicts, extra=extra),
+    return quarantine_cleanup.assess(str(state_db), _batch_file(tmp_path, state_db, verdicts, extra=extra),
                                      house_dir=house, temp_dir=temp)
 
 
@@ -66,8 +66,9 @@ def _plan(tmp_path, state_db, house, batch_id, name="plan.json", **kwargs):
 
 
 def _apply(state_db, plan, path, house, temp, tmp_path, **kwargs):
+    # The CLI passes the DB and plan paths as strings.
     return quarantine_cleanup.apply(
-        state_db, path, house_dir=house, temp_dir=temp, index_path=tmp_path / "index.json",
+        str(state_db), str(path), house_dir=house, temp_dir=temp, index_path=tmp_path / "index.json",
         confirm_count=kwargs.get("count", plan["action_count"]),
         confirm_plan_sha256=kwargs.get("sha", plan["plan_sha256"]),
     )
