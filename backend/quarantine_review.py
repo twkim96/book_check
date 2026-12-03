@@ -1389,6 +1389,11 @@ def main(argv=None):
     sweep_apply.add_argument("--index", default=str(FILE_INDEX))
     sweep_apply.add_argument("--confirm-count", type=int, required=True)
     sweep_apply.add_argument("--confirm-plan-sha256", required=True)
+    merge_suggest = sub.add_parser("merge-suggest", help="manifest of a donor's missing blocks from a line diff "
+                                   "(read-only)")
+    merge_suggest.add_argument("--base", required=True, help="base file ID (kept byte for byte)")
+    merge_suggest.add_argument("--donor", required=True, help="donor file ID")
+    merge_suggest.add_argument("--output", help="new file to write (never overwritten)")
     merge_build = sub.add_parser("merge-build", help="build and verify a source-span merge candidate")
     merge_build.add_argument("--manifest", required=True)
     merge_build.add_argument("--output-dir", required=True, help="existing private (0700) directory")
@@ -1455,9 +1460,11 @@ def main(argv=None):
                     confirm_plan_sha256=args.confirm_plan_sha256)
             _write_output(payload, getattr(args, "output", None))
             return 0 if payload.get("status", "succeeded") == "succeeded" else 1
-        if args.command in ("merge-build", "merge-plan", "merge-apply"):
+        if args.command in ("merge-suggest", "merge-build", "merge-plan", "merge-apply"):
             import merge_candidates
-            if args.command == "merge-build":
+            if args.command == "merge-suggest":
+                payload = merge_candidates.suggest(args.db, args.base, args.donor)
+            elif args.command == "merge-build":
                 payload = merge_candidates.build(args.db, args.manifest, args.output_dir,
                                                  house_dir=Path(args.house))
             elif args.command == "merge-plan":

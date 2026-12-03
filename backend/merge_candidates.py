@@ -44,13 +44,26 @@ from mutation_io import (
 )
 from quarantine_review import QuarantineReviewError
 
-TOOL_VERSION = "merge-candidates-2"
+TOOL_VERSION = "merge-candidates-3"
 MIN_INSERT_CHARS = 500          # normalized characters per insertion
 PROBE_CHARS = 100
 QUARANTINE_SUBDIR = "merged_originals"
 STAGING_DIR = ".merge_staging"
 DISPOSABLE_KINDS = frozenset({"afterword", "greeting", "notice", "ad", "site_text", "toc", "duplicate"})
 MAX_DISPOSABLE_SHARE = 0.10     # disposable spans may waive at most this share of an original
+# Revision-level differences are disposable (2026-12-04 user decision). In an
+# original's gap (lines the in-order chain did not match), a line counts as a
+# revision when the candidate, between the same anchors, has a line at least
+# this similar; a gap whose unexplained rest is shorter than REVISION_GAP_CHARS
+# is a scattered small difference. More than MAX_REVISION_SHARE of an original
+# in revisions is a rewrite, not a revision, and keeps the original.
+REVISION_LINE_RATIO = 0.8
+REVISION_GAP_CHARS = 500
+REVISION_LOOKAHEAD = 8
+MAX_REVISION_SHARE = 0.15
+# A line repeated more often than this in the candidate (a separator, a short
+# exclamation) is matched by count, not placed on the in-order chain.
+FREQUENT_LINE_OCCURRENCES = 8
 _WS = re.compile(r"\s+")
 
 
@@ -328,35 +341,141 @@ def _tokens(text):
     return found
 
 
-def _coverage(source_text, candidate_text, disposable_lines=frozenset()):
-    """Is every line of the original in the candidate, in order (exact containment)?
+def _chain_pairs(source, target):
+    """Heaviest in-order chain of equal lines: [(source index, target index)].
 
-    The heaviest in-order chain over every bounded occurrence of each line,
-    so a common line (a separator) near the end of the candidate cannot pull
-    the match past the rest of the original. Lines the join review named
-    disposable are not required; they are reported as waived.
+    Every target occurrence of a line is a candidate position (callers leave
+    out frequent lines), weighted by line length, as in the content map.
     """
-    from content_map import _ordered_chain
+    occurrences = {}
+    for position, token in enumerate(target):
+        occurrences.setdefault(token, []).append(position)
+    size = len(target)
+    tree_value, tree_node = [0] * (size + 1), [-1] * (size + 1)
+    nodes = []   # (source index, target position, previous node)
+
+    def query(limit):
+        best, node, i = 0, -1, limit
+        while i > 0:
+            if tree_value[i] > best:
+                best, node = tree_value[i], tree_node[i]
+            i -= i & -i
+        return best, node
+
+    def update(position, value, node):
+        i = position + 1
+        while i <= size:
+            if value > tree_value[i]:
+                tree_value[i], tree_node[i] = value, node
+            i += i & -i
+
+    best_total, best_node = 0, -1
+    for index, token in enumerate(source):
+        for position in reversed(occurrences.get(token, ())):   # descending: one use per source line
+            value, previous = query(position)
+            value += len(token)
+            nodes.append((index, position, previous))
+            update(position, value, len(nodes) - 1)
+            if value > best_total:
+                best_total, best_node = value, len(nodes) - 1
+    pairs = []
+    while best_node != -1:
+        index, position, best_node = nodes[best_node]
+        pairs.append((index, position))
+    return pairs[::-1]
+
+
+def _similar(left, right):
+    from difflib import SequenceMatcher
+
+    matcher = SequenceMatcher(None, left, right, autojunk=False)
+    return (matcher.real_quick_ratio() >= REVISION_LINE_RATIO and matcher.quick_ratio() >= REVISION_LINE_RATIO
+            and matcher.ratio() >= REVISION_LINE_RATIO)
+
+
+def _explained(gap_tokens, window):
+    """Gap lines with a similar candidate line, matched in order (revisions)."""
+    explained, cursor = [], 0
+    for token in gap_tokens:
+        hit = next((j for j in range(cursor, min(len(window), cursor + REVISION_LOOKAHEAD))
+                    if _similar(token, window[j])), None)
+        explained.append(hit is not None)
+        if hit is not None:
+            cursor = hit + 1
+    return explained
+
+
+def _coverage(source_text, candidate_text, disposable_lines=frozenset()):
+    """Is every line of the original in the candidate, in order?
+
+    Lines sit on the heaviest in-order chain of equal lines; a line repeated
+    more than ``FREQUENT_LINE_OCCURRENCES`` times in the candidate is matched
+    by count instead (a bounded chain once missed the 9th repeat of a short
+    line even in the base itself). Lines the join review named disposable are
+    waived. Each remaining gap is checked for revision-level differences
+    (2026-12-04 user decision): a gap line with a similar candidate line
+    between the same anchors, or a gap whose unexplained rest is short, is a
+    revision (``revision_chars``), not a missing passage.
+    """
+    from collections import Counter
 
     source = _tokens(source_text)
     target = _tokens(candidate_text)
-    chain, _matched = _ordered_chain([(token, len(token)) for _n, token in source],
-                                     [(token, len(token)) for _n, token in target])
-    missing_lines = missing_chars = waived_chars = 0
+    target_tokens = [token for _n, token in target]
+    target_count = Counter(target_tokens)
+    frequent = {token for token, count in target_count.items() if count > FREQUENT_LINE_OCCURRENCES}
+    src_index = [i for i, (_n, token) in enumerate(source) if token not in frequent]
+    tgt_index = [j for j, token in enumerate(target_tokens) if token not in frequent]
+    matched = {src_index[a]: tgt_index[b] for a, b in _chain_pairs(
+        [source[i][1] for i in src_index], [target_tokens[j] for j in tgt_index])}
+    # Frequent lines: covered while the candidate holds as many copies.
+    unmet, frequent_chars = Counter(), 0
+    for _n, token in source:
+        if token in frequent:
+            unmet[token] += 1
+    unmet = {token: count - target_count[token] for token, count in unmet.items() if count > target_count[token]}
+    missing_lines = missing_chars = waived_chars = revision_chars = 0
     first_missing = None
+    gap, previous_target = [], -1
+
+    def close_gap(next_target):
+        nonlocal missing_lines, missing_chars, revision_chars, first_missing
+        if not gap:
+            return
+        window = target_tokens[previous_target + 1:next_target]
+        explained = _explained([token for _n, token in gap], window)
+        rest = [(number, token) for (number, token), hit in zip(gap, explained) if not hit]
+        if sum(len(token) for _n, token in rest) < REVISION_GAP_CHARS:
+            revision_chars += sum(len(token) for _n, token in gap)
+        else:
+            revision_chars += sum(len(token) for (_n, token), hit in zip(gap, explained) if hit)
+            missing_lines += len(rest)
+            missing_chars += sum(len(token) for _n, token in rest)
+            first_missing = rest[0][0] if first_missing is None else first_missing
+        gap.clear()
+
     for index, (number, token) in enumerate(source):
-        if index in chain:
-            continue
-        if number in disposable_lines:
+        if index in matched:
+            close_gap(matched[index])
+            previous_target = matched[index]
+        elif token in frequent:
+            if unmet.get(token, 0) > 0:
+                unmet[token] -= 1
+                missing_lines += 1
+                missing_chars += len(token)
+                first_missing = number if first_missing is None else first_missing
+            else:
+                frequent_chars += len(token)
+        elif number in disposable_lines:
             waived_chars += len(token)
-            continue
-        missing_lines += 1
-        missing_chars += len(token)
-        first_missing = number if first_missing is None else first_missing
+        else:
+            gap.append((number, token))
+    close_gap(len(target_tokens))
     total = sum(len(token) for _n, token in source)
     return {"source_lines": len(source), "source_chars": total, "missing_lines": missing_lines,
             "missing_chars": missing_chars, "first_missing_line": first_missing,
-            "waived_chars": waived_chars, "covered": missing_lines == 0}
+            "waived_chars": waived_chars, "revision_chars": revision_chars,
+            "frequent_chars": frequent_chars, "covered": missing_lines == 0}
 
 
 def _disposable_lines(review, expected_shas):
@@ -375,6 +494,97 @@ def _disposable_lines(review, expected_shas):
             raise QuarantineReviewError(f"{file_id}: disposable span lines must be [first, last] (1-based)")
         result.setdefault(file_id, set()).update(range(lines[0], lines[1] + 1))
     return result
+
+
+def _lines_with_offsets(text):
+    """(start, end, normalized) of every non-empty line, split on "\n" only.
+
+    Offsets are those of the manifest (decoded text, original line endings),
+    so every start is a line boundary in the sense of ``_at_line_start``.
+    """
+    found, position = [], 0
+    for line in text.split("\n"):
+        end = min(position + len(line) + 1, len(text))
+        token = _normalized(line)
+        if token:
+            found.append((position, end, token))
+        position = end
+    return found
+
+
+def suggest(state_db, base_file_id, donor_file_id):
+    """A manifest from a line diff: the donor's missing blocks, in place (read-only).
+
+    Every donor-only run of whole lines of at least ``MIN_INSERT_CHARS``
+    normalized characters is inserted at the base line boundary where the
+    diff places it, unless most of it is already in the base (moved text).
+    Shorter one-side differences are revisions and are not inserted; the
+    expected coverage shows what the plan would conclude.
+    """
+    from difflib import SequenceMatcher
+
+    conn = quarantine_review.open_readonly(state_db)
+    try:
+        texts = {}
+        for file_id in (base_file_id, donor_file_id):
+            row = _file_row(conn, file_id)
+            if row is None or not row["fp_raw_sha256"]:
+                raise QuarantineReviewError(f"{file_id}: unknown file or no fingerprint")
+            texts[file_id] = (row["fp_raw_sha256"],) + _source(conn, file_id, row["fp_raw_sha256"], allow_held=True)[1:2]
+    finally:
+        conn.close()
+    (base_sha, base_text), (donor_sha, donor_text) = texts[base_file_id], texts[donor_file_id]
+    base_lines, donor_lines = _lines_with_offsets(base_text), _lines_with_offsets(donor_text)
+    matcher = SequenceMatcher(None, [t for _s, _e, t in base_lines], [t for _s, _e, t in donor_lines])
+    seen = [_normalized(base_text)]
+    spans_at, skipped = {}, {"short": 0, "revision": 0, "already_present": 0, "no_final_newline": 0}
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag not in ("insert", "replace"):
+            continue
+        donor_chars = sum(len(t) for _s, _e, t in donor_lines[j1:j2])
+        if donor_chars < MIN_INSERT_CHARS:
+            skipped["short"] += 1
+            continue
+        if tag == "replace":
+            # The base has its own lines here. Revisions of them are not
+            # inserted; a different passage goes after the base's own.
+            explained = _explained([t for _s, _e, t in donor_lines[j1:j2]], [t for _s, _e, t in base_lines[i1:i2]])
+            unexplained = sum(len(t) for (_s, _e, t), hit in zip(donor_lines[j1:j2], explained) if not hit)
+            if unexplained < MIN_INSERT_CHARS:
+                skipped["revision"] += 1
+                continue
+            # Edge lines that only revise base lines stay out of the block.
+            hits = [k for k, hit in enumerate(explained) if not hit]
+            j1, j2 = j1 + hits[0], j1 + hits[-1] + 1
+        at = base_lines[i2][0] if i2 < len(base_lines) else len(base_text)
+        start, end = donor_lines[j1][0], donor_lines[j2 - 1][1]
+        block = donor_text[start:end]
+        if not block.endswith("\n") and at != len(base_text):
+            skipped["no_final_newline"] += 1
+            continue
+        absent, _probes = _probe_absence(block, "\n".join(seen))
+        if absent < 0.5:
+            skipped["already_present"] += 1
+            continue
+        seen.append(_normalized(block))
+        spans_at.setdefault(at, []).append([start, end])
+    if not spans_at:
+        raise QuarantineReviewError("no donor block to insert: the copies differ only by revisions or moved text")
+    insertions = [{"insert_at": at, "donor": {"file_id": donor_file_id, "raw_sha256": donor_sha},
+                   "spans": spans, "reason": "donor-only block placed by a line diff (merge-suggest)"}
+                  for at, spans in sorted(spans_at.items())]
+    if insertions[-1]["insert_at"] == len(base_text) and base_text and not base_text.endswith("\n"):
+        insertions[-1]["join_newline"] = True
+    manifest = {"kind": "merge_manifest", "base": {"file_id": base_file_id, "raw_sha256": base_sha},
+                "insertions": insertions}
+    candidate, _segments, _checks = _compose_texts(manifest, base_text, {donor_file_id: donor_text})
+    manifest["suggestion"] = {
+        "tool_version": TOOL_VERSION, "inserted_chars": sum(e - s for i in insertions for s, e in i["spans"]),
+        "skipped_blocks": skipped,
+        "expected_coverage": {base_file_id: _coverage(base_text, candidate),
+                              donor_file_id: _coverage(donor_text, candidate)},
+    }
+    return manifest
 
 
 def _write_new(path, data: bytes):
@@ -590,6 +800,8 @@ def build_plan(state_db, build_path, review_path, *, temp_dir, house_dir=None):
             reasons.append("not_fully_covered")
         elif cov["waived_chars"] > cov["source_chars"] * MAX_DISPOSABLE_SHARE:
             reasons.append("too_much_waived")
+        elif cov["revision_chars"] > cov["source_chars"] * MAX_REVISION_SHARE:
+            reasons.append("too_much_revision")
         if file_id in human:
             reasons.append("human_relation")
         if file_id not in held:

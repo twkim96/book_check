@@ -15,6 +15,12 @@ def _scene(seed, lines):
     return "".join(f"{seed} 장면 {n}번째 문장이 이어진다. 고유 값 {n * 7919 % 10007}.\n" for n in range(lines))
 
 
+def _distinct_scene(seed, lines):
+    """Lines that share no template with ``_scene``: a passage, not a revision of one."""
+    return "".join(f"{n * 31 % 97}: {seed}{'가나다라마바사아자차카타파하'[n % 14] * (n % 5 + 3)} 강 건너 {n}채의 집.\n"
+                   for n in range(lines))
+
+
 def _register(conn, path):
     with decision_store.transaction(conn):
         row = decision_store.reconcile_file_metadata(conn, path, source="house")
@@ -210,7 +216,8 @@ def _review(fx, report):
 
 
 def test_an_original_with_a_passage_the_merge_left_out_is_kept(tmp_path):
-    a, b, c, e, g = (_scene(n, 300) for n in ("공통", "추가", "기준", "끝", "누락분"))
+    a, b, c, e = (_scene(n, 300) for n in ("공통", "추가", "기준", "끝"))
+    g = _distinct_scene("누락분", 300)
     fx = _house(tmp_path, {"base": ("작품 1-9.txt", a + c + e), "donor": ("작품 1-9 다른본.txt", a + b + g + e)})
     _verdicts(fx, "base", ["donor"])
     report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", _manifest(
@@ -287,3 +294,78 @@ def test_an_interrupted_adoption_resumes_with_the_remaining_quarantines(pair, tm
                                     confirm_count=1, confirm_plan_sha256=resumed["plan_sha256"], **roots)
     assert result["status"] == "succeeded" and result["rebuilt_from_manifest"]
     assert not pair["base_path"].exists() and not pair["donor_path"].exists()
+
+
+# ---- revision-level differences (2026-12-04 user decision)
+
+def _revised(text, every):
+    """The same lines with one word changed in every ``every``-th line."""
+    lines = text.splitlines(keepends=True)
+    return "".join(line.replace("이어진다", "계속된다") if n % every == 0 else line
+                   for n, line in enumerate(lines))
+
+
+def test_a_line_repeated_many_times_is_covered_by_count(tmp_path):
+    a, c, e = (_scene(n, 300) for n in ("공통", "기준", "끝"))
+    shout = "“멍!”\n" * 40      # one short line, far more often than the chain bound
+    fx = _house(tmp_path, {"base": ("작품.txt", a + shout + c + shout + e)})
+    cov = merge_candidates._coverage(fx["paths"]["base"].read_text(encoding="utf-8"),
+                                     fx["paths"]["base"].read_text(encoding="utf-8"))
+    assert cov["covered"] and cov["missing_chars"] == 0 and cov["frequent_chars"] > 0
+    fewer = a + shout + c + e
+    cov = merge_candidates._coverage(a + shout + c + shout + e, fewer)
+    assert cov["missing_lines"] == 40      # the candidate holds only half the copies
+
+
+def test_a_donor_differing_by_word_revisions_is_covered_and_quarantined(tmp_path):
+    a, b, c, e = (_scene(n, 300) for n in ("공통", "추가", "기준", "끝"))
+    donor_text = _revised(a, 10) + b + _revised(e, 10)      # a missing passage plus scattered revisions
+    fx = _house(tmp_path, {"base": ("작품 1-9.txt", a + c + e), "donor": ("작품 1-9 다른본.txt", donor_text)})
+    _verdicts(fx, "base", ["donor"])
+    start = len(_revised(a, 10))
+    report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", _manifest(
+        fx, "base", [(len(a), "donor", [[start, start + len(b)]])])), fx["private"])
+    donor = report["coverage"][fx["ids"]["donor"]]
+    assert donor["covered"] and donor["revision_chars"] > 0 and donor["missing_chars"] == 0
+    plan = merge_candidates.build_plan(fx["state_db"], report["report_path"], _review(fx, report), temp_dir=fx["temp"])
+    assert sorted(e["file_id"] for e in plan["quarantine"]) == sorted(fx["ids"].values())
+
+
+def test_a_rewrite_beyond_the_revision_share_keeps_the_original(tmp_path):
+    a, b, c, e = (_scene(n, 300) for n in ("공통", "추가", "기준", "끝"))
+    donor_text = _revised(a, 1) + b + _revised(e, 1)        # every line reworded: a rewrite
+    fx = _house(tmp_path, {"base": ("작품 1-9.txt", a + c + e), "donor": ("작품 1-9 다른본.txt", donor_text)})
+    _verdicts(fx, "base", ["donor"])
+    start = len(_revised(a, 1))
+    report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", _manifest(
+        fx, "base", [(len(a), "donor", [[start, start + len(b)]])])), fx["private"])
+    plan = merge_candidates.build_plan(fx["state_db"], report["report_path"], _review(fx, report), temp_dir=fx["temp"])
+    assert [e["file_id"] for e in plan["quarantine"]] == [fx["ids"]["base"]]
+    assert plan["kept"][0]["reasons"] == ["too_much_revision"]
+
+
+def test_suggest_places_the_missing_block_where_the_diff_puts_it(tmp_path):
+    a, c, e = (_scene(n, 300) for n in ("공통", "기준", "끝"))
+    b = _distinct_scene("빠진 장", 300)
+    fx = _house(tmp_path, {"base": ("작품 1-9.txt", a + c + e), "donor": ("작품 1-9 다른본.txt", a + b + e)})
+    manifest = merge_candidates.suggest(fx["state_db"], fx["ids"]["base"], fx["ids"]["donor"])
+    # The base's own passage stays; the donor's different one follows it.
+    assert [(i["insert_at"], i["spans"]) for i in manifest["insertions"]] == [(len(a + c), [[len(a), len(a + b)]])]
+    assert manifest["suggestion"]["expected_coverage"][fx["ids"]["donor"]]["covered"]
+    report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "s.json", manifest), fx["private"])
+    assert open(report["candidate_path"], encoding="utf-8").read() == a + c + b + e
+
+
+def test_suggest_inserts_the_block_but_not_the_revisions(tmp_path):
+    a, c, e = (_scene(n, 300) for n in ("공통", "기준", "끝"))
+    b = _distinct_scene("빠진 장", 300)
+    fx = _house(tmp_path, {"base": ("작품 1-9.txt", a + e),
+                           "donor": ("작품 1-9 다른본.txt", _revised(a, 10) + b + _revised(e, 10))})
+    manifest = merge_candidates.suggest(fx["state_db"], fx["ids"]["base"], fx["ids"]["donor"])
+    assert manifest["suggestion"]["inserted_chars"] == len(b)
+    assert manifest["suggestion"]["expected_coverage"][fx["ids"]["donor"]]["covered"]
+    (tmp_path / "r").mkdir()
+    only_revised = _house(tmp_path / "r", {"base": ("작품.txt", a + c + e),
+                                           "donor": ("작품 b.txt", _revised(a, 10) + _revised(c, 3) + e)})
+    with pytest.raises(QuarantineReviewError, match="no donor block"):
+        merge_candidates.suggest(only_revised["state_db"], only_revised["ids"]["base"], only_revised["ids"]["donor"])

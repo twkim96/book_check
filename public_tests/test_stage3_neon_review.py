@@ -517,14 +517,15 @@ def test_stage2_reports_needs_review_from_a_managed_step(tmp_path, monkeypatch):
 # ---- merges ---------------------------------------------------------------------
 
 def test_a_common_line_near_the_end_does_not_hide_the_rest(tmp_path):
-    # The moved separator is honestly missing once; a greedy jump to its late
-    # occurrence would have lost the whole body after it.
+    # A greedy jump to the separator's late occurrence would lose the whole
+    # body after it (a gap far over the revision limit). The moved separator
+    # itself is a small out-of-place difference: a revision since 2026-12-04.
     body = _scene("본문", 500)
     candidate = body + "......\n"
     original = body.splitlines(keepends=True)
     original.insert(1, "......\n")
     cov = merge_candidates._coverage("".join(original), candidate)
-    assert cov["missing_lines"] == 1 and cov["first_missing_line"] == 2
+    assert cov["missing_lines"] == 0 and cov["revision_chars"] == len("......")
 
 
 def test_disposable_afterword_lets_the_old_copy_go(tmp_path):
