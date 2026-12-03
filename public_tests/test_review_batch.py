@@ -304,3 +304,28 @@ def test_a_held_file_with_the_same_content_is_discarded_not_decided(tmp_path):
         _plan(db, temp, {"kind": "open_review_batch", "entries": [{
             "review_id": held_review, "action": "decide", "verdict": "same_content",
             "raw_sha256": _sha(db, ids["held"], ids["house"]), "reason": "same"}]})
+
+
+def test_evidence_gather_and_coverage_feed_a_plan(tmp_path):
+    import review_evidence
+
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    assert review_evidence.main(["--db", str(db), "gather", "--output", str(private / "items.json")]) == 0
+    items = json.loads((private / "items.json").read_text(encoding="utf-8"))
+    assert {item["review_id"] for item in items["items"]} == {held_review, house_review}
+    assert review_evidence.main(["--db", str(db), "coverage", "--items", str(private / "items.json"),
+                                 "--output", str(private / "coverage.json")]) == 0
+    pairs = json.loads((private / "coverage.json").read_text(encoding="utf-8"))["pairs"]
+    assert all(pair["sha_matches_gather"] for pair in pairs)
+
+    # The AI writes no SHAs; the plan takes the gathered ones.
+    batch = {"kind": "open_review_batch", "entries": [
+        {"review_id": house_review, "action": "decide", "verdict": "distinct_work", "reason": "x"}]}
+    plan = _plan(db, temp, review_batch.fill_read_shas(batch, items))
+    assert plan["entries"][0]["raw_sha256"] == _sha(db, ids["other"], ids["house"])
+    # Output is private: an open directory is refused.
+    public = tmp_path / "public"
+    public.mkdir(mode=0o755)
+    assert review_evidence.main(["--db", str(db), "gather", "--output", str(public / "items.json")]) == 2

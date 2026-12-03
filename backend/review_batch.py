@@ -338,6 +338,24 @@ def _restore_held_files(state_db, house_dir, temp_dir, conn, backup, restores):
     return restored
 
 
+def fill_read_shas(batch, items_doc):
+    """Give each entry without ``raw_sha256`` the SHAs gathered for its review.
+
+    The gathered SHAs are the bytes the AI read; the plan then refuses any file
+    that changed since.
+    """
+    read = {
+        item["review_id"]: {item[side]["file_id"]: item[side]["raw_sha256"] for side in ("left", "right")}
+        for item in items_doc.get("items", ())
+    }
+    for entry in batch.get("entries", ()):
+        if "raw_sha256" not in entry:
+            if entry.get("review_id") not in read:
+                raise ReviewBatchError(f"review {entry.get('review_id')}: not in the gathered items")
+            entry["raw_sha256"] = dict(read[entry["review_id"]])
+    return batch
+
+
 def _read_json(path):
     with open(path, encoding="utf-8") as handle:
         return json.load(handle)
@@ -359,6 +377,8 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
     plan = sub.add_parser("plan", help="validate an AI batch (read-only)")
     plan.add_argument("--batch", required=True)
+    plan.add_argument("--items", help="review_evidence.py gather output: fills each entry's "
+                      "raw_sha256 with the SHAs the AI read")
     plan.add_argument("--output")
     apply = sub.add_parser("apply", help="record decisions and fill the review inboxes")
     apply.add_argument("--plan", required=True)
@@ -373,7 +393,10 @@ def main(argv=None):
         if args.command == "plan":
             conn = decision_store.connect_state_db_readonly(args.db)
             try:
-                _write_json(build_plan(conn, args.temp, _read_json(args.batch)), args.output)
+                batch = _read_json(args.batch)
+                if args.items:
+                    fill_read_shas(batch, _read_json(args.items))
+                _write_json(build_plan(conn, args.temp, batch), args.output)
             finally:
                 conn.close()
         else:
