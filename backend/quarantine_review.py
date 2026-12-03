@@ -40,7 +40,8 @@ QUARANTINE_ACTIONS = ("user_quarantine", "exact_quarantine", "human_quarantine")
 # Items cleared only because they sit in trash_bin/user_approved_discard.
 APPROVED_FOLDER_REASON = "user_approved_discard_folder"
 # Item reasons written when an approved plan quarantined the copy.
-APPROVED_REASON_PREFIXES = ("user_approval:sweep:", "user_approval:merge:", "user_approval:replaced_by_preferred_copy")
+APPROVED_REASON_PREFIXES = ("user_approval:sweep:", "user_approval:merge:", "user_approval:replaced_by_preferred_copy",
+                            "user_approval:review_batch:")
 HUMAN_DECISION_REASON = "human_decision"
 DISPOSAL_ACTIONS = {
     "quarantine_purge": "purged",

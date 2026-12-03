@@ -80,12 +80,14 @@ def _plan(db, temp, batch):
         conn.close()
 
 
-def test_approved_batch_decides_and_fills_the_review_inbox(tmp_path):
+def test_approved_batch_decides_and_permanently_deletes_the_discard(tmp_path):
     db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
     plan = _plan(db, temp, _batch(db, ids, held_review, house_review))
     assert plan["counts"] == {"decide": 1, "discard": 1, "accept": 0, "merge": 0}
     held_path = temp / "가상 작품 1-100.txt"
-    inode = os.stat(held_path).st_ino
+    # The plan names the permanent deletion and the copy that survives it.
+    assert [(item["file_id"], item["keep_file_id"]) for item in plan["purge"]] == [(ids["held"], ids["house"])]
+    assert plan["purge_bytes"] == held_path.stat().st_size
 
     with pytest.raises(review_batch.ReviewBatchError, match="confirmation"):
         review_batch.apply_plan(db, house, temp, plan, confirm_count=2, confirm_sha="0" * 64)
@@ -96,14 +98,22 @@ def test_approved_batch_decides_and_fills_the_review_inbox(tmp_path):
         confirm_count=plan["action_count"], confirm_sha=plan["plan_sha256"],
     )
 
-    inbox = review_actions.action_directories(temp)["delete"] / held_path.name
+    # Deleted in the same apply: no inbox, no quarantine copy left.
     assert not held_path.exists()
-    # The move is a rename, so the next Folderling run claims the tracked file.
-    assert os.stat(inbox).st_ino == inode
-    assert result["moved"] == [{"review_id": held_review, "action": "discard",
-                                "destination": str(inbox)}]
+    assert not review_actions.action_directories(temp)["delete"].exists()
+    assert not [p for p in (temp / "trash_bin").rglob("*") if p.is_file()]
+    assert result["released_bytes"] == plan["purge_bytes"] and result["moved"] == []
+    assert (house / "ㄱ" / "가상 작품 1-100 완.txt").is_file()
     conn = decision_store.connect_state_db_readonly(db)
     try:
+        operation = conn.execute(
+            "SELECT o.purged_at, i.state FROM operations o JOIN quarantine_items i "
+            "ON i.operation_id = o.operation_id WHERE o.file_id = ? AND o.action = 'user_quarantine'",
+            (ids["held"],)).fetchone()
+        assert operation["purged_at"] and operation["state"] == "purged"
+        assert conn.execute("SELECT state FROM review_items WHERE review_id = ?",
+                            (held_review,)).fetchone()[0] not in ("pending", "deferred")
+        assert decision_store.doctor_issues(conn) == []
         state = conn.execute(
             "SELECT state FROM review_items WHERE review_id = ?", (house_review,)
         ).fetchone()[0]
@@ -192,10 +202,11 @@ def _claim(db, temp):
         conn.close()
 
 
-def test_claim_binds_a_discarded_copy_whose_bytes_equal_a_house_file(tmp_path):
+def test_a_discarded_copy_whose_bytes_equal_the_house_copy_is_deleted_not_the_house_copy(tmp_path):
     db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    kept = house / "ㄱ" / "가상 작품 1-100 완.txt"
     twin = temp / "가상 작품 사본.txt"
-    twin.write_bytes((house / "ㄱ" / "가상 작품 1-100 완.txt").read_bytes())
+    twin.write_bytes(kept.read_bytes())
     conn = decision_store.connect_state_db(db)
     with decision_store.transaction(conn):
         row = decision_store.reconcile_file_metadata(conn, twin, source="temp")
@@ -208,11 +219,31 @@ def test_claim_binds_a_discarded_copy_whose_bytes_equal_a_house_file(tmp_path):
     _apply(db, house, temp, {"kind": "open_review_batch", "entries": [{
         "review_id": review, "action": "discard", "file_id": row["file_id"],
         "raw_sha256": _sha(db, row["file_id"], ids["house"]), "reason": "same bytes"}]})
+    assert not twin.exists() and kept.is_file()
+    conn = decision_store.connect_state_db_readonly(db)
+    try:
+        assert conn.execute("SELECT active, source FROM files WHERE file_id = ?",
+                            (ids["house"],)).fetchone()[:] == (1, "house")
+        assert decision_store.doctor_issues(conn) == []
+    finally:
+        conn.close()
 
-    # The house copy still exists with the same bytes; the moved file is
-    # still the tracked copy, not a new input copied from the house.
+
+def _accept_held(db, ids, held_review):
+    return {"review_id": held_review, "action": "accept", "file_id": ids["held"],
+            "raw_sha256": _sha(db, ids["held"], ids["house"]), "reason": "a different edition to keep"}
+
+
+def test_claim_binds_an_accepted_file_to_the_approval(tmp_path):
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    held = temp / "가상 작품 1-100.txt"
+    inode = os.stat(held).st_ino
+    _apply(db, house, temp, {"kind": "open_review_batch", "entries": [_accept_held(db, ids, held_review)]})
+    inbox = review_actions.action_directories(temp)["house"] / held.name
+    # The move is a rename, so the next Folderling run claims the tracked file.
+    assert os.stat(inbox).st_ino == inode
     claims = _claim(db, temp)
-    assert [(c["disposition"], c["file_id"]) for c in claims] == [("delete", row["file_id"])]
+    assert [(c["disposition"], c["file_id"]) for c in claims] == [("house", ids["held"])]
     conn = decision_store.connect_state_db_readonly(db)
     try:
         assert conn.execute("SELECT value FROM settings WHERE key = ?",
@@ -223,9 +254,8 @@ def test_claim_binds_a_discarded_copy_whose_bytes_equal_a_house_file(tmp_path):
 
 def test_claim_stops_when_an_inbox_file_changed_after_the_approval(tmp_path):
     db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
-    _apply(db, house, temp, {"kind": "open_review_batch", "entries": [
-        _batch(db, ids, held_review, house_review)["entries"][0]]})
-    inbox = review_actions.action_directories(temp)["delete"] / "가상 작품 1-100.txt"
+    _apply(db, house, temp, {"kind": "open_review_batch", "entries": [_accept_held(db, ids, held_review)]})
+    inbox = review_actions.action_directories(temp)["house"] / "가상 작품 1-100.txt"
     inbox.write_text("승인 뒤 바뀐 본문", encoding="utf-8")
     before = db.read_bytes()
 
@@ -241,11 +271,14 @@ def test_batch_refuses_a_moved_file_it_decides_on_or_a_relation_losing_both_file
     for extra, message in (
         ({"review_id": house_review, "action": "discard", "file_id": ids["other"],
           "raw_sha256": decide["raw_sha256"], "reason": "x"}, "both decided on and moved"),
+        ({"review_id": house_review, "action": "discard", "file_id": ids["house"],
+          "raw_sha256": decide["raw_sha256"], "reason": "x"}, "both files are discarded"),
         ({"review_id": held_review, "action": "discard", "file_id": ids["house"],
-          "raw_sha256": _sha(db, ids["held"], ids["house"]), "reason": "x"}, "both files are discarded"),
+          "raw_sha256": _sha(db, ids["held"], ids["house"]), "reason": "x"}, "not in the house yet"),
     ):
-        entries = [extra] if "both files" not in message else [
-            _batch(db, ids, held_review, house_review)["entries"][0], extra]
+        entries = [extra]
+        if "both files" in message:
+            entries = [dict(extra, file_id=ids["other"]), extra]
         if "decided" in message:
             entries = [decide, extra]
         with pytest.raises(review_batch.ReviewBatchError, match=message):
@@ -440,31 +473,67 @@ def test_a_merge_step_must_use_exactly_the_relation_files(tmp_path):
             "raw_sha256": _sha(db, ids["held"], ids["house"]), "reason": "x"}]})
 
 
-def test_a_discarded_house_copy_is_quarantined_by_the_next_run(tmp_path):
+def test_a_discarded_house_copy_is_deleted_in_the_same_apply(tmp_path):
     """The usual case after stage 3 opened a house-house relation."""
-    from mutation_io import mutation_lock_for_roots
-
     db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
     other = house / "ㄱ" / "가상 작품 외전.txt"
-    _apply(db, house, temp, {"kind": "open_review_batch", "entries": [{
+    plan = _apply(db, house, temp, {"kind": "open_review_batch", "entries": [{
         "review_id": house_review, "action": "discard", "file_id": ids["other"],
         "raw_sha256": _sha(db, ids["other"], ids["house"]), "reason": "the main copy holds it all"}]})
-    assert not other.exists()
-    claims = _claim(db, temp)
-    assert [(c["disposition"], c["file_id"]) for c in claims] == [("delete", ids["other"])]
-    with mutation_lock_for_roots(house, temp, "test-process"):
-        conn = decision_store.connect_state_db(db)
-        try:
-            backup = decision_store.backup_state_db(conn, tmp_path / "before-process.sqlite3")
-            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house, temp_dir=temp)
-            run_id = decision_store.prepare_actual_run(db, house, temp)[0]
-            result = review_actions.process_claimed_actions(conn, temp_dir=temp, house_dir=house, run_id=run_id)
-            decision_store.finish_actual_run(conn, run_id, success=True)
-            assert len(result["discarded"]) == 1
-            row = conn.execute("SELECT source, active FROM files WHERE file_id = ?", (ids["other"],)).fetchone()
-            assert (row["source"], row["active"]) == ("quarantine", 0)
-            assert conn.execute("SELECT state FROM review_items WHERE review_id = ?",
-                                (house_review,)).fetchone()[0] not in ("pending", "deferred")
-            assert decision_store.doctor_issues(conn) == []
-        finally:
-            conn.close()
+    assert [item["file_id"] for item in plan["purge"]] == [ids["other"]]
+    assert not other.exists() and (house / "ㄱ" / "가상 작품 1-100 완.txt").is_file()
+    conn = decision_store.connect_state_db_readonly(db)
+    try:
+        row = conn.execute("SELECT source, active FROM files WHERE file_id = ?", (ids["other"],)).fetchone()
+        assert (row["source"], row["active"]) == ("quarantine", 0)
+        assert conn.execute("SELECT state FROM review_items WHERE review_id = ?",
+                            (house_review,)).fetchone()[0] not in ("pending", "deferred")
+        assert decision_store.doctor_issues(conn) == []
+    finally:
+        conn.close()
+
+
+def test_the_purge_stops_when_the_kept_copy_changed_after_approval(tmp_path, monkeypatch):
+    import library_management
+
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    kept = house / "ㄱ" / "가상 작품 1-100 완.txt"
+    plan = _plan(db, temp, {"kind": "open_review_batch", "entries": [
+        _batch(db, ids, held_review, house_review)["entries"][0]]})
+    real_preview = library_management.purge_preview
+
+    def preview_after_edit(*args, **kwargs):
+        # The house copy is edited between the quarantine and the purge.
+        kept.write_text("승인 뒤 바뀐 보관본", encoding="utf-8")
+        return real_preview(*args, **kwargs)
+
+    monkeypatch.setattr(library_management, "purge_preview", preview_after_edit)
+    with pytest.raises(review_batch.ReviewBatchError):
+        review_batch.apply_plan(db, house, temp, plan, confirm_count=plan["action_count"],
+                                confirm_sha=plan["plan_sha256"])
+    # Nothing is deleted; the discard waits quarantined as approved.
+    assert [p for p in (temp / "trash_bin").rglob("*") if p.is_file()]
+    import quarantine_review
+    [item] = quarantine_review.queue_report(db)["items"]
+    # The kept copy changed, so the next cleanup holds it instead of purging.
+    assert item["category"] == "blocked"
+
+
+def test_an_interrupted_purge_leaves_an_approved_quarantine_for_the_next_cleanup(tmp_path, monkeypatch):
+    import library_management
+    import quarantine_review
+
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    plan = _plan(db, temp, {"kind": "open_review_batch", "entries": [
+        _batch(db, ids, held_review, house_review)["entries"][0]]})
+
+    def interrupted(*_args, **_kwargs):
+        raise RuntimeError("interrupted purge")
+
+    monkeypatch.setattr(library_management, "apply_purge", interrupted)
+    with pytest.raises(RuntimeError, match="interrupted purge"):
+        review_batch.apply_plan(db, house, temp, plan, confirm_count=plan["action_count"],
+                                confirm_sha=plan["plan_sha256"])
+    # Already approved: the next quarantine cleanup purges it without an AI read.
+    [item] = quarantine_review.queue_report(db)["items"]
+    assert item["category"] == "approved_cleared"

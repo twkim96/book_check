@@ -34,7 +34,7 @@ PYTHONPATH=backend .venv/bin/python backend/dedup_decisions.py defer --review-id
 - tracked 원본을 남긴 복사는 거부한다. 기존 ID는 SHA/operation 근거로 재결합하고 DB 밖 일반 파일은 새 ID를 만든다. 원래 경로가 없고 dev·inode가 같은 tracked 파일은 이름 변경으로 본다(바이트가 같은 다른 사본이 남아 있어도 같다). 승인된 AI 배치(`review_batch.py`)가 옮긴 파일은 배치가 기록한 file ID·SHA와 맞을 때만 인수한다.
 - 두 inbox는 일반 스캔에서 제외되며 Finder metadata는 입력으로 처리하지 않는다.
 
-AI가 판정하고 사용자가 한 번 승인한 열린 검토 배치는 `review_batch.py apply`가 같은 처리함으로 옮긴다. 사람이 옮긴 것과 같은 경로로 처리된다([열린 검토 정리](ai-review.md#열린-검토-정리-2단계)).
+AI가 판정하고 사용자가 한 번 승인한 열린 검토 배치의 `accept`는 `review_batch.py apply`가 처리함 `house`로 옮기고, 사람이 옮긴 것과 같은 경로로 입고된다. 배치의 `discard`는 처리함을 거치지 않고 같은 apply에서 관리형 격리 뒤 관리형 영구 삭제로 지운다([열린 검토 정리](ai-review.md#열린-검토-정리-2단계)).
 
 legacy `pass/`를 새 승인 입력으로 사용하지 않는다. 원버튼의 backup/Doctor/승인 절차는 [실행 안내](folderling.md)에 있다.
 

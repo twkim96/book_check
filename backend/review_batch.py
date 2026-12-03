@@ -8,7 +8,11 @@ it performs exactly what a person would do by hand:
 * ``decide``: record a final relation verdict (``dedup_decisions.py decide``);
   a held (queue) file of the relation is returned to where it was held from
   in the same approval, so the next run takes it in;
-* ``discard``: move the file into ``txt_temp/review_actions/delete/``;
+* ``discard``: permanently delete the file, keeping the relation's other
+  file, which must be an active house file: the approval covers both the
+  managed quarantine and the managed purge, run in the same apply (the purge
+  re-checks that the deleted bytes and the kept house copy are the approved
+  SHAs);
 * ``accept``: move a temp/queue file into ``txt_temp/review_actions/house/``;
 * ``merge``: adopt a verified source-span merge of the relation's two TXT
   files (``quarantine_review.py merge-build`` and a join review): the AI's
@@ -16,9 +20,9 @@ it performs exactly what a person would do by hand:
   managed merge path (intake of the merged copy, quarantine of the covered
   originals) in the same approval.
 
-The moves are claimed and executed by the next Folderling run through the
-managed review-action path (backup, manifest, journal, Doctor).  Apart from a
-merge adoption, this command never quarantines, ingests or unlinks a book.
+Accepted files are claimed and ingested by the next Folderling run through
+the managed review-action path (backup, manifest, journal, Doctor).  Every
+other change runs here through the managed paths under the roots lock.
 """
 
 from __future__ import annotations
@@ -45,7 +49,8 @@ BATCH_KIND = "open_review_batch"
 PLAN_KIND = "open_review_plan"
 TOOL_VERSION = "review-batch-2"
 STEP_ACTIONS = ("decide", "discard", "accept", "merge")
-MOVE_ACTIONS = ("discard", "accept")
+DISCARD_QUARANTINE_SUBDIR = "user_discard_quarantine"
+DISCARD_REASON_PREFIX = "user_approval:review_batch:"
 VARIANT_KINDS = ("base", "revision", "adult", "translation", "other")
 
 
@@ -228,18 +233,32 @@ def _check_step(conn, temp_dir, entry, house_dir=None):
         raise ReviewBatchError(f"{label}: cannot read {path}: {exc}") from exc
     if evidence.sha256 != expected[file_id]:
         raise ReviewBatchError(f"{label}: {path.name} bytes differ from the recorded SHA")
-    inbox = review_actions.action_directories(temp_dir)[
-        "delete" if action == "discard" else "house"
-    ]
+    identity = [evidence.dev, evidence.ino, evidence.size, evidence.mtime_ns]
+    if action == "discard":
+        # The purge deletes the bytes for good: the copy that survives must
+        # already be in the house (a held keep is accepted first, and its
+        # pair discarded in a later batch once it is taken in).
+        keep_id = next(other for other in pair if other != file_id)
+        keep = files[keep_id]
+        if keep["source"] != "house":
+            raise ReviewBatchError(
+                f"{label}: the kept file is not in the house yet; accept it first and "
+                "discard this one in a later batch"
+            )
+        try:
+            keep_evidence = inspect_regular_file(keep["canonical_path"])
+        except OSError as exc:
+            raise ReviewBatchError(f"{label}: cannot read the kept file: {exc}") from exc
+        if keep_evidence.sha256 != expected[keep_id]:
+            raise ReviewBatchError(f"{label}: the kept file's bytes differ from the recorded SHA")
+        step.update(file_id=file_id, path=str(path), identity=identity, size=evidence.size,
+                    keep_file_id=keep_id, keep_path=keep["canonical_path"])
+        return step
+    inbox = review_actions.action_directories(temp_dir)["house"]
     destination = inbox / path.name
     if destination.exists() or destination.is_symlink():
         raise ReviewBatchError(f"{label}: {destination} is already taken")
-    step.update(
-        file_id=file_id,
-        path=str(path),
-        destination=str(destination),
-        identity=[evidence.dev, evidence.ino, evidence.size, evidence.mtime_ns],
-    )
+    step.update(file_id=file_id, path=str(path), destination=str(destination), identity=identity)
     return step
 
 
@@ -287,13 +306,22 @@ def build_plan(conn, temp_dir, batch, *, house_dir=None):
     ]
     if len(destinations) != len(set(destinations)):
         raise ReviewBatchError("two steps put files at the same destination")
-    # Every discard keeps the other file of its relation.
+    # Every discard keeps the other file of its relation, and that keep
+    # survives the whole batch.
     discarded = {step["file_id"] for step in steps if step["action"] == "discard"}
     for step in steps:
         if step["action"] == "discard" and set(step["raw_sha256"]) <= discarded:
             raise ReviewBatchError(
                 f"review {step['review_id']}: both files are discarded; one must be kept"
             )
+        if step["action"] == "discard" and step["keep_file_id"] in discarded | set(merged):
+            raise ReviewBatchError(
+                f"review {step['review_id']}: the kept file is discarded or merged by another step"
+            )
+    purge = [{"review_id": step["review_id"], "file_id": step["file_id"],
+              "name": Path(step["path"]).name, "size": step["size"],
+              "keep_file_id": step["keep_file_id"], "keep_name": Path(step["keep_path"]).name}
+             for step in steps if step["action"] == "discard"]
     counts = {action: sum(step["action"] == action for step in steps) for action in STEP_ACTIONS}
     plan_sha = _plan_sha(steps)
     return {
@@ -301,6 +329,9 @@ def build_plan(conn, temp_dir, batch, *, house_dir=None):
         "entries": steps,
         "counts": counts,
         "restores": sorted(restores.values(), key=lambda target: target["file_id"]),
+        # Permanent deletion, approved with this plan (no undo after apply).
+        "purge": purge,
+        "purge_bytes": sum(item["size"] for item in purge),
         "action_count": len(steps),
         "plan_sha256": plan_sha,
         "confirm": f"--confirm-count {len(steps)} --confirm-plan-sha256 {plan_sha}",
@@ -308,8 +339,9 @@ def build_plan(conn, temp_dir, batch, *, house_dir=None):
 
 
 def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sha, index_path=None):
-    """Re-plan under the roots lock, then record decisions, restore decided
-    held files, adopt merges and fill the inboxes (in that order)."""
+    """Re-plan under the roots lock, then record decisions; restore decided
+    held files and quarantine discards (one actual run); purge the discards;
+    adopt merges; fill the accept inbox (in that order)."""
     if confirm_count != plan.get("action_count") or confirm_sha != plan.get("plan_sha256"):
         raise ReviewBatchError("confirmation does not match the plan")
     batch_label = f"review-batch-{confirm_sha[:12]}"
@@ -338,7 +370,7 @@ def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sh
                     {"destination": step["destination"], "file_id": step["file_id"],
                      "raw_sha256": step["raw_sha256"][step["file_id"]],
                      "action": step["action"], "batch_id": batch_label}
-                    for step in current["entries"] if step["action"] in MOVE_ACTIONS
+                    for step in current["entries"] if step["action"] == "accept"
                 ])
                 if merges:
                     _record_merge_opinions(conn, merges, batch_label, confirm_sha)
@@ -360,15 +392,17 @@ def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sh
                         (evidence, decision_id),
                     )
                     decisions.append(decision_id)
-            restored = _restore_held_files(state_db, house_dir, temp_dir, conn, backup,
-                                           current["restores"])
+            discards = [step for step in current["entries"] if step["action"] == "discard"]
+            restored, quarantined = _managed_run(state_db, house_dir, temp_dir, conn, backup,
+                                                 current["restores"], discards, batch_label)
         finally:
             conn.close()
+        purged = _purge_discards(state_db, house_dir, temp_dir, discards, quarantined)
         adopted = [_adopt_merge(state_db, house_dir, temp_dir, index_path or FILE_INDEX, step)
                    for step in merges]
         moved = []
         for step in current["entries"]:
-            if step["action"] not in MOVE_ACTIONS:
+            if step["action"] != "accept":
                 continue
             source, destination = Path(step["path"]), Path(step["destination"])
             ensure_directory_nofollow(destination.parent)
@@ -384,9 +418,11 @@ def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sh
         "backup": str(backup),
         "decision_ids": decisions,
         "restored": restored,
+        "purged": purged,
+        "released_bytes": sum(item["size"] for item in purged),
         "merged": adopted,
         "moved": moved,
-        "next": "Run Folderling once to process the review inboxes and restored files."
+        "next": "Run Folderling once to take in the accepted and restored files."
         if moved or restored else None,
     }
 
@@ -433,28 +469,86 @@ def _adopt_merge(state_db, house_dir, temp_dir, index_path, step):
             "quarantined": result["quarantined"], "kept": result["kept"]}
 
 
-def _restore_held_files(state_db, house_dir, temp_dir, conn, backup, restores):
-    """Return decided held files to their origin under one fresh actual run
-    (the managed queue restore; the caller holds the roots lock)."""
-    if not restores:
-        return []
+def _managed_run(state_db, house_dir, temp_dir, conn, backup, restores, discards, batch_label):
+    """One fresh actual run (the caller holds the roots lock): return decided
+    held files to their origin (managed queue restore) and quarantine each
+    discard against its kept house file, as approved (``cleared``)."""
+    import dedup_mutations
+
+    if not restores and not discards:
+        return [], {}
+    paths = [target["path"] for target in restores]
+    for step in discards:
+        paths += [p for p in (step["path"], step["keep_path"]) if p not in paths]
     decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
-    run_id, _manifest = decision_store.prepare_actual_run(
-        state_db, house_dir, temp_dir, manifest_paths=[target["path"] for target in restores],
-    )
-    restored = []
+    run_id, _manifest = decision_store.prepare_actual_run(state_db, house_dir, temp_dir, manifest_paths=paths)
+    restored, quarantined = [], {}
+    quarantine_dir = Path(temp_dir).resolve() / "trash_bin" / DISCARD_QUARANTINE_SUBDIR
     try:
         for target in restores:
             decision_store.restore_committed_queue_file(conn, target["file_id"], run_id=run_id)
             restored.append(target)
+        if discards:
+            ensure_directory_nofollow(quarantine_dir)
+        for step in discards:
+            evidence = inspect_regular_file(step["path"])
+            if [evidence.dev, evidence.ino, evidence.size, evidence.mtime_ns] != step["identity"]:
+                raise ReviewBatchError(f"review {step['review_id']}: the discarded file changed before deletion")
+            result = dedup_mutations.user_quarantine(
+                conn, source_file_id=step["file_id"], keep_file_id=step["keep_file_id"],
+                quarantine_dir=quarantine_dir, run_id=run_id, reason="review_batch_discard",
+                quarantine_item_state={"state": "cleared", "actor": "user_approval", "batch_id": None,
+                                       "reason": f"{DISCARD_REASON_PREFIX}{batch_label}"},
+            )
+            quarantined[step["file_id"]] = result["operation_id"]
         issues = decision_store.doctor_issues(conn, allowed_active_run_id=run_id)
         if issues:
-            raise RuntimeError(f"doctor failed after restore: {issues[0]['kind']}")
+            raise RuntimeError(f"doctor failed after restore/quarantine: {issues[0]['kind']}")
     except BaseException as exc:
         decision_store.finish_actual_run(conn, run_id, success=False, error=str(exc))
         raise
     decision_store.finish_actual_run(conn, run_id, success=True)
-    return restored
+    return restored, quarantined
+
+
+def _purge_discards(state_db, house_dir, temp_dir, discards, quarantined):
+    """Permanently delete the approved discards through the managed purge.
+
+    The purge preview re-checks custody and the keep; this also binds each
+    deleted file and its kept house copy to the SHAs the user approved. A
+    purge that stops leaves the rest quarantined as approved (``cleared``),
+    for the next quarantine cleanup.
+    """
+    import library_management
+
+    approved = {
+        quarantined[step["file_id"]]: (step["raw_sha256"][step["file_id"]],
+                                       step["raw_sha256"][step["keep_file_id"]])
+        for step in discards
+    }
+
+    def check(preview):
+        for item in preview["items"]:
+            discard_sha, keep_sha = approved[item["operation_id"]]
+            if (item["evidence"] or {}).get("sha256") != discard_sha or \
+                    (item["keep_evidence"] or {}).get("sha256") != keep_sha:
+                raise ReviewBatchError(f"{item['name']}: the deleted or kept bytes differ from the approval")
+
+    purged = []
+    ids = sorted(approved)
+    for start in range(0, len(ids), library_management.MAX_PURGE_BATCH):
+        chunk = ids[start:start + library_management.MAX_PURGE_BATCH]
+        preview = library_management.purge_preview(state_db, operation_ids=chunk)
+        if not preview["apply_available"]:
+            raise ReviewBatchError("purge blocked after quarantine: " + ",".join(preview["blocked_reasons"]))
+        result = library_management.apply_purge(
+            state_db, house_dir=house_dir, temp_dir=temp_dir, operation_ids=chunk,
+            confirm_count=preview["item_count"], confirm_plan_sha256=preview["plan_sha256"], revalidate=check,
+        )
+        if result.get("_job_state") == "needs_review":
+            raise ReviewBatchError(f"purged, but Doctor reports {result.get('doctor_first_issue')}")
+        purged.extend(result["purged"])
+    return purged
 
 
 def fill_read_shas(batch, items_doc):
