@@ -52,6 +52,7 @@ const reviewCategoryLabels: Record<string, string> = {
   user_preferred_epub_replacement: "사용자 EPUB 교체",
   manual_false_positive_restore: "오탐 복원",
   manual_variant_preserve: "판본 보존",
+  sweep_candidate: "서재 전체 점검 후보",
   // managed queue folders under trash_bin
   exact_quarantine: "정확 중복 격리",
   exact_duplicates: "legacy 정확 중복",

@@ -7,7 +7,8 @@ Candidates come from five sources (each pair keeps every source it came from):
 * ``legacy_decision``: an active pre-cutoff decision between two active files
 * ``legacy_review``: a review row carrying an old AI review opinion
 * user-approved folder quarantines without an AI verdict (decision 5), listed
-  as ``quarantine_ops`` through the stage 2 queue classification
+  as ``quarantine_ops`` through the stage 2 queue classification (stage 2
+  judges them too; whichever verdict comes first is reused)
 
 Pairs are classified from the content maps alone (no file reads). Automatic
 disposal still needs the ordered-body proof that re-reads files at plan time;
@@ -528,7 +529,8 @@ def sweep_report(db_path, cache_path, *, max_title_group=MAX_TITLE_GROUP, hash_q
                     "file_ids": [item["file_id"] for item in case["items"]],
                     "target_folder_name": case["target_folder_name"],
                     "blocked_reasons": case["blocked_reasons"]})
-    deferred = [item for item in items if item["category"] == "sweep_deferred"]
+    deferred = [item for item in items if item["category"] == "needs_ai"
+                and "approved_folder_backfill" in item["reasons"]]
     quarantine_ops = [
         {"operation_id": item["operation_id"], "discard": item.get("discard"),
          "current_keep": item.get("current_keep"), "inventory": item["inventory"]}

@@ -535,3 +535,47 @@ def test_sweep_can_resume_a_nested_replacement_after_temporary_drift(tmp_path, m
     _, resumed = apply_current_plan()
     assert resumed["status"] == "succeeded", resumed["error"]
     assert resumed["done"]["operations_resumed"] == 1
+
+
+def test_sweep_hold_opens_review_relations_for_stage_2_and_moves_nothing(library, tmp_path):
+    import quarantine_review
+    import review_evidence
+    import stage3_hold
+
+    ids = library["ids"]
+    roots = _roots(library)
+    report = stage3_sweep.sweep_report(library["state_db"], library["cache"])
+    report_path = tmp_path / "sweep.json"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    actionable = {(p["left_file_id"], p["right_file_id"]) for p in report["pairs"]
+                  if p["category"] in stage3_hold.HOLD_CATEGORIES}
+    assert actionable
+    files_before = sorted(p.name for p in library["house"].rglob("*") if p.is_file())
+
+    preview = stage3_hold.hold(library["state_db"], report_path, dry_run=True, **roots)
+    assert preview["counts"]["open"] == len(actionable)
+    result = stage3_hold.hold(library["state_db"], report_path, **roots)
+    assert len(result["review_ids"]) == len(actionable) and result["backup_path"]
+    assert sorted(p.name for p in library["house"].rglob("*") if p.is_file()) == files_before
+
+    with closing(decision_store.connect_state_db_readonly(library["state_db"])) as conn:
+        rows = conn.execute("SELECT * FROM review_items WHERE classification = 'sweep_candidate'").fetchall()
+        assert {(r["candidate_file_id"], r["reference_file_id"]) for r in rows} == actionable
+        assert {r["state"] for r in rows} == {"pending"}
+        assert not conn.execute("SELECT 1 FROM operations WHERE action LIKE '%quarantine%'").fetchone()
+        # Unassessed relations are the stage-2 AI's backlog.
+        assert {item["review_id"] for item in review_evidence.gather(conn)["items"]} >= set(result["review_ids"])
+
+    # A second run opens nothing; a file changed since the sweep is skipped.
+    again = stage3_hold.hold(library["state_db"], report_path, **roots)
+    assert again["review_ids"] == [] and {s["reason"] for s in again["skipped"]} == {"open_relation_exists"}
+    stale = dict(report, pairs=[dict(p, left_raw_sha256="0" * 64) for p in report["pairs"]])
+    stale_path = tmp_path / "stale.json"
+    stale_path.write_text(json.dumps(stale), encoding="utf-8")
+    assert all(s["reason"].startswith("changed_since_sweep")
+               for s in stage3_hold.hold(library["state_db"], stale_path, dry_run=True, **roots)["skipped"])
+    with pytest.raises(quarantine_review.QuarantineReviewError, match="pairs"):
+        summary = dict(report)
+        summary.pop("pairs")
+        (tmp_path / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+        stage3_hold.hold(library["state_db"], tmp_path / "summary.json", dry_run=True, **roots)

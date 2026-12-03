@@ -120,7 +120,7 @@ copy_selection v2는 이동 직전에 이미 계산되므로 추가로 파일을
 
 ### 구현된 `assess`·`plan`·`apply` (`backend/quarantine_cleanup.py`)
 
-- **`assess --batch FILE [--compute]`** (DB만): root lock 아래에서 actual run, 미완료 operation과 operation group이 없을 때만 실행한다. 입력에 `inventory_sha256`이 있으면 현재 inventory와 같아야 한다(다르면 `queue`부터 다시). `sweep_deferred` 항목과 현재 keep이 없는 항목의 판정은 거부한다. 현재 파일을 다시 해시한 `queue`와 대조해 판정마다 operation, 현재 keep, 양쪽 raw SHA, verdict, 사유, (있으면) 근거 파일 SHA를 확인한다. 하나라도 어긋나면 batch 전체를 거부한다. 통과하면 batch당 DB backup 1회 뒤 한 transaction에서 `review_batches`와 `ai_assessments`를 쓰고 item을 옮긴다. `queue`의 `auto_clear` 중 `pending_ai`인 항목은 `cleared`(`actor=system`)가 된다.
+- **`assess --batch FILE [--compute]`** (DB만): root lock 아래에서 actual run, 미완료 operation과 operation group이 없을 때만 실행한다. 입력에 `inventory_sha256`이 있으면 현재 inventory와 같아야 한다(다르면 `queue`부터 다시). 현재 keep이 없는 항목의 판정은 거부한다(2026-12-04 전에는 `sweep_deferred` 항목도 거부했다). 현재 파일을 다시 해시한 `queue`와 대조해 판정마다 operation, 현재 keep, 양쪽 raw SHA, verdict, 사유, (있으면) 근거 파일 SHA를 확인한다. 하나라도 어긋나면 batch 전체를 거부한다. 통과하면 batch당 DB backup 1회 뒤 한 transaction에서 `review_batches`와 `ai_assessments`를 쓰고 item을 옮긴다. `queue`의 `auto_clear` 중 `pending_ai`인 항목은 `cleared`(`actor=system`)가 된다.
   - 판정과 상태: `one_copy_ok` → `cleared`; `keep_direction_wrong`·`both_preserve_variant`·`distinct_work` → `restore_planned`; `merge_needed`·`foreign_insert` → `hold_merge`; `technical_unresolved`·`human_needed` → `human_review`. 같은 상태로의 재판정도 batch에 연결된 이벤트로 남긴다.
   - 사람 `decisions`는 만들지 않는다. `keep_direction_wrong`은 격리본을 선호해야 하고 근거 SHA가 필요하다.
 - **입력 형식**: `{"kind": "quarantine_assessments", "inventory_sha256": ..., "assessments": [{"operation_id", "verdict", "reason", "keep_file_id", "discard_raw_sha256", "keep_raw_sha256", "read_ranges": [{"chars": N}], "evidence_path"?, "evidence_sha256"?, "preferred_file_id"?}]}`. ID와 SHA는 `queue`의 inventory에서 옮긴다.
@@ -135,7 +135,7 @@ copy_selection v2는 이동 직전에 이미 계산되므로 추가로 파일을
     - `restore_planned`인데 판정이 없거나 알 수 없는 판정
   - 관리형 미리보기: 남은 항목마다 실제 실행 경로의 읽기 전용 미리보기(`purge_preview`·`restore_preview`·`preferred_copy_preview`)를 돌려, 그 경로가 거부할 항목을 `preview:` 사유로 미리 차단한다. 예를 들어 기록 keep이 비활성인 계보 1단계 이상의 `user_quarantine` 삭제, 보호·대표·판본 파일의 교체가 여기서 걸린다. 복원은 미리보기의 격리본 SHA와 현재 keep 바이트 SHA를 다시 대조한다. 미리보기의 `plan_sha256`은 항목에 `preview_sha256`으로 고정된다.
   - 복원 목적지는 원래 house 경로가 비어 있으면 그곳, 아니면 keep 폴더에 원래 파일명으로 둔다.
-  - `user_approved_discard` 폴더 근거만으로 `cleared`이고 AI 판정이 없는 항목은 `sweep_deferred`로만 나열한다(결정 사항 5). 실행 대상이 아니다.
+  - `user_approved_discard` 폴더 근거만으로 `cleared`이고 AI 판정이 없는 항목은 `awaiting_ai`로만 나열한다(결정 사항 5, 2026-12-04 전에는 `sweep_deferred`). 실행 대상이 아니다.
   - 실행 대상(purge·restore·replace)의 canonical SHA가 `plan_sha256`, 개수가 `action_count`다.
 - **`apply --plan FILE --confirm-count N --confirm-plan-sha256 SHA`**: 파일 내용 SHA, 확인 수와 SHA, 현재 DB·파일로 다시 만든 계획의 SHA가 모두 같아야 시작한다. 하나라도 다르면 아무것도 바꾸지 않는다. 순서는 교체 → 복원 → 영구 삭제이며 각 항목은 기존 관리형 경로가 자체 Doctor·backup·actual run·journal로 처리한다.
   - 재검증: 각 관리형 경로는 자기 root lock을 잡은 직후, 변경 전에 `revalidate` 콜백으로 새 계획을 만든다. 실행할 항목이 같은 SHA·keep·판정·`preview_sha256`으로 그대로 있어야 하고, 아니면 아무것도 바꾸지 않고 멈춘다. 완료된 batch의 계획은 실행하지 않는다.
@@ -163,7 +163,7 @@ copy_selection v2는 이동 직전에 이미 계산되므로 추가로 파일을
   - 확인된 copy selection `policy_default`·`prefer_copy`(keep 쪽)·정규화 동일. `copy_selection_diagnostic`(동일성 미확립)과 `status`가 `compared`가 아닌 결과(`character_refinement_only` 등)는 근거가 아니다(`copy_selection_diagnostic_only`·`copy_selection_uncompared`).
   - 사람 관계·판본 불일치·보류 없음
   - 재사용은 그 operation의 가장 최근 AI 판정 하나만 본다. 더 오래된 판정이 다시 맞아도 되살리지 않는다.
-- **`sweep_deferred`.** 패치 이전 `user_approved_discard` 폴더 근거로 `cleared`이고 AI 판정이 없는 항목은 2단계에서 `needs_ai`가 아니라 `sweep_deferred`로 분류된다(결정 사항 5).
+- **폴더 승인 backfill.** 패치 이전 `user_approved_discard` 폴더 근거로 `cleared`이고 AI 판정이 없는 항목은 2단계 `queue`에서 `needs_ai`(`approved_folder_backfill`)로 분류된다(결정 사항 5의 2026-12-04 변경. 전에는 `sweep_deferred`로 3단계에 미뤘다).
 - **`human_decided`.** 패치 이후 사람이 폐기한 격리(웹 관리 폐기 `user_approved_discard`, 검토함 삭제 `user_discard_quarantine`, `human_quarantine`, keep 없는 폐기)는 `cleared`(`human_decision`)로 생기고, AI가 읽지 않으며 `assess`가 판정을 거부한다. 계획에서는 판정 없이 영구 삭제 대상이다(결정 사항 6).
 - **관계 우선순위.** 패치 이후 사람 decision(`settings.quarantine_pipeline_cutoff`의 decision ID 초과이고 `actor=user_approval`이 아닌 것)은 `human_relation_conflict`·`human_relation_linked`로 막는다. 같은 쌍의 패치 이후 사람 `same_content`는 한 사본 유지(`one_copy_ok`)만 허용한다. 패치 이전 decision과 파이프라인 batch 승인으로 생긴 decision은 `legacy_relation`으로 AI 판정 대상이다. 판본 불일치(`variant_mismatch`)도 AI가 판단하며, 계획에서 단독으로 막지 않는다.
 - **보류는 자동 정리하지 않음.** `AI_followup_originals` 폴더(`hold_merge`)와 현재 SHA가 같은 이전 AI 의견 `preserve`·`ai_followup`·`human`은 `needs_ai`에 남는다.
@@ -191,7 +191,7 @@ copy_selection v2는 이동 직전에 이미 계산되므로 추가로 파일을
 2. **복원 관계의 실행 주체.** 관계는 `apply`가 복원과 같은 실행에서 만든다. 사용자는 항목별로 판정하지 않고 batch의 수량·plan SHA를 1회 확인한다. `decisions.evidence_json`에 `actor=user_approval`(batch 단위 승인), `assessment_id`, `batch_id`를 남긴다. `assess` 단계에서 AI가 관계를 바로 만들지 않는다. 파일이 아직 격리 중이라 효과가 없고, 틀린 판정이 사람 확인 없이 남기 때문이다. 2026-11 AI 복원 17건에는 해당 쌍의 활성 관계가 없다. 교체형 복원이면 정상이지만, 둘 다 보존한 경우라면 다음 1단계에서 다시 격리될 수 있다.
 3. **2단계 증분 회수의 기본값.** 켠다. 범위는 watermark 이후 입고 파일로 제한한다.
 4. **DB 전체 snapshot 대체.** inventory 고정과 실행 직전 재대조로 대체하고, 장시간 기계 비교가 필요할 때만 snapshot을 만든다.
-5. **`user_approved_discard` 폴더의 처리 (2026-11-29 추가 확정).** 이 폴더의 미처분 격리는 사용자가 이미 폐기를 승인한 것으로 보고 `cleared`로 둔다. 2단계에서는 AI가 읽지 않지만 영구 삭제하지도 않는다. `plan`은 AI 판정이 없는 이런 항목을 `sweep_deferred`로 따로 나열하고, 3단계 정기 sweep이 이 항목을 판정 대상에 넣어 AI가 읽는다. 그 판정(`one_copy_ok`)이 기록된 뒤에야 영구 삭제 목록에 오르며, 이때도 batch의 수량·plan SHA 확인과 `purge_preview`의 keep 안전 재검증을 거친다. 이 규칙은 패치 이전(backfill) 항목에만 적용된다. 패치 이후 같은 폴더에 생긴 격리는 사람 결정이다(결정 사항 6).
+5. **`user_approved_discard` 폴더의 처리 (2026-11-29 추가 확정).** 이 폴더의 미처분 격리는 사용자가 이미 폐기를 승인한 것으로 보고 `cleared`로 둔다. 2단계에서는 AI가 읽지 않지만 영구 삭제하지도 않는다. `plan`은 AI 판정이 없는 이런 항목을 `sweep_deferred`로 따로 나열하고, 3단계 정기 sweep이 이 항목을 판정 대상에 넣어 AI가 읽는다. 그 판정(`one_copy_ok`)이 기록된 뒤에야 영구 삭제 목록에 오르며, 이때도 batch의 수량·plan SHA 확인과 `purge_preview`의 keep 안전 재검증을 거친다. 이 규칙은 패치 이전(backfill) 항목에만 적용된다. 패치 이후 같은 폴더에 생긴 격리는 사람 결정이다(결정 사항 6). **2026-12-04 변경:** 3단계가 보류 강등으로 바뀌어(2026-12-03 사용자 결정) 이 항목은 2단계 AI가 읽는다. AI 판정이 기록될 때까지 영구 삭제하지 않는 규칙은 그대로이며 `plan`은 이를 `awaiting_ai`로 나열한다.
 6. **사람 판단의 우선순위 (2026-11-30 확정).** 목표는 1·2단계를 거치면 사람의 개입 없이 정리가 끝나고, 3단계가 AI 판단을 번복하더라도 결과가 더 명확해지는 것이다.
    - 패치(schema 20 변환) 이전의 사람 판단(`same_content` 등 decision, 폴더 승인)은 상당수가 AI 판단이 사람 판단으로 기록된 것이므로 우선하지 않는다. AI가 같은 기준으로 다시 판단해 격리하거나 살리며, 그 복원·관계 교체(`apply_decision`이 같은 쌍의 이전 decision을 supersede)도 batch 승인에 포함된다.
    - 패치 이후의 사람 판단은 우선한다. 사람 decision이 걸린 항목은 영구 삭제·복원·교체에서 막히고, `assess`도 그 항목의 AI 판정을 받지 않는다. 같은 쌍의 `same_content`는 격리와 일치하므로 막지 않는다. 사람이 폐기한 격리는 AI가 다시 판단하지 않으며, 옛 AI 보류보다 우선한다.

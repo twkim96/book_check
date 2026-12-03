@@ -148,11 +148,8 @@ def assess(state_db, cache_path, batch_path, *, house_dir, temp_dir, backup_dir=
             quarantine_cleanup._assert_quiet(conn)
             _, items = quarantine_review.build_items(
                 conn, hash_files=True, operation_ids=sorted(deferred)) if deferred else (None, [])
-            by_op = {}
-            for item in items:
-                # Deferred to this sweep (decision 5): judged here like stage 2.
-                by_op[item["operation_id"]] = dict(item, category="needs_ai") \
-                    if item["category"] == "sweep_deferred" else item
+            # Pre-patch folder approvals (decision 5), judged here like stage 2.
+            by_op = {item["operation_id"]: item for item in items}
             validated_ops = []
             for entry in op_entries:
                 if entry["operation_id"] not in deferred:

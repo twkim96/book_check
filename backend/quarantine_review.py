@@ -38,7 +38,7 @@ POLICY_VERSION = "quarantine-cleanup-1.1"
 SUPPORTED_SCHEMA_VERSIONS = (19, 20)
 QUARANTINE_ACTIONS = ("user_quarantine", "exact_quarantine", "human_quarantine")
 # Items cleared only because they sit in trash_bin/user_approved_discard.
-SWEEP_DEFERRED_REASON = "user_approved_discard_folder"
+APPROVED_FOLDER_REASON = "user_approved_discard_folder"
 # Item reasons written when an approved plan quarantined the copy.
 APPROVED_REASON_PREFIXES = ("user_approval:sweep:", "user_approval:merge:", "user_approval:replaced_by_preferred_copy")
 HUMAN_DECISION_REASON = "human_decision"
@@ -1038,10 +1038,12 @@ def _build_item(conn, state, op, lineage, reviews, decisions, representatives, b
         # A post-patch human discard: never sent to the AI.
         category = "human_decided"
     elif (item["state_hint"] == "cleared"
-          and str(item.get("state_reason") or "").endswith(SWEEP_DEFERRED_REASON)):
-        # Decision 5: user-approved folder discards are read in the stage-3
-        # sweep, not in stage 2.
-        category = "sweep_deferred"
+          and str(item.get("state_reason") or "").endswith(APPROVED_FOLDER_REASON)):
+        # Decision 5 (revised 2026-12-04): a pre-patch user-approved folder
+        # discard is read by the stage-2 AI; until its verdict is recorded
+        # the cleanup plan does not purge it (``awaiting_ai``).
+        category = "needs_ai"
+        reasons = sorted(set(reasons) | {"approved_folder_backfill"})
     elif (item["state_hint"] == "cleared" and not item.get("lineage_depth")
           and str(item.get("state_reason") or "").startswith(APPROVED_REASON_PREFIXES)):
         # Quarantined by an approved stage-3 plan or merge: the verdict (or
@@ -1363,6 +1365,12 @@ def main(argv=None):
     sweep_parser.add_argument("--recall", action="store_true",
                               help="stage-2 incremental recall: only files ingested after the watermark")
     sweep_parser.add_argument("--output", help="new file to write (never overwritten)")
+    sweep_hold = sub.add_parser("sweep-hold", help="open a review relation for each actionable sweep pair "
+                                "(DB only; stage 2 judges them)")
+    sweep_hold.add_argument("--report", required=True, help="sweep output (without --summary)")
+    sweep_hold.add_argument("--house", default=str(HOUSE_DIR))
+    sweep_hold.add_argument("--temp", default=str(TEMP_DIR))
+    sweep_hold.add_argument("--dry-run", action="store_true", help="list what would open (read-only)")
     sweep_assess = sub.add_parser("sweep-assess", help="record a sweep batch of verdicts (DB only)")
     sweep_assess.add_argument("--cache", default=str(CONTENT_MAP_DB))
     sweep_assess.add_argument("--batch", required=True, help="sweep_assessments JSON file")
@@ -1383,10 +1391,12 @@ def main(argv=None):
     merge_build = sub.add_parser("merge-build", help="build and verify a source-span merge candidate")
     merge_build.add_argument("--manifest", required=True)
     merge_build.add_argument("--output-dir", required=True, help="existing private (0700) directory")
+    merge_build.add_argument("--house", default=str(HOUSE_DIR))
     merge_plan = sub.add_parser("merge-plan", help="adoption list for a verified candidate (read-only)")
     merge_plan.add_argument("--build", required=True, help="merge build report")
     merge_plan.add_argument("--review", required=True, help="accepted merge_join_review JSON")
     merge_plan.add_argument("--temp", default=str(TEMP_DIR))
+    merge_plan.add_argument("--house", default=str(HOUSE_DIR))
     merge_plan.add_argument("--output", help="new file to write (never overwritten)")
     merge_apply = sub.add_parser("merge-apply", help="adopt a confirmed merge (managed intake + quarantine)")
     merge_apply.add_argument("--plan", required=True)
@@ -1447,9 +1457,11 @@ def main(argv=None):
         if args.command in ("merge-build", "merge-plan", "merge-apply"):
             import merge_candidates
             if args.command == "merge-build":
-                payload = merge_candidates.build(args.db, args.manifest, args.output_dir)
+                payload = merge_candidates.build(args.db, args.manifest, args.output_dir,
+                                                 house_dir=Path(args.house))
             elif args.command == "merge-plan":
-                payload = merge_candidates.build_plan(args.db, args.build, args.review, temp_dir=Path(args.temp))
+                payload = merge_candidates.build_plan(args.db, args.build, args.review, temp_dir=Path(args.temp),
+                                                      house_dir=Path(args.house))
             else:
                 payload = merge_candidates.apply(
                     args.db, args.plan, args.build, args.review, house_dir=Path(args.house),
@@ -1472,6 +1484,12 @@ def main(argv=None):
                     confirm_plan_sha256=args.confirm_plan_sha256)
             _write_output(payload, getattr(args, "output", None))
             return 0 if payload.get("status", "succeeded") == "succeeded" else 1
+        if args.command == "sweep-hold":
+            import stage3_hold
+            payload = stage3_hold.hold(args.db, args.report, house_dir=Path(args.house),
+                                       temp_dir=Path(args.temp), dry_run=args.dry_run)
+            _write_output(payload, None)
+            return 0
         if args.command in ("sweep", "pair-packet"):
             import stage3_sweep
             if args.command == "sweep":

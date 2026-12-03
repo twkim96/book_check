@@ -9,11 +9,16 @@ it performs exactly what a person would do by hand:
   a held (queue) file of the relation is returned to where it was held from
   in the same approval, so the next run takes it in;
 * ``discard``: move the file into ``txt_temp/review_actions/delete/``;
-* ``accept``: move a temp/queue file into ``txt_temp/review_actions/house/``.
+* ``accept``: move a temp/queue file into ``txt_temp/review_actions/house/``;
+* ``merge``: adopt a verified source-span merge of the relation's two TXT
+  files (``quarantine_review.py merge-build`` and a join review): the AI's
+  ``merge_needed`` opinion is recorded and the merge adopted through the
+  managed merge path (intake of the merged copy, quarantine of the covered
+  originals) in the same approval.
 
 The moves are claimed and executed by the next Folderling run through the
-managed review-action path (backup, manifest, journal, Doctor).  This command
-never quarantines, ingests or unlinks a book itself.
+managed review-action path (backup, manifest, journal, Doctor).  Apart from a
+merge adoption, this command never quarantines, ingests or unlinks a book.
 """
 
 from __future__ import annotations
@@ -32,13 +37,15 @@ from mutation_io import (
     mutation_lock_for_roots,
     rename_exclusive,
 )
-from project_paths import HOUSE_DIR, STATE_DB, TEMP_DIR
+from project_paths import FILE_INDEX, HOUSE_DIR, STATE_DB, TEMP_DIR
 from state_schema import FINAL_VERDICTS
 
 
 BATCH_KIND = "open_review_batch"
 PLAN_KIND = "open_review_plan"
-STEP_ACTIONS = ("decide", "discard", "accept")
+TOOL_VERSION = "review-batch-2"
+STEP_ACTIONS = ("decide", "discard", "accept", "merge")
+MOVE_ACTIONS = ("discard", "accept")
 VARIANT_KINDS = ("base", "revision", "adult", "translation", "other")
 
 
@@ -77,7 +84,59 @@ def _restore_target(conn, label, row):
     return {"file_id": row["file_id"], "path": str(path), "destination": str(destination)}
 
 
-def _check_step(conn, temp_dir, entry):
+def _state_db_path(conn):
+    return next(row["file"] for row in conn.execute("PRAGMA database_list") if row["name"] == "main")
+
+
+def _merge_step(conn, label, entry, pair, expected, temp_dir, house_dir):
+    """The adoption a merge step approves (see ``merge_candidates``)."""
+    import merge_candidates
+    from quarantine_review import QuarantineReviewError
+
+    build_path, review_path = entry.get("build"), entry.get("join_review")
+    if not build_path or not review_path:
+        raise ReviewBatchError(f"{label}: a merge names its build report and join review")
+    try:
+        manifest = merge_candidates._load(build_path).get("manifest") or {}
+        members = {manifest["base"]["file_id"]: manifest["base"]["raw_sha256"]}
+        for insertion in manifest["insertions"]:
+            members[insertion["donor"]["file_id"]] = insertion["donor"]["raw_sha256"]
+    except (QuarantineReviewError, KeyError, TypeError) as exc:
+        raise ReviewBatchError(f"{label}: unreadable merge build report: {exc}") from exc
+    if members != {file_id: expected[file_id] for file_id in pair}:
+        raise ReviewBatchError(
+            f"{label}: the merge must be built from exactly this relation's two files, as the AI read them"
+        )
+    try:
+        plan = merge_candidates.build_plan(_state_db_path(conn), build_path, review_path,
+                                           temp_dir=temp_dir, house_dir=house_dir)
+    except (QuarantineReviewError, OSError) as exc:
+        raise ReviewBatchError(f"{label}: {exc}") from exc
+    # The AI's merge_needed opinion is recorded by this approval (apply).
+    blocked = [reason for reason in plan["blocked_reasons"]
+               if not reason.startswith(merge_candidates.VERDICT_PROBLEMS)]
+    if blocked:
+        raise ReviewBatchError(f"{label}: merge blocked: {', '.join(blocked)}")
+    if plan["adopted_file_id"] is not None or plan["done"]:
+        raise ReviewBatchError(
+            f"{label}: an interrupted adoption resumes with quarantine_review.py merge-plan / merge-apply"
+        )
+    disposed = sorted(item["file_id"] for item in plan["quarantine"])
+    if not set(disposed) & set(pair):
+        raise ReviewBatchError(f"{label}: the merge disposes neither file of the relation")
+    base = manifest["base"]["file_id"]
+    return {
+        "build": str(Path(build_path).resolve()), "join_review": str(Path(review_path).resolve()),
+        "build_report_sha256": plan["build_report_sha256"], "review_sha256": plan["review_sha256"],
+        "candidate_sha256": plan["candidate_sha256"], "merge_destination": plan["destination"],
+        "merge_identity": merge_candidates.adoption_identity(plan),
+        "merge_quarantine": disposed,
+        "merge_kept": [{"file_id": item["file_id"], "reasons": item["reasons"]} for item in plan["kept"]],
+        "merge_pairs": sorted(sorted((base, file_id)) for file_id in members if file_id != base),
+    }
+
+
+def _check_step(conn, temp_dir, entry, house_dir=None):
     review_id = entry.get("review_id")
     action = entry.get("action")
     label = f"review {review_id}"
@@ -111,6 +170,9 @@ def _check_step(conn, temp_dir, entry):
         "raw_sha256": {file_id: expected[file_id] for file_id in sorted(pair)},
         "reason": str(entry["reason"]).strip(),
     }
+    if action == "merge":
+        step.update(_merge_step(conn, label, entry, pair, expected, temp_dir, house_dir))
+        return step
     if action == "decide":
         verdict = entry.get("verdict")
         variant_kind = entry.get("variant_kind") or "other"
@@ -186,14 +248,14 @@ def _plan_sha(steps):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def build_plan(conn, temp_dir, batch):
+def build_plan(conn, temp_dir, batch, *, house_dir=None):
     """Validate an AI batch against the current DB and files (read-only)."""
     if not isinstance(batch, dict) or batch.get("kind") not in (BATCH_KIND, PLAN_KIND):
         raise ReviewBatchError(f"expected a {BATCH_KIND} document")
     entries = batch.get("entries")
     if not isinstance(entries, list) or not entries:
         raise ReviewBatchError("the batch has no entries")
-    steps = [_check_step(conn, temp_dir, entry) for entry in entries]
+    steps = [_check_step(conn, temp_dir, entry, house_dir) for entry in entries]
     moved = [step["file_id"] for step in steps if "file_id" in step]
     if len(moved) != len(set(moved)):
         raise ReviewBatchError("a file is moved by more than one step")
@@ -215,7 +277,14 @@ def build_plan(conn, temp_dir, batch):
     for step in steps:
         for target in step.get("restore", ()):
             restores.setdefault(target["file_id"], target)
-    destinations = targets + [target["destination"] for target in restores.values()]
+    merged = [file_id for step in steps if step["action"] == "merge" for file_id in step["raw_sha256"]]
+    if len(merged) != len(set(merged)):
+        raise ReviewBatchError("a file is in more than one merge")
+    if set(merged) & (decided_files | set(moved) | set(restores)):
+        raise ReviewBatchError("a merged file is also decided on, moved or restored; split the batch")
+    destinations = targets + [target["destination"] for target in restores.values()] + [
+        step["merge_destination"] for step in steps if step["action"] == "merge"
+    ]
     if len(destinations) != len(set(destinations)):
         raise ReviewBatchError("two steps put files at the same destination")
     # Every discard keeps the other file of its relation.
@@ -238,14 +307,16 @@ def build_plan(conn, temp_dir, batch):
     }
 
 
-def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sha):
-    """Re-plan under the roots lock, then record decisions and fill the inboxes."""
+def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sha, index_path=None):
+    """Re-plan under the roots lock, then record decisions, restore decided
+    held files, adopt merges and fill the inboxes (in that order)."""
     if confirm_count != plan.get("action_count") or confirm_sha != plan.get("plan_sha256"):
         raise ReviewBatchError("confirmation does not match the plan")
+    batch_label = f"review-batch-{confirm_sha[:12]}"
     with mutation_lock_for_roots(house_dir, temp_dir, "review-batch"):
         conn = decision_store.connect_state_db(state_db)
         try:
-            current = build_plan(conn, temp_dir, plan)
+            current = build_plan(conn, temp_dir, plan, house_dir=house_dir)
             if (current["action_count"], current["plan_sha256"]) != (confirm_count, confirm_sha):
                 raise ReviewBatchError("the plan changed since it was approved; plan again")
             backup = decision_store.managed_cli_preflight(conn, "review-batch")
@@ -255,9 +326,10 @@ def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sh
             # stage-3 relation.
             evidence = json.dumps({
                 "actor": "user_approval", "source": "stage2_review_batch",
-                "batch_id": f"review-batch-{confirm_sha[:12]}",
+                "batch_id": batch_label,
                 "plan_sha256": confirm_sha,
             }, ensure_ascii=False, sort_keys=True)
+            merges = [step for step in current["entries"] if step["action"] == "merge"]
             decisions = []
             with decision_store.transaction(conn):
                 # The next Folderling claim binds each inbox file to this file
@@ -265,9 +337,11 @@ def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sh
                 review_actions.record_pending_batch_moves(conn, [
                     {"destination": step["destination"], "file_id": step["file_id"],
                      "raw_sha256": step["raw_sha256"][step["file_id"]],
-                     "action": step["action"], "batch_id": f"review-batch-{confirm_sha[:12]}"}
-                    for step in current["entries"] if step["action"] != "decide"
+                     "action": step["action"], "batch_id": batch_label}
+                    for step in current["entries"] if step["action"] in MOVE_ACTIONS
                 ])
+                if merges:
+                    _record_merge_opinions(conn, merges, batch_label, confirm_sha)
                 for step in current["entries"]:
                     if step["action"] != "decide":
                         continue
@@ -290,9 +364,11 @@ def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sh
                                            current["restores"])
         finally:
             conn.close()
+        adopted = [_adopt_merge(state_db, house_dir, temp_dir, index_path or FILE_INDEX, step)
+                   for step in merges]
         moved = []
         for step in current["entries"]:
-            if step["action"] == "decide":
+            if step["action"] not in MOVE_ACTIONS:
                 continue
             source, destination = Path(step["path"]), Path(step["destination"])
             ensure_directory_nofollow(destination.parent)
@@ -308,10 +384,53 @@ def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sh
         "backup": str(backup),
         "decision_ids": decisions,
         "restored": restored,
+        "merged": adopted,
         "moved": moved,
         "next": "Run Folderling once to process the review inboxes and restored files."
         if moved or restored else None,
     }
+
+
+def _record_merge_opinions(conn, merges, batch_label, plan_sha):
+    """The AI's merge_needed opinion on each base/donor pair, on the bytes it
+    read (the merge adoption requires it; the caller holds a transaction)."""
+    import policy_manifest
+    import quarantine_pipeline
+
+    batch_id = quarantine_pipeline.create_batch(
+        conn, kind="quarantine_cleanup", tool_version=TOOL_VERSION,
+        policy_version=policy_manifest.SWEEP_JUDGMENT_VERSION,
+        scope={"source": "stage2_review_batch", "review_batch": batch_label, "plan_sha256": plan_sha,
+               "review_ids": [step["review_id"] for step in merges]},
+    )
+    for step in merges:
+        for left, right in step["merge_pairs"]:
+            quarantine_pipeline.insert_assessment(
+                conn, batch_id=batch_id, subject_kind="file_pair",
+                left_file_id=left, right_file_id=right,
+                left_raw_sha256=step["raw_sha256"][left], right_raw_sha256=step["raw_sha256"][right],
+                verdict="merge_needed", reason=step["reason"],
+                policy_version=policy_manifest.SWEEP_JUDGMENT_VERSION, tool_version=TOOL_VERSION,
+            )
+
+
+def _adopt_merge(state_db, house_dir, temp_dir, index_path, step):
+    """Adopt one approved merge through the managed merge path, if it still
+    adopts exactly what was approved (the roots lock is reentrant)."""
+    import merge_candidates
+
+    plan = merge_candidates.build_plan(state_db, step["build"], step["join_review"],
+                                       temp_dir=temp_dir, house_dir=house_dir)
+    if merge_candidates.adoption_identity(plan) != step["merge_identity"] or not plan["apply_available"]:
+        raise ReviewBatchError(
+            f"review {step['review_id']}: the merge changed after approval: {plan['blocked_reasons']}"
+        )
+    result = merge_candidates.adopt(state_db, step["build"], step["join_review"], house_dir=house_dir,
+                                    temp_dir=temp_dir, index_path=index_path,
+                                    plan_sha256=plan["plan_sha256"])
+    return {"review_id": step["review_id"], "status": result["status"], "problems": result["problems"],
+            "new_file_id": result["new_file_id"], "destination": result["destination"],
+            "quarantined": result["quarantined"], "kept": result["kept"]}
 
 
 def _restore_held_files(state_db, house_dir, temp_dir, conn, backup, restores):
@@ -384,6 +503,7 @@ def build_parser():
     apply.add_argument("--plan", required=True)
     apply.add_argument("--confirm-count", required=True, type=int)
     apply.add_argument("--confirm-plan-sha256", required=True)
+    apply.add_argument("--index", default=str(FILE_INDEX), help="house index a merge adoption refreshes")
     return parser
 
 
@@ -396,13 +516,14 @@ def main(argv=None):
                 batch = _read_json(args.batch)
                 if args.items:
                     fill_read_shas(batch, _read_json(args.items))
-                _write_json(build_plan(conn, args.temp, batch), args.output)
+                _write_json(build_plan(conn, args.temp, batch, house_dir=args.house), args.output)
             finally:
                 conn.close()
         else:
             _write_json(apply_plan(
                 args.db, args.house, args.temp, _read_json(args.plan),
                 confirm_count=args.confirm_count, confirm_sha=args.confirm_plan_sha256,
+                index_path=args.index,
             ), None)
     except (ReviewBatchError, OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)

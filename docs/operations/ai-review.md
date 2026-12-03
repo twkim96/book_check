@@ -8,17 +8,19 @@
 
 | 단계 | 주기·주체 | 범위 | 결과 |
 | --- | --- | --- | --- |
-| 1. 입고 점검 | 새 도서마다, 원버튼(기계) | 신규 입력 × 서재 | raw 동일은 삭제(exact 격리 뒤 2단계 자동 영구 삭제), [판정 기준](../SPEC/duplicate-policy.md)을 통과한 본문 중복은 불완전한 판본 격리, 그 밖은 입고. 기계가 정할 수 없는 관계는 보류(입고 대기·warning·열린 검토 관계)한다. |
+| 1. 입고 점검 | 새 도서마다, 원버튼(기계) | 신규 입력 × 서재 | raw 동일은 삭제(exact 격리 뒤 2단계 자동 영구 삭제), [판정 기준](../SPEC/duplicate-policy.md)을 통과한 본문 중복은 불완전한 판본 격리, 그 밖은 입고. 기계가 정할 수 없는 관계는 보류(입고 대기·warning·열린 검토 관계)한다. 양쪽에 상대에게 없는 본문이 있는 신규 사본(합본·사본 선택 AI 검토)도 temp에 두지 않고 warning으로 보류한다. |
 | 2. 격리·보류 정리 | 사용자가 AI를 부를 때 | 처분되지 않은 격리 operation 전체와 열린 검토 관계(보류) | 기계 분류 뒤 필요한 것만 AI가 읽는다. 판정 목록을 한 번 승인받아 영구 삭제·입고(복원·채택)·관계 기록으로 처리한다. AI가 정말 판정할 수 없는 것만 사람 확인으로 넘긴다. 격리는 [격리 정리 절차](#격리-정리-절차-2단계), 보류는 [열린 검토 정리](#열린-검토-정리-2단계)를 따른다. |
-| 3. 정기 sweep | 비정기. 탐지 규칙·정책 버전이 바뀌었을 때나 긴 간격으로 | 입고된 서재 전체 | 1단계가 후보로 만들지 않은 관계(제목 독립·다른 core·과거 정책)를 찾아 중복 후보를 보류로 강등하고 2단계로 넘긴다. 현재 구현은 AI 판정 뒤 격리로 보내며, 보류 강등으로의 전환은 [TODO](../TODO.md)에 있다. |
+| 3. 정기 sweep | 비정기. 탐지 규칙·정책 버전이 바뀌었을 때나 긴 간격으로 | 입고된 서재 전체 | 1단계가 후보로 만들지 않은 관계(제목 독립·다른 core·과거 정책)를 찾아 중복 후보를 열린 검토 관계(보류)로 강등하고 2단계로 넘긴다(`sweep-hold`). 파일은 옮기지 않는다. |
 
-3단계 결과는 즉시 처분하지 않는다. 중복으로 판정된 쌍은 승인 뒤 관리형 격리로 보내 2단계와 같은 정리 절차를 거친다. 아래 절차를 자동화할 큐·근거·판정 기록 도구와 DB 관계는 [격리 정리 파이프라인 재설계](../design/quarantine-review-pipeline.md)에 있다. `queue`·`packet`·`assess`·`plan`·`apply`가 구현됐다. 판정 기록 이후 명령은 운영 DB가 schema 20으로 변환된 뒤에 쓰고, 변환 전에는 `queue`·`packet`만 쓴다. 3단계 후보 inventory(`sweep`), 쌍 packet(`pair-packet`), 판정 기록·계획·실행(`sweep-assess`·`sweep-plan`·`sweep-apply`), 합본(`merge-build`·`merge-plan`·`merge-apply`)과 2단계 증분 회수(`sweep --recall`)가 구현됐다. 내용 지도 cache가 먼저 채워져 있어야 하고, 증분 회수는 현재 탐지 정책의 전체 sweep이 한 번 끝난 뒤에 쓴다([3단계 설계](../design/stage3-sweep.md)). 외부 리뷰(GPT Pro·네온)는 반영했고 운영 사본 리허설 전이다.
+3단계는 판정·처분하지 않는다. `sweep`이 만든 후보 중 처리할 것이 남은 쌍(`needs_ai`·`auto_one_copy`·`approved_pending`·`pending_followup`)을 `sweep-hold`가 서재 파일끼리의 열린 관계(`sweep_candidate`)로 연다. 그 뒤는 [열린 검토 정리](#열린-검토-정리-2단계)와 같다. 이전 AI 판정이 있는 쌍은 그 판정을 관계 근거(`prior_verdict`)로 넘긴다. 이미 열린 관계가 있거나 sweep 뒤 바뀐 파일은 건너뛴다. 예전 3단계 실행 경로(`sweep-assess`·`sweep-plan`·`sweep-apply`)는 남아 있지만 표준 절차가 아니다. 아래 절차를 자동화할 큐·근거·판정 기록 도구와 DB 관계는 [격리 정리 파이프라인 재설계](../design/quarantine-review-pipeline.md)에 있다. `queue`·`packet`·`assess`·`plan`·`apply`가 구현됐다. 판정 기록 이후 명령은 운영 DB가 schema 20으로 변환된 뒤에 쓰고, 변환 전에는 `queue`·`packet`만 쓴다. 3단계 후보 inventory(`sweep`), 쌍 packet(`pair-packet`), 판정 기록·계획·실행(`sweep-assess`·`sweep-plan`·`sweep-apply`), 합본(`merge-build`·`merge-plan`·`merge-apply`)과 2단계 증분 회수(`sweep --recall`)가 구현됐다. 내용 지도 cache가 먼저 채워져 있어야 하고, 증분 회수는 현재 탐지 정책의 전체 sweep이 한 번 끝난 뒤에 쓴다([3단계 설계](../design/stage3-sweep.md)). 외부 리뷰(GPT Pro·네온)는 반영했고 운영 사본 리허설 전이다.
 
 ```bash
 PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py --db <snapshot.sqlite3> queue --compute --output <비공개 경로>/queue.json
 PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py --db <snapshot.sqlite3> packet --op <operation_id> --compute --output <비공개 경로>/packet.json
 PYTHONPATH=backend .venv/bin/python backend/content_map.py coverage
 PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py --db <snapshot.sqlite3> sweep --output <비공개 경로>/sweep.json
+# 3단계 보류 강등: 운영 DB에 열린 관계만 쓴다(Doctor·backup, 파일 무변경). --dry-run은 읽기 전용
+PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py sweep-hold --report <비공개 경로>/sweep.json --dry-run
 PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py --db <snapshot.sqlite3> pair-packet --left <file_id> --right <file_id> --output <비공개 경로>/pair.json
 ```
 
@@ -37,14 +39,14 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py merge-plan --bu
 PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py merge-apply --plan <merge_plan.json> --build <build.json> --review <join_review.json> --confirm-count <N> --confirm-plan-sha256 <SHA>
 ```
 
-명령별 쓰기 범위: `queue`·`packet`·`sweep`·`pair-packet`·`plan`·`sweep-plan`·`merge-plan`은 읽기 전용이다(`merge-build`는 지정한 비공개 디렉터리에 후보와 보고만 새로 쓴다)(`mode=ro`·`query_only`). 서버가 떠 있어도 DB 파일과 `-wal`을 바꾸지 않지만 긴 작업은 backup API 사본을 쓴다. `assess`·`sweep-assess`는 DB에만 쓴다(root lock, batch당 backup 1회). `apply`·`sweep-apply`·`merge-apply`는 관리형 경로를 통해 파일과 DB를 바꾼다. `--db`를 생략하면 운영 DB를 대상으로 한다. 출력에는 개인 경로·본문 발췌가 있으므로 비공개 감사 영역에만 저장한다. 분류·발췌 규칙은 [재설계의 구현 세부](../design/quarantine-review-pipeline.md#구현된-queuepacket의-세부-규칙)를 따른다.
+명령별 쓰기 범위: `queue`·`packet`·`sweep`·`pair-packet`·`plan`·`sweep-plan`·`merge-plan`은 읽기 전용이다(`merge-build`는 지정한 비공개 디렉터리에 후보와 보고만 새로 쓴다)(`mode=ro`·`query_only`). 서버가 떠 있어도 DB 파일과 `-wal`을 바꾸지 않지만 긴 작업은 backup API 사본을 쓴다. `assess`·`sweep-assess`·`sweep-hold`는 DB에만 쓴다(root lock, 실행당 backup 1회). `apply`·`sweep-apply`·`merge-apply`는 관리형 경로를 통해 파일과 DB를 바꾼다. `--db`를 생략하면 운영 DB를 대상으로 한다. 출력에는 개인 경로·본문 발췌가 있으므로 비공개 감사 영역에만 저장한다. 분류·발췌 규칙은 [재설계의 구현 세부](../design/quarantine-review-pipeline.md#구현된-queuepacket의-세부-규칙)를 따른다.
 
 ## 격리 정리 절차 (2단계)
 
 1. **사전 확인.** 진행 중 입고, Doctor, 미완료 operation/group, 승인·활성 actual run이 모두 없어야 한다. 문제가 있으면 정리를 시작하지 않고 상태부터 보고한다.
 2. **대상 고정.** committed `user_quarantine`·`exact_quarantine`·`human_quarantine` 중 처분되지 않은 것이 대상이다. schema 20에서는 `quarantine_items`의 상태가 `purged`·`restored`가 아닌 것이다. 각 대상의 operation ID, 격리 경로와 현재 identity·SHA, keep과 현재 활성 keep까지의 계보를 inventory로 고정한다(`queue`의 `inventory_sha256`). 운영 DB 전체 사본은 장시간 기계 비교가 필요할 때만 만든다.
 3. **읽기 전 분류.** 파일 본문을 AI가 읽기 전에 기록만으로 나눈다(`queue`의 `auto_clear`·`needs_ai`·`blocked`와 `reasons`).
-   - 3단계로 넘김: `user_approved_discard` 폴더의 격리. 사용자가 이미 폐기를 승인했으므로 2단계에서 AI가 읽지 않지만 영구 삭제도 하지 않는다(`plan`의 `sweep_deferred`). 3단계 sweep에서 AI가 읽고 판정한 뒤 영구 삭제한다. 3단계가 보류 강등으로 바뀌면 이 항목은 2단계 AI 판정으로 옮긴다([TODO](../TODO.md)). 2026-12-03 기준 22건이며 모두 schema 20 이전 backfill이다. 그 뒤 검토 처리함 `delete`로 들어온 격리는 사람 결정으로 바로 영구 삭제 대상이다.
+   - AI 판정 뒤 영구 삭제: schema 20 이전 `user_approved_discard` 폴더 격리(backfill, 2026-12-03 기준 22건). `queue`는 `needs_ai`(`approved_folder_backfill`)로 나열하고, `plan`은 AI 판정이 기록될 때까지 영구 삭제하지 않고 `awaiting_ai`로 따로 보인다(2026-12-04 변경, 이전에는 3단계로 미뤘다). 그 뒤 검토 처리함 `delete`로 들어온 격리는 사람 결정으로 바로 영구 삭제 대상이다.
    - 바로 정리 가능: exact이고 현재 keep이 활성이며 양쪽 raw SHA가 다시 같다. 또는 본문 격리이고 양방향 근거와 현행 사본 선택 결과가 `policy_default`·`prefer_copy`이며 keep 활성, 보호·대표·판본·사람 관계와 충돌이 없다. 이전 사본 선택 정책으로만 확보한 기계 근거는 `--compute`로 현재 양쪽 파일을 재검증하거나 AI가 확인한다.
    - AI 확인: copy_selection `ai_review`·`ai_review_merge`, 근거가 단방향뿐이거나 없음(과거 정책 격리), keep이 교체돼 계보가 1단계 이상, 보호·대표·판본·사람 관계와 연결, 이전 AI 판정이 없거나 SHA가 바뀜.
    - 보류: 파일 누락, identity 변경, 계보 단절, 읽기 실패. 이유를 남기고 처분하지 않는다.
@@ -78,10 +80,11 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py merge-apply --p
    - `decide`: 관계를 닫는다(`verdict`: `distinct_work`·`same_work_distinct_variant`·`same_content`, 선택 `variant_kind`). 결정 대상에 입고 대기(queue) 파일이 있으면 같은 승인 안에서 그 파일을 보류 전 위치로 되돌린다(관리형 queue 복원, 새 actual run). 결정이 그 파일을 관리 대표로 만들고 auditor는 서재·temp만 읽기 때문이다. 다음 원버튼이 이 파일을 입고하거나, 아직 결정되지 않은 다른 관계로 다시 보류한다. 같은 내용(`same_content`) 판정은 입고 대기 파일에 쓰지 않고 `discard`를 쓴다. 서재끼리 둘 다 유지도 이것으로 닫는다(파일을 옮기지 않아 동기화 폴더가 흔들리지 않는다).
    - `discard`: 버릴 파일(`file_id`)을 `txt_temp/review_actions/delete/`로 옮긴다. 보호·대표 파일은 거부한다.
    - `accept`: 입고 대기·warning 파일(`file_id`)을 `txt_temp/review_actions/house/`로 옮긴다. 새 파일이 더 나으면 `accept`와 기존 파일의 `discard`를 함께 쓴다.
-   - 계획은 같은 배치에서 결정을 기록하는 파일을 옮기는 것(결정이 파일을 관리·보호·대표로 만들어 처리함이 이동을 거부한다)과 한 관계의 두 파일을 모두 버리는 것을 거부한다. 입고 대기 파일을 둘 다 유지하며 입고하려면 `decide`만 쓴다(위 복원이 따라온다).
+   - `merge`: 두 TXT 파일이 서로 빠진 가치 있는 구간을 가지면(합본 필요) 합본을 채택한다. 먼저 관계의 두 파일만으로 manifest를 쓰고 `quarantine_review.py merge-build --manifest <m.json> --output-dir <비공개 0700> --house <house>`로 후보를 만든 뒤, 삽입 경계를 읽어 `merge_join_review`를 쓴다(형식은 [3단계 설계 5장](../design/stage3-sweep.md#5-합본-절차-merge)). 배치 항목은 `build`(build 보고 경로)·`join_review`(검토 경로)·`reason`이다. 기준본·채울 쪽은 서재·입고 대기(warning) 어느 쪽이든 된다. 서재 기준본이면 합본은 그 옆에, 입고 대기 기준본이면 입고 위치(서재 초성 폴더)에 `… [복구합본].txt`로 들어간다. 계획은 합본이 채택할 내용(후보 SHA·목적지·격리할 원본·남길 원본과 이유)을 고정한다. 승인한 apply가 AI의 `merge_needed` 판정을 기록하고, 다시 계산한 합본 계획이 승인 내용과 같을 때만 관리형 합본 채택(합본 입고, 포함이 증명된 원본 격리)을 실행한다. 관계의 두 파일 중 하나도 격리하지 못하는 합본(둘 다 대표·관리 판본 등)은 계획이 거부한다. 중단된 채택은 `merge-plan`·`merge-apply`로 재개한다.
+   - 계획은 같은 배치에서 결정을 기록하는 파일을 옮기는 것(결정이 파일을 관리·보호·대표로 만들어 처리함이 이동을 거부한다), 한 관계의 두 파일을 모두 버리는 것, 합본하는 파일을 다른 항목에서 결정·이동·복원하는 것을 거부한다. 입고 대기 파일을 둘 다 유지하며 입고하려면 `decide`만 쓴다(위 복원이 따라온다).
    - AI가 판정할 수 없는 관계는 배치에 넣지 않고 `review_routing.record_ai_review_assessment`로 `human` 평가를 남긴다.
 5. **계획과 승인.** `review_batch.py plan`은 읽기 전용이다. 현재 fingerprint와 실제 바이트가 판정한 SHA와 같은지, 처리함 목적지가 비었는지 확인하고 수량·계획 SHA를 낸다. 사용자에게 목록을 보이고 한 번 승인받는다.
-6. **실행.** `review_batch.py apply`는 root lock 아래 같은 계획을 다시 계산해 수량·SHA가 같을 때만 Doctor·DB backup 뒤 결정을 기록하고 파일을 처리함으로 옮긴다(inode를 유지하는 이름 변경). 관계 결정은 승인된 AI 판정(`actor=user_approval`)으로 기록되어 사람 결정처럼 고정되지 않고, 3단계 스윕이 다시 판정할 수 있다. 파일을 격리·입고·삭제하지는 않는다. 다음 Folderling 실행이 [실제 파일 처리함](review.md#실제-파일-처리함) 경로로 처리한다. apply는 옮길 파일의 file ID와 승인 SHA를 DB에 남기고, 다음 Folderling의 처리함 인수는 그 파일과 SHA에만 묶는다. 승인 뒤 바뀐 파일이나 다른 파일이면 아무것도 등록하지 않고 멈춘다. 처리함 `delete`의 격리는 사람 결정으로 분류되어 다음 격리 정리의 영구 삭제 대상이 된다. 영구 삭제 자체는 그 격리 정리 계획의 수량·계획 SHA 승인으로 실행한다(배치 승인은 처리함 이동까지다).
+6. **실행.** `review_batch.py apply`는 root lock 아래 같은 계획을 다시 계산해 수량·SHA가 같을 때만 Doctor·DB backup 뒤 결정을 기록하고, 결정된 입고 대기 파일을 되돌리고, 합본을 채택하고, 파일을 처리함으로 옮긴다(이 순서, 이동은 inode를 유지하는 이름 변경). 관계 결정은 승인된 AI 판정(`actor=user_approval`)으로 기록되어 사람 결정처럼 고정되지 않고, 3단계 스윕이 다시 후보로 올릴 수 있다. 합본 채택 외에는 파일을 격리·입고·삭제하지 않는다. 다음 Folderling 실행이 [실제 파일 처리함](review.md#실제-파일-처리함) 경로로 처리한다. apply는 옮길 파일의 file ID와 승인 SHA를 DB에 남기고, 다음 Folderling의 처리함 인수는 그 파일과 SHA에만 묶는다. 승인 뒤 바뀐 파일이나 다른 파일이면 아무것도 등록하지 않고 멈춘다. 처리함 `delete`의 격리는 사람 결정으로 분류되어 다음 격리 정리의 영구 삭제 대상이 된다. 영구 삭제 자체는 그 격리 정리 계획의 수량·계획 SHA 승인으로 실행한다(배치 승인은 처리함 이동까지다).
 
 ```bash
 PYTHONPATH=backend .venv/bin/python backend/review_evidence.py gather --output <비공개 경로>/items.json
@@ -156,6 +159,8 @@ PYTHONPATH=backend .venv/bin/python backend/review_batch.py apply --plan <비공
 
 ## 3단계 판정 실행 절차 (단독 실행용, 2026-12-03)
 
+> 2026-12-04부터 표준 3단계는 `sweep` → `sweep-hold`(보류 강등)이고, 판정과 처분은 [열린 검토 정리](#열린-검토-정리-2단계)에서 한다([운영 주기](#운영-주기)). 이 절은 예전 경로(`sweep-assess`·`sweep-plan`·`sweep-apply`)를 다시 써야 할 때만 따른다. 분권 후보(`volume_cases`)는 아직 이 경로로만 처리한다.
+
 강화 3단계의 AI 판정을 한 모델이 혼자 진행할 때의 순서다. 판정 기준은 위 [판정 지침](#판정-지침-가치-있는-내용과-버려도-되는-차이-2026-12-01)과 [경계 사례](#경계-사례-2026-12-01-네온-리뷰-보완), 입력 형식의 원본은 [3단계 설계 4~5장](../design/stage3-sweep.md#4-판정-기록과-실행-assessplanapply의-file_pair-확장)이다.
 
 **권한 경계.** 이 절차가 바꾸는 것은 상태 DB의 판정 기록(`sweep-assess`, 자동 backup)뿐이다. `sweep-plan`까지 진행하고 멈춰 사용자에게 수량과 계획 SHA를 보고한다. `sweep-apply`·`merge-apply`·2단계 `apply`는 사용자가 대화에서 그 계획을 승인한 뒤에만 실행한다. DB를 직접 고치거나 파일을 옮기고 지우지 않는다. 명령이 거부하면 메시지대로 입력을 고치고, 우회하지 않는다. 도서 제목·경로·본문은 공개 문서와 Git에 넣지 않는다.
@@ -168,7 +173,7 @@ Q="PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py --db .dedup_
 
 1. **목록.** `$Q sweep --cache .dedup_state/content_maps.sqlite3 --house <house> --output <비공개>/sweep-<n>.json` (약 2분, 읽기 전용). 판정할 것:
    - `pairs` 중 `category`가 `needs_ai`인 쌍(`reasons`가 읽을 초점). 같은 `component`의 쌍은 한 batch에 함께 넣는다(keep 사슬이 batch 안에서 수렴한다).
-   - `quarantine_ops`: 2단계가 3단계로 미룬 격리.
+   - `quarantine_ops`: AI 판정이 없는 schema 20 이전 폴더 승인 격리(2단계 `assess`도 같은 항목을 판정한다. 먼저 기록된 판정을 쓴다).
    - `volume_cases` 중 `classification`이 `review_required`인 분권 후보.
    - `approved_pending`(이전 판정 대기)·`pending_followup`·`format_preserved`·`no_relation`은 판정하지 않는다.
 2. **읽기.**

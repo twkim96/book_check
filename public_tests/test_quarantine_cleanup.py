@@ -381,8 +381,8 @@ def _folder_quarantine(state_db, ids, paths, house, temp, tmp_path, name):
     return op
 
 
-def test_user_approved_discard_folder_waits_for_the_stage_3_sweep(tmp_path):
-    """Pre-patch folder approvals (backfilled) are read by the stage-3 sweep."""
+def test_user_approved_discard_folder_waits_for_a_stage_2_ai_verdict(tmp_path):
+    """Pre-patch folder approvals (backfilled) are read by the stage-2 AI."""
     import migrate_quarantine_pipeline
     from test_quarantine_pipeline_migration import _downgrade_to_schema_19
 
@@ -394,35 +394,17 @@ def test_user_approved_discard_folder_waits_for_the_stage_3_sweep(tmp_path):
 
     result = _assess(tmp_path, state_db, house, temp, {})
     plan, _ = _plan(tmp_path, state_db, house, result["batch_id"], include_cleared=True)
-    assert folder_op in [e["operation_id"] for e in plan["sweep_deferred"]]
+    assert folder_op in [e["operation_id"] for e in plan["awaiting_ai"]]
     assert folder_op not in [e["operation_id"] for e in plan["purge"]]
 
-    # Stage 2 neither lists it for an AI read nor accepts a verdict on it.
+    # Stage 2 lists it for an AI read; its verdict makes it purgeable.
     items = {i["operation_id"]: i for i in quarantine_review.queue_report(state_db)["items"]}
-    assert items[folder_op]["category"] == "sweep_deferred"
-    with pytest.raises(quarantine_review.QuarantineReviewError, match="stage-3 sweep"):
-        _assess(tmp_path, state_db, house, temp, {folder_op: "one_copy_ok"})
-
-    # Once a stage-3 sweep opinion is recorded for the same bytes, it is purgeable.
-    import quarantine_pipeline
-    inv = {r["operation_id"]: r for r in quarantine_review.queue_report(state_db)["inventory"]}[folder_op]
-    conn = decision_store.connect_state_db(state_db)
-    try:
-        with decision_store.transaction(conn):
-            sweep = quarantine_pipeline.create_batch(
-                conn, kind="periodic_sweep", tool_version="test", policy_version=quarantine_review.POLICY_VERSION)
-            opinion = quarantine_pipeline.insert_assessment(
-                conn, batch_id=sweep, subject_kind="quarantine_op", operation_id=folder_op,
-                left_file_id=inv["discard_file_id"], right_file_id=inv["current_keep_file_id"],
-                left_raw_sha256=inv["discard_raw_sha256"], right_raw_sha256=inv["current_keep_raw_sha256"],
-                verdict="one_copy_ok", reason="sweep read", policy_version=quarantine_review.POLICY_VERSION,
-                tool_version="test")
-            quarantine_pipeline.transition_item(conn, folder_op, "cleared", reason="ai:one_copy_ok",
-                                                actor="ai_assessment", batch_id=sweep, assessment_id=opinion)
-    finally:
-        conn.close()
-    plan, _ = _plan(tmp_path, state_db, house, result["batch_id"], name="plan2.json", include_cleared=True)
+    assert items[folder_op]["category"] == "needs_ai"
+    assert "approved_folder_backfill" in items[folder_op]["reasons"]
+    judged = _assess(tmp_path, state_db, house, temp, {folder_op: "one_copy_ok"})
+    plan, _ = _plan(tmp_path, state_db, house, judged["batch_id"], name="plan2.json", include_cleared=True)
     assert folder_op in [e["operation_id"] for e in plan["purge"]]
+    assert folder_op not in [e["operation_id"] for e in plan["awaiting_ai"]]
 
 
 def test_post_patch_human_discard_is_purged_without_ai_and_never_overridden(tmp_path):

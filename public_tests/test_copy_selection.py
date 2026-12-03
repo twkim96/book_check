@@ -155,6 +155,18 @@ def test_actual_intake_keeps_shorter_complete_and_records_lineage(tmp_path):
         assert decision_store.doctor_issues(c) == []
 
 
+def _held_for_stage2(db, temp, incoming):
+    """The incoming copy waits in the warning queue (stage 2), not in temp."""
+    held = temp / "trash_bin" / "warning" / incoming.name
+    assert not incoming.exists() and held.is_file()
+    with decision_store.connect_state_db_readonly(db) as c:
+        assert [r[0] for r in c.execute(
+            "SELECT action FROM operations WHERE state='committed' AND action != 'house_ingest'")] == ["warning_move"]
+        assert c.execute("SELECT source FROM files WHERE canonical_path=?", (str(held),)).fetchone()[0] == "queue"
+        assert c.execute("SELECT state FROM review_items").fetchone()[0] in ("pending", "deferred")
+        assert decision_store.doctor_issues(c) == []
+
+
 def test_actual_intake_preserves_both_for_source_span_review(tmp_path):
     older = _lines(); newer = older[:2000] + older[2060:] + _lines(7000, 7200)
     house, temp, db, index, reference = _prepare_managed_reference(
@@ -162,9 +174,8 @@ def test_actual_intake_preserves_both_for_source_span_review(tmp_path):
     incoming = temp/'누락복구 1-100 完 [배포].txt'; incoming.write_text('\n'.join(newer))
     summary = _run(house, temp, db, index)
     assert summary['ordered_body_quarantine_count'] == 0
-    assert reference.exists() and incoming.exists()
-    with decision_store.connect_state_db_readonly(db) as c:
-        assert not c.execute("SELECT 1 FROM operations WHERE action IN ('user_quarantine','house_review_move')").fetchone()
+    assert reference.exists()
+    _held_for_stage2(db, temp, incoming)
 
 
 def test_title_independent_sketch_recovers_only_review_candidate(tmp_path):
@@ -353,7 +364,8 @@ def test_material_middle_passage_is_preserved_during_intake(tmp_path, case):
     summary = _run(house, temp, db, index)
 
     assert summary["ordered_body_quarantine_count"] == 0
-    assert reference.is_file() and incoming.is_file()
+    assert reference.is_file()
+    _held_for_stage2(db, temp, incoming)
     with decision_store.connect_state_db_readonly(db) as conn:
         [review] = conn.execute("SELECT evidence_json FROM review_items").fetchall()
         selection = json.loads(review[0])["copy_selection"]
@@ -362,7 +374,7 @@ def test_material_middle_passage_is_preserved_during_intake(tmp_path, case):
                    for gap in selection["gaps"])
 
 
-def test_folderling_keeps_copy_merge_review_in_temp(tmp_path):
+def test_folderling_holds_a_copy_merge_review_in_warning_for_stage_2(tmp_path):
     from folderling import process_items
 
     older = _lines()
@@ -380,7 +392,8 @@ def test_folderling_keeps_copy_merge_review_in_temp(tmp_path):
         assert review["state"] == "pending"
         assert json.loads(review["evidence_json"])["copy_selection"]["action"] == "ai_review_merge"
         assert not conn.execute("SELECT 1 FROM operations WHERE action='house_ingest'").fetchone()
-    assert reference.is_file() and incoming.is_file()
+    assert reference.is_file()
+    _held_for_stage2(db, temp, incoming)
 
 
 def test_folderling_keeps_normalized_multi_representative_conflict_in_temp(tmp_path):

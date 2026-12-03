@@ -3063,6 +3063,72 @@ def _managed_auditor_queue_records(
         warning_dir = os.path.join(temp_dir, "trash_bin", "warning")
         superseded_dir = os.path.join(temp_dir, "trash_bin", "superseded_versions")
         ordered_dir = os.path.join(temp_dir, "trash_bin", "ordered_body_duplicates")
+        # A new temp copy whose pair with a house copy needs an AI copy or
+        # merge review (each side holds material the other lacks) is held in
+        # the warning queue for stage 2.  Left in temp it would wait forever:
+        # intake skips it and stage 2 reads only held relations.  The house
+        # copy stays in place.
+        held_for_copy_review = set()
+        for relation in sorted(
+            auditor_relations,
+            key=lambda item: (item["left"].get("path", ""), item["right"].get("path", "")),
+        ):
+            classification = relation["classification"]
+            if not _copy_review_requested(relation.get("evidence")):
+                continue
+            if classification not in HUMAN_REVIEW_CLASSES or classification in AUDITOR_STRONG_CLASSES:
+                continue
+            left, right = relation["left"], relation["right"]
+            if {left.get("source"), right.get("source")} != {"house", "temp"}:
+                continue
+            temp_entry = left if left.get("source") == "temp" else right
+            house_entry = right if temp_entry is left else left
+            if temp_entry["path"] in held_for_copy_review or not temp_entry.get("mutation_eligible", True):
+                continue
+            if not temp_entry.get("file_id") or not house_entry.get("file_id"):
+                continue
+            if not decision_store.coordinates_compatible(
+                decision_store.coordinate_fields_from_name(temp_entry["name"]),
+                decision_store.coordinate_fields_from_name(house_entry["name"]),
+            ):
+                continue
+            review_id = _review_id_for_pair(conn, temp_entry["file_id"], house_entry["file_id"])
+            if review_id is None or conn.execute(
+                "SELECT classification FROM review_items WHERE review_id = ?", (review_id,)
+            ).fetchone()[0] != classification:
+                continue
+            if _human_veto(conn, temp_entry["file_id"], house_entry["file_id"]):
+                continue
+            record = {
+                "dry_run": dry_run,
+                "core_title": house_entry.get("core_title") or temp_entry.get("core_title"),
+                "keep": house_entry,
+                "entry": temp_entry,
+                "dest_path": None,
+                "size": temp_entry["size"],
+                "distinct_authors": _authors_conflict(house_entry, temp_entry),
+                "status": "warning",
+                "classification": classification,
+                "review_id": review_id,
+                "final_quarantine": False,
+                "copy_review_hold": True,
+            }
+            if not dry_run:
+                result = queue_candidate(
+                    conn,
+                    candidate_file_id=temp_entry["file_id"],
+                    reference_file_id=house_entry["file_id"],
+                    classification=classification,
+                    queue_dir=warning_dir,
+                    run_id=actual_run_id,
+                    review_id=review_id,
+                    allow_unassigned_reference=True,
+                )
+                record["dest_path"] = result["dest_path"]
+                record["operation_id"] = result["operation_id"]
+            records.append(record)
+            held_for_copy_review.add(temp_entry["path"])
+            queued_paths.add(temp_entry["path"])
         for group in auditor_groups:
             reference = group["keep"]
             classification = group.get("classification", "text_equivalent")

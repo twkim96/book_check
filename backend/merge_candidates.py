@@ -106,13 +106,15 @@ def _source(conn, file_id, raw_sha256, *, allow_held=False):
     """(row, text, encoding, held_operation_id) for one original.
 
     An original is an active house TXT, or (``allow_held``) a quarantined
-    copy that stage 2 held for a merge.
+    copy that stage 2 held for a merge or a file held in the review queue
+    (warning) whose relation stage 2 is merging.
     """
     row = _file_row(conn, file_id)
     if row is None:
         raise QuarantineReviewError(f"{file_id}: unknown file")
     held = None
-    if not (row["active"] and row["source"] == "house"):
+    queued = allow_held and row["active"] and row["source"] == "queue"
+    if not (row["active"] and row["source"] == "house") and not queued:
         held = _held_operation(conn, file_id) if allow_held else None
         if held is None:
             raise QuarantineReviewError(f"{file_id}: not an active house file")
@@ -300,7 +302,7 @@ def _compose(conn, manifest, *, allow_held=False):
     """Candidate and the sources it was made from; raises on any manifest error."""
     _validate_manifest(manifest)
     base_row, base_text, base_encoding, base_held = _source(
-        conn, manifest["base"]["file_id"], manifest["base"]["raw_sha256"])
+        conn, manifest["base"]["file_id"], manifest["base"]["raw_sha256"], allow_held=allow_held)
     sources = {base_row["file_id"]: (base_row, base_text, base_encoding, base_held)}
     for entry in manifest["insertions"]:
         donor = entry["donor"]
@@ -383,12 +385,21 @@ def _write_new(path, data: bytes):
         os.fsync(stream.fileno())
 
 
-def _destination(base_path):
-    base_path = Path(base_path)
-    return base_path.with_name(base_path.stem + " [복구합본].txt")
+def _destination(base_row, house_dir=None):
+    """Beside a house base; for a held base, where intake would place it."""
+    base_path = Path(base_row["canonical_path"])
+    name = base_path.stem + " [복구합본].txt"
+    if base_row["source"] == "house" and base_row["active"]:
+        return base_path.with_name(name)
+    if house_dir is None:
+        raise QuarantineReviewError("a merge whose base is not in the house needs --house")
+    from normalizer import get_chosung, normalize_filename, strip_trash_suffix
+
+    clean = normalize_filename(strip_trash_suffix(name))
+    return Path(house_dir).resolve() / get_chosung(clean[0]) / clean
 
 
-def build(state_db, manifest_path, output_dir):
+def build(state_db, manifest_path, output_dir, *, house_dir=None):
     """Make and verify a candidate; writes two new files into a private directory."""
     manifest = _load(manifest_path)
     output_dir = Path(output_dir)
@@ -408,7 +419,7 @@ def build(state_db, manifest_path, output_dir):
     report = {
         "kind": "merge_build", "tool_version": TOOL_VERSION,
         "manifest": manifest, "manifest_sha256": _canonical(manifest),
-        "destination": str(_destination(base_row["canonical_path"])),
+        "destination": str(_destination(base_row, house_dir)),
         # Provenance of the decoded text each offset refers to.
         "sources": {file_id: {"raw_sha256": manifest["base"]["raw_sha256"] if file_id == base_row["file_id"]
                               else next(e["donor"]["raw_sha256"] for e in manifest["insertions"]
@@ -487,7 +498,7 @@ def _merged_into(conn, file_id, merged_file_id):
     return held[0] if held else None
 
 
-def build_plan(state_db, build_path, review_path, *, temp_dir):
+def build_plan(state_db, build_path, review_path, *, temp_dir, house_dir=None):
     """Read-only adoption list for one verified candidate.
 
     Containment of every original is recomputed here from the current bytes
@@ -525,7 +536,7 @@ def build_plan(state_db, build_path, review_path, *, temp_dir):
                 rows[fid] = row
                 if held_op:
                     held[fid] = held_op
-            if str(_destination(rows[manifest["base"]["file_id"]]["canonical_path"])) != str(destination):
+            if str(_destination(rows[manifest["base"]["file_id"]], house_dir)) != str(destination):
                 problems.append("destination_changed")
             if destination.exists() or destination.is_symlink() or conn.execute(
                     "SELECT 1 FROM files WHERE canonical_path = ?", (str(destination),)).fetchone():
@@ -538,7 +549,7 @@ def build_plan(state_db, build_path, review_path, *, temp_dir):
                     done.append({"file_id": file_id, "operation_id": merged})
                     continue
                 row = _file_row(conn, file_id)
-                if row and row["active"] and row["source"] == "house":
+                if row and row["active"] and row["source"] in ("house", "queue"):
                     rows[file_id] = row
                 elif row and _held_operation(conn, file_id):
                     rows[file_id] = row
@@ -613,6 +624,21 @@ def build_plan(state_db, build_path, review_path, *, temp_dir):
     return plan
 
 
+# Blocks that a newly recorded merge_needed opinion on the same bytes lifts.
+VERDICT_PROBLEMS = ("latest_verdict_not_merge_needed:", "merge_verdict_on_other_bytes:",
+                    "merge_verdict_from_old_policy:")
+
+
+def adoption_identity(plan):
+    """What a merge plan adopts, without the opinions that authorize it.
+
+    A stage-2 review batch approves this identity before it records the
+    merge_needed opinions; the adoption then re-plans and must match it.
+    """
+    return _canonical({k: plan[k] for k in (
+        "manifest_sha256", "candidate_sha256", "destination", "adopted_file_id", "done", "quarantine", "kept")})
+
+
 def apply(state_db, plan_path, build_path, review_path, *, house_dir, temp_dir, index_path,
           confirm_count, confirm_plan_sha256):
     """Adopt a confirmed merge: ingest the candidate, quarantine covered originals.
@@ -622,20 +648,26 @@ def apply(state_db, plan_path, build_path, review_path, *, house_dir, temp_dir, 
     fails (house copy rebuilt from the manifest, Doctor, index); a failure
     mid-way leaves a state the next ``merge-plan`` resumes.
     """
-    import dedup_mutations
-    from library_management import _backup_path, _prepare_current_fingerprint
-    from library_review import _refresh_review_index
-
     submitted = _load(plan_path)
     if submitted.get("kind") != "merge_plan":
         raise QuarantineReviewError("plan kind must be 'merge_plan'")
     if confirm_count != submitted["action_count"] or confirm_plan_sha256 != submitted["plan_sha256"]:
         raise QuarantineReviewError("confirmation count or plan SHA does not match the plan")
+    return adopt(state_db, build_path, review_path, house_dir=house_dir, temp_dir=temp_dir,
+                 index_path=index_path, plan_sha256=confirm_plan_sha256)
+
+
+def adopt(state_db, build_path, review_path, *, house_dir, temp_dir, index_path, plan_sha256):
+    """Adopt the merge whose current plan has ``plan_sha256`` (see ``apply``)."""
+    import dedup_mutations
+    from library_management import _backup_path, _prepare_current_fingerprint
+    from library_review import _refresh_review_index
+
     report = _load(build_path)
     encodings = {fid: info["encoding"] for fid, info in report["sources"].items()}
     with mutation_lock_for_roots(house_dir, temp_dir, "merge-adoption"):
-        plan = build_plan(state_db, build_path, review_path, temp_dir=temp_dir)
-        if plan["plan_sha256"] != submitted["plan_sha256"] or not plan["apply_available"]:
+        plan = build_plan(state_db, build_path, review_path, temp_dir=temp_dir, house_dir=house_dir)
+        if plan["plan_sha256"] != plan_sha256 or not plan["apply_available"]:
             raise QuarantineReviewError("merge plan changed or is blocked; build a new plan")
         conn = decision_store.connect_state_db(state_db)
         try:

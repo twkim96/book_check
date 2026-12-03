@@ -36,7 +36,7 @@ RESTORE_VERDICTS = {
 }
 _TERMINAL = {"purged", "restored"}
 # Items cleared only because they sit in trash_bin/user_approved_discard.
-SWEEP_DEFERRED_REASON = "user_approved_discard_folder"
+APPROVED_FOLDER_REASON = "user_approved_discard_folder"
 _SHA_KEYS = ("discard_raw_sha256", "keep_raw_sha256")
 
 
@@ -84,8 +84,6 @@ def _validate_assessment(entry, item):
         raise QuarantineReviewError(f"{op_id}: not an undisposed quarantine operation")
     if item["category"] == "blocked":
         raise QuarantineReviewError(f"{op_id}: blocked ({', '.join(item['reasons'])})")
-    if item["category"] == "sweep_deferred":
-        raise QuarantineReviewError(f"{op_id}: deferred to the stage-3 sweep (decision 5)")
     if item["category"] == "human_decided" or {"human_relation_conflict", "human_relation_linked"} & set(item["reasons"]):
         raise QuarantineReviewError(f"{op_id}: a post-patch human decision takes precedence (decision 6)")
     if not item["inventory"]["current_keep_file_id"]:
@@ -423,7 +421,7 @@ def build_plan(state_db, batch_id, *, house_dir, include_cleared=False):
 
     plan = {"kind": "quarantine_cleanup_plan", "batch_id": batch_id, "include_cleared": bool(include_cleared),
             "resume_replace": [], "purge": [], "revalidate_purge": [], "restore": [], "replace": [], "hold": [], "human": [],
-            "blocked": [], "sweep_deferred": [], "human_decided": [], "policy_version": POLICY_VERSION}
+            "blocked": [], "awaiting_ai": [], "human_decided": [], "policy_version": POLICY_VERSION}
     for resume in resumes:
         _plan_resume(plan, resume, resume_files, resume_human)
     for item in sorted(items, key=lambda i: i["operation_id"]):
@@ -445,11 +443,13 @@ def build_plan(state_db, batch_id, *, house_dir, include_cleared=False):
             blockers.append("assessment_stale")
         if state == "cleared":
             reason = str(row["state_reason"] or "")
-            if assessment is None and reason.endswith(SWEEP_DEFERRED_REASON):
+            if assessment is None and reason.endswith(APPROVED_FOLDER_REASON):
+                # A pre-patch folder approval is purged only after the AI
+                # read it (decision 5): it waits for a stage-2 verdict.
                 if blockers:
                     _block(plan, base, state, blockers)
                 else:
-                    plan["sweep_deferred"].append({**base, "basis": reason})
+                    plan["awaiting_ai"].append({**base, "basis": reason})
                 continue
             if assessment is None and reason == "queue:auto_clear" and item["category"] != "auto_clear":
                 # The machine proof that cleared it no longer holds.
@@ -518,7 +518,7 @@ def build_plan(state_db, batch_id, *, house_dir, include_cleared=False):
     plan["purge_bytes"] = sum(entry["size"] or 0 for entry in plan["purge"])
     plan["counts"] = {key: len(plan[key]) for key in (
         "resume_replace", "purge", "revalidate_purge", "restore", "replace", "hold", "human", "blocked",
-        "sweep_deferred", "human_decided")}
+        "awaiting_ai", "human_decided")}
     plan["plan_sha256"] = _actionable_sha(plan)
     plan["confirm"] = (
         f"--confirm-count {plan['action_count']} --confirm-plan-sha256 {plan['plan_sha256']}"
@@ -836,6 +836,6 @@ def _batch_summary(state_db, batch_id, plan, done, error):
         "ai_read_chars": sum(_read_chars(json.loads(a["read_ranges_json"] or "[]")) for a in assessments),
         "false_positive_count": false_positive,
         "hold_count": len(plan["hold"]), "human_count": len(plan["human"]),
-        "blocked_count": len(plan["blocked"]), "sweep_deferred_count": len(plan.get("sweep_deferred", ())),
+        "blocked_count": len(plan["blocked"]), "awaiting_ai_count": len(plan.get("awaiting_ai", ())),
         "scope": json.loads(batch["scope_json"]) if batch else None,
     }

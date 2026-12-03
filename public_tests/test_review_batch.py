@@ -83,7 +83,7 @@ def _plan(db, temp, batch):
 def test_approved_batch_decides_and_fills_the_review_inbox(tmp_path):
     db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
     plan = _plan(db, temp, _batch(db, ids, held_review, house_review))
-    assert plan["counts"] == {"decide": 1, "discard": 1, "accept": 0}
+    assert plan["counts"] == {"decide": 1, "discard": 1, "accept": 0, "merge": 0}
     held_path = temp / "가상 작품 1-100.txt"
     inode = os.stat(held_path).st_ino
 
@@ -329,3 +329,142 @@ def test_evidence_gather_and_coverage_feed_a_plan(tmp_path):
     public = tmp_path / "public"
     public.mkdir(mode=0o755)
     assert review_evidence.main(["--db", str(db), "gather", "--output", str(public / "items.json")]) == 2
+
+
+def _scene(seed, lines):
+    return "".join(f"{seed} 장면 {n}번째 문장이 이어진다. 고유 값 {n * 7919 % 10007}.\n" for n in range(lines))
+
+
+@pytest.mark.parametrize("base_side", ["house", "held"])
+def test_a_merge_step_adopts_the_merge_of_a_held_copy_in_the_same_approval(tmp_path, base_side):
+    import merge_candidates
+    import dedup_mutations
+    from mutation_io import mutation_lock_for_roots
+
+    house, temp = tmp_path / "house", tmp_path / "temp"
+    (house / "ㄱ").mkdir(parents=True)
+    temp.mkdir()
+    db = tmp_path / ".state" / "state.sqlite3"
+    p1, p2, p3, p4 = (_scene(name, 300) for name in ("시작", "중반", "누락", "결말"))
+    texts = {"house": p1 + p2 + p4, "held": p1 + p3 + p4}      # each lacks a passage
+    paths = {"house": house / "ㄱ" / "가상 작품 1-100.txt", "held": temp / "가상 작품 1-100 다른본.txt"}
+    conn = decision_store.initialize_state_db(db)
+    ids = {}
+    for key, source in (("house", "house"), ("held", "temp")):
+        paths[key].write_text(texts[key], encoding="utf-8")
+        with decision_store.transaction(conn):
+            row = decision_store.reconcile_file_metadata(conn, paths[key], source=source)
+        _ensure_intake_fingerprint(conn, _file_state(conn, row["file_id"]))
+        ids[key] = row["file_id"]
+    review = decision_store.add_review_item(conn, candidate_file_id=ids["held"], reference_file_id=ids["house"],
+                                            classification="ordered_body_review")
+    conn.close()
+    with mutation_lock_for_roots(house, temp, "test-hold"):
+        conn = decision_store.connect_state_db(db)
+        try:
+            backup = decision_store.backup_state_db(conn, tmp_path / "before-hold.sqlite3")
+            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house, temp_dir=temp)
+            run_id = decision_store.prepare_actual_run(db, house, temp)[0]
+            dedup_mutations.queue_candidate(
+                conn, candidate_file_id=ids["held"], reference_file_id=ids["house"],
+                classification="ordered_body_review", queue_dir=temp / "trash_bin" / "warning",
+                run_id=run_id, review_id=review, allow_unassigned_reference=True)
+            decision_store.finish_actual_run(conn, run_id, success=True)
+        finally:
+            conn.close()
+
+    shas = _sha(db, ids["house"], ids["held"])
+    donor_side = "held" if base_side == "house" else "house"
+    base_text, donor_text = texts[base_side], texts[donor_side]
+    missing = p3 if base_side == "house" else p2
+    at = len(p1 + p2) if base_side == "house" else len(p1)
+    start = donor_text.index(missing)
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    (private / "m.json").write_text(json.dumps({
+        "kind": "merge_manifest",
+        "base": {"file_id": ids[base_side], "raw_sha256": shas[ids[base_side]]},
+        "insertions": [{"insert_at": at, "anchor_before": base_text[at - 30:at],
+                        "donor": {"file_id": ids[donor_side], "raw_sha256": shas[ids[donor_side]]},
+                        "spans": [[start, start + len(missing)]], "reason": "빠진 장면"}],
+    }, ensure_ascii=False), encoding="utf-8")
+    report = merge_candidates.build(db, private / "m.json", private, house_dir=house)
+    (private / "review.json").write_text(json.dumps({
+        "kind": "merge_join_review", "candidate_sha256": report["candidate_sha256"], "accepted": True,
+        "reason": "삽입 경계가 자연스럽게 이어진다"}, ensure_ascii=False), encoding="utf-8")
+    batch = {"kind": "open_review_batch", "entries": [{
+        "review_id": review, "action": "merge", "build": report["report_path"],
+        "join_review": str(private / "review.json"), "raw_sha256": shas, "reason": "서로 빠진 장면"}]}
+
+    conn = decision_store.connect_state_db_readonly(db)
+    try:
+        plan = review_batch.build_plan(conn, temp, batch, house_dir=house)
+    finally:
+        conn.close()
+    assert plan["counts"]["merge"] == 1
+    assert plan["entries"][0]["merge_quarantine"] == sorted(ids.values())
+    result = review_batch.apply_plan(db, house, temp, plan, confirm_count=plan["action_count"],
+                                     confirm_sha=plan["plan_sha256"], index_path=tmp_path / "index.json")
+
+    [merged] = result["merged"]
+    assert merged["status"] == "succeeded", merged["problems"]
+    merged_path = house / "ㄱ" / "가상 작품 1-100 [복구합본].txt" if base_side == "house" else \
+        house / "ㄱ" / "가상 작품 1-100 다른본 [복구합본].txt"
+    assert merged["destination"] == str(merged_path.resolve())
+    assert merged_path.read_text(encoding="utf-8") == p1 + p2 + p3 + p4
+    assert not paths["house"].exists()
+    conn = decision_store.connect_state_db_readonly(db)
+    try:
+        assert {row["file_id"] for row in conn.execute(
+            "SELECT file_id FROM files WHERE source = 'quarantine'")} == set(ids.values())
+        assert conn.execute("SELECT state FROM review_items WHERE review_id = ?",
+                            (review,)).fetchone()[0] not in ("pending", "deferred")
+        opinion = conn.execute("SELECT verdict, tool_version FROM ai_assessments").fetchone()
+        assert tuple(opinion) == ("merge_needed", review_batch.TOOL_VERSION)
+        assert decision_store.doctor_issues(conn) == []
+    finally:
+        conn.close()
+
+
+def test_a_merge_step_must_use_exactly_the_relation_files(tmp_path):
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    report = private / "build.json"
+    report.write_text(json.dumps({"kind": "merge_build", "manifest": {
+        "base": {"file_id": ids["house"], "raw_sha256": "0" * 64},
+        "insertions": [{"donor": {"file_id": ids["other"], "raw_sha256": "1" * 64}}]}}), encoding="utf-8")
+    with pytest.raises(review_batch.ReviewBatchError, match="exactly this relation"):
+        _plan(db, temp, {"kind": "open_review_batch", "entries": [{
+            "review_id": held_review, "action": "merge", "build": str(report), "join_review": str(report),
+            "raw_sha256": _sha(db, ids["held"], ids["house"]), "reason": "x"}]})
+
+
+def test_a_discarded_house_copy_is_quarantined_by_the_next_run(tmp_path):
+    """The usual case after stage 3 opened a house-house relation."""
+    from mutation_io import mutation_lock_for_roots
+
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    other = house / "ㄱ" / "가상 작품 외전.txt"
+    _apply(db, house, temp, {"kind": "open_review_batch", "entries": [{
+        "review_id": house_review, "action": "discard", "file_id": ids["other"],
+        "raw_sha256": _sha(db, ids["other"], ids["house"]), "reason": "the main copy holds it all"}]})
+    assert not other.exists()
+    claims = _claim(db, temp)
+    assert [(c["disposition"], c["file_id"]) for c in claims] == [("delete", ids["other"])]
+    with mutation_lock_for_roots(house, temp, "test-process"):
+        conn = decision_store.connect_state_db(db)
+        try:
+            backup = decision_store.backup_state_db(conn, tmp_path / "before-process.sqlite3")
+            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house, temp_dir=temp)
+            run_id = decision_store.prepare_actual_run(db, house, temp)[0]
+            result = review_actions.process_claimed_actions(conn, temp_dir=temp, house_dir=house, run_id=run_id)
+            decision_store.finish_actual_run(conn, run_id, success=True)
+            assert len(result["discarded"]) == 1
+            row = conn.execute("SELECT source, active FROM files WHERE file_id = ?", (ids["other"],)).fetchone()
+            assert (row["source"], row["active"]) == ("quarantine", 0)
+            assert conn.execute("SELECT state FROM review_items WHERE review_id = ?",
+                                (house_review,)).fetchone()[0] not in ("pending", "deferred")
+            assert decision_store.doctor_issues(conn) == []
+        finally:
+            conn.close()

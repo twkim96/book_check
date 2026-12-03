@@ -10,7 +10,9 @@
 
 ## 단계 역할 변경 (2026-12-03 사용자 결정)
 
-격리와 보류는 모두 2단계에서 AI가 본다. 3단계는 서재 전체에서 1단계가 놓친 중복 후보를 찾아 **보류로 강등**하고(열린 검토 관계), 판정과 처분은 2단계에 맡긴다. 아래의 AI 판정(`sweep-assess`)·격리 실행(`sweep-apply`) 흐름과 `user_approved_discard` 격리의 3단계 판정(결정 5)은 이 전환 전의 현재 구현이다. 전환 작업은 [TODO](../TODO.md)에 있다.
+격리와 보류는 모두 2단계에서 AI가 본다. 3단계는 서재 전체에서 1단계가 놓친 중복 후보를 찾아 **보류로 강등**하고(열린 검토 관계), 판정과 처분은 2단계에 맡긴다.
+
+2026-12-04 구현: `quarantine_review.py sweep-hold --report <sweep 출력>`(`backend/stage3_hold.py`, 회귀 `public_tests/test_stage3_cleanup.py`)이 처리할 것이 남은 쌍(`needs_ai`·`auto_one_copy`·`approved_pending`·`pending_followup`)마다 서재 파일끼리의 열린 관계(`sweep_candidate`)를 연다. 이전 판정은 관계 근거의 `prior_verdict`로 넘긴다. 파일은 옮기지 않고, 이미 열린 관계가 있거나 sweep 뒤 바뀌었거나 서재를 떠난 파일은 건너뛴다. 합본은 2단계 배치의 `merge` 항목으로 옮겼다(아래 5장의 명령을 그대로 쓰고 채택은 배치 승인으로 한다). `user_approved_discard` backfill 격리(결정 5)도 2단계 AI가 판정한다. 아래 4장의 `sweep-assess`·`sweep-apply` 흐름은 예전 경로로 남아 있으며, 분권 후보(`volume_cases`)는 아직 그 경로로만 처리한다.
 
 ## 처리 원칙 (2026-12-01 사용자 결정)
 
