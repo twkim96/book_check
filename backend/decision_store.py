@@ -425,11 +425,26 @@ def issue_actual_run_token(
     *,
     house_dir: os.PathLike | str,
     temp_dir: os.PathLike | str,
+    reuse_preflight_doctor: bool = False,
 ) -> str:
+    """Approve one actual run.
+
+    With ``reuse_preflight_doctor`` the caller ran the full Doctor on this
+    connection's DB under the same roots lock just before (backup only in
+    between).  If that Doctor was clean and the DB storage is unchanged, a
+    run-bound receipt is registered so ``prepare_actual_run`` (given
+    ``consume_preflight_validation_receipt``) does not repeat it.  Otherwise
+    nothing is registered and readiness runs its own full Doctor.
+    """
     state_db_path = _connection_main_path(conn)
     _PREFLIGHT_VALIDATION_RECEIPTS.pop(state_db_path, None)
     backup_path = canonicalize_path(backup_path)
     backup_sha256 = _verify_backup_evidence(backup_path)
+    # Checked before this transaction writes the token: the full Doctor that
+    # just ran must have seen exactly the DB being approved.
+    doctor_still_clean = reuse_preflight_doctor and _clean_doctor_result_is_current(
+        _doctor_result_key(conn, None, True, True)
+    )
     run_id = f"actual-{uuid.uuid4()}"
     with transaction(conn):
         # A maintenance process may cold-archive an otherwise unreferenced
@@ -467,7 +482,26 @@ def issue_actual_run_token(
                 """,
                 (key, value),
             )
+    if doctor_still_clean:
+        _register_preflight_receipt(_PreflightValidationReceipt(
+            run_id,
+            state_db_path,
+            canonicalize_real_path(house_dir),
+            canonicalize_real_path(temp_dir),
+        ))
     return run_id
+
+
+def _register_preflight_receipt(receipt) -> None:
+    if (
+        receipt.state_db not in _PREFLIGHT_VALIDATION_RECEIPTS
+        and len(_PREFLIGHT_VALIDATION_RECEIPTS)
+        >= _PREFLIGHT_VALIDATION_RECEIPT_LIMIT
+    ):
+        _PREFLIGHT_VALIDATION_RECEIPTS.pop(
+            next(iter(_PREFLIGHT_VALIDATION_RECEIPTS))
+        )
+    _PREFLIGHT_VALIDATION_RECEIPTS[receipt.state_db] = receipt
 
 
 def issue_prevalidated_actual_run_token(
@@ -497,15 +531,7 @@ def issue_prevalidated_actual_run_token(
         canonicalize_real_path(house_dir),
         canonicalize_real_path(temp_dir),
     )
-    if (
-        receipt.state_db not in _PREFLIGHT_VALIDATION_RECEIPTS
-        and len(_PREFLIGHT_VALIDATION_RECEIPTS)
-        >= _PREFLIGHT_VALIDATION_RECEIPT_LIMIT
-    ):
-        _PREFLIGHT_VALIDATION_RECEIPTS.pop(
-            next(iter(_PREFLIGHT_VALIDATION_RECEIPTS))
-        )
-    _PREFLIGHT_VALIDATION_RECEIPTS[receipt.state_db] = receipt
+    _register_preflight_receipt(receipt)
     return run_id, receipt
 
 
@@ -3281,12 +3307,43 @@ def _recover_interrupted_operation(conn: sqlite3.Connection, operation_id: int) 
     raise ValueError(f"unsupported recovery action: {row['action']}")
 
 
+# (state DB, allowed run, verify_files, check_integrity) -> storage identity
+# of the DB a Doctor of that scope found clean in this process.  Only an
+# unchanged main/WAL/journal identity lets a caller reuse it (see below).
+_CLEAN_DOCTOR_RESULTS: dict[tuple, tuple] = {}
+_CLEAN_DOCTOR_RESULTS_LIMIT = 32
+
+
+def _doctor_result_key(conn, allowed_active_run_id, verify_files, check_integrity):
+    if conn.in_transaction:
+        return None  # uncommitted rows are not described by storage identity
+    # The first schema read can materialize an empty WAL sidecar; do it before
+    # the identity is taken so that benign change does not void the record.
+    conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+    rows = conn.execute("PRAGMA database_list").fetchall()
+    main_path = next((row[2] for row in rows if row[1] == "main"), "")
+    if not main_path:
+        return None
+    state_db = str(Path(main_path).expanduser().resolve())
+    return (state_db, allowed_active_run_id, bool(verify_files), bool(check_integrity))
+
+
+def _clean_doctor_result_is_current(key) -> bool:
+    if key is None or key not in _CLEAN_DOCTOR_RESULTS:
+        return False
+    try:
+        return _CLEAN_DOCTOR_RESULTS[key] == _state_db_storage_identity(key[0])
+    except RuntimeError:
+        return False
+
+
 def doctor_issues(
     conn: sqlite3.Connection,
     *,
     allowed_active_run_id=None,
     verify_files: bool = True,
     check_integrity: bool = True,
+    reuse_clean_result: bool = False,
     _allow_legacy_payload_schema: bool = False,
     _allow_active_migration_gate: bool = False,
     _allow_previous_schema: bool = False,
@@ -3296,7 +3353,65 @@ def doctor_issues(
     Defaults preserve the existing full fail-closed Doctor.  The local web UI
     uses the lightweight mode for status rendering only; Folderling and every
     mutation path continue to use both full integrity and file identity checks.
+
+    A clean result is remembered with the DB storage identity taken before
+    the check.  ``reuse_clean_result`` returns ``[]`` without checking again
+    only when a Doctor of the same scope found this DB clean and its storage
+    is still identical; callers use it for a second Doctor in the same
+    roots-locked step (no DB write in between).
     """
+    special = (
+        _allow_legacy_payload_schema or _allow_active_migration_gate
+        or _allow_previous_schema
+    )
+    key = None
+    if not special:
+        try:
+            key = _doctor_result_key(
+                conn, allowed_active_run_id, verify_files, check_integrity
+            )
+        except sqlite3.Error:
+            key = None  # the Doctor below reports an unreadable DB
+    if reuse_clean_result and _clean_doctor_result_is_current(key):
+        return []
+    identity_before = None
+    if key is not None:
+        _CLEAN_DOCTOR_RESULTS.pop(key, None)
+        try:
+            identity_before = _state_db_storage_identity(key[0])
+        except RuntimeError:
+            key = None
+    issues = _doctor_issues_uncached(
+        conn,
+        allowed_active_run_id=allowed_active_run_id,
+        verify_files=verify_files,
+        check_integrity=check_integrity,
+        _allow_legacy_payload_schema=_allow_legacy_payload_schema,
+        _allow_active_migration_gate=_allow_active_migration_gate,
+        _allow_previous_schema=_allow_previous_schema,
+    )
+    if key is not None and not issues:
+        try:
+            unchanged = identity_before == _state_db_storage_identity(key[0])
+        except RuntimeError:
+            unchanged = False
+        if unchanged:
+            if len(_CLEAN_DOCTOR_RESULTS) >= _CLEAN_DOCTOR_RESULTS_LIMIT:
+                _CLEAN_DOCTOR_RESULTS.pop(next(iter(_CLEAN_DOCTOR_RESULTS)))
+            _CLEAN_DOCTOR_RESULTS[key] = identity_before
+    return issues
+
+
+def _doctor_issues_uncached(
+    conn: sqlite3.Connection,
+    *,
+    allowed_active_run_id=None,
+    verify_files: bool = True,
+    check_integrity: bool = True,
+    _allow_legacy_payload_schema: bool = False,
+    _allow_active_migration_gate: bool = False,
+    _allow_previous_schema: bool = False,
+):
     issues = []
     try:
         if _allow_previous_schema:

@@ -8,6 +8,7 @@ import time
 import uuid
 from collections import namedtuple
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 
 from normalizer import (
@@ -107,6 +108,14 @@ def _backup_before_normalizer_reanalysis(conn, state_db_path):
     backup = backup_state_db(conn, backup_path)
     print(f"  💾 정규화 재분석 전 DB 백업: {backup}")
     return backup
+
+
+@lru_cache(maxsize=32768)
+def _analyze_name_cached(normalized_name):
+    """``analyze_name`` is a pure function of the name (its values are
+    immutable); a running server re-projects the same ~20k names after
+    every managed change, so keep the parse of names seen before."""
+    return analyze_name(normalized_name)
 
 
 def _build_entry(
@@ -611,7 +620,7 @@ def _build_verified_index_snapshot_from_state_db(
             if not _analysis_identity_matches(row, normalized_name, stat_result):
                 raise IndexSnapshotStale(f"file analysis is stale: {path}")
 
-            analysis = analyze_name(normalized_name)
+            analysis = dict(_analyze_name_cached(normalized_name))
             analysis.update({
                 "core_title": row["core_title"],
                 "author": row["author"],

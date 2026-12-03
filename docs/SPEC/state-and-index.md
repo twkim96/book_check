@@ -29,6 +29,9 @@ schema 20은 격리 정리 파이프라인 테이블(`quarantine_evidence`·`qua
 - 변하지 않은 house 분석은 warm auditor가 last_seen까지 다시 UPDATE하지 않는다. Scanner가 실제 관측 시각을 기록한다.
 - ordered-body sequence는 마지막 비교 참조 직후 해제하며 peak/final cache·eviction·RSS를 보고한다.
 - 원버튼의 opaque preflight receipt는 같은 process·run ID·DB·roots·root lock에서 한 번만 소비해 중복 readiness/snapshot 검사에 사용한다. mutation 직전 검증·final Doctor를 없애지 않는다.
+- 웹 관리 작업(`library_management.py`·`library_organize.py`)도 같은 receipt를 쓴다. root lock 안에서 실행한 변경 전 full Doctor가 깨끗하고 그 뒤 token 발급 전까지 DB main/WAL/journal identity가 그대로일 때만 `issue_actual_run_token(..., reuse_preflight_doctor=True)`가 run에 묶인 receipt를 등록하고, `prepare_actual_run`이 이를 소비해 readiness Doctor를 반복하지 않는다. 사이에 fingerprint 준비 등 쓰기가 있으면 receipt 없이 readiness가 full Doctor를 실행한다.
+- `doctor_issues`는 깨끗한 결과를 같은 범위(allowed run·파일 검사·integrity)와 검사 시작 전 storage identity로 process 안에 기록한다. `reuse_clean_result=True`는 그 identity가 그대로일 때만 다시 검사하지 않는다. 문제가 있던 결과, transaction 안의 검사, 특수 schema 모드는 재사용하지 않는다. 현재는 관리 변경 뒤 index 갱신 Doctor 다음의 사후 Doctor(`_after_mutation`)만 이를 쓴다.
+- DB projection index는 파일명 parser 결과를 이름 기준으로 process 안에 캐시한다(parser는 이름만 읽는 순수 함수). DB 분석 값으로 덮는 필드는 사본에만 적용한다.
 - snapshot inventory는 검증된 현재 identity와 parser 결과를 메모리로만 다음 auditor에 전달한다. schema·root·normalizer·revision 불일치면 fallback하고 종료 때 입력 전체 identity를 재확인한다. 다음 실행에 영속 신뢰 token으로 상속하지 않는다.
 - full SQLite integrity는 preflight·첫 mutation·최종 projection 경계에서 수행한다. receipt는 DB main/WAL/journal identity와 run에 묶이며 Doctor 중·직후 또는 게시 중 commit도 새 검증으로 덮어쓰지 않는다. 파일 Doctor·schema·unfinished 검사와 fallback full integrity는 유지한다.
 

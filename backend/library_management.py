@@ -487,7 +487,7 @@ def apply_quarantine(
                     preparation_ids.append(item["file_id"])
             for file_id in preparation_ids:
                 _prepare_current_fingerprint(conn, file_id)
-            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
+            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir, reuse_preflight_doctor=True)
         finally:
             conn.close()
         paths = [plan["source"]["canonical_path"]]
@@ -495,7 +495,10 @@ def apply_quarantine(
             if plan[key] and plan[key]["canonical_path"] not in paths:
                 paths.append(plan[key]["canonical_path"])
         run_id, manifest_path = decision_store.prepare_actual_run(
-            state_db, house_dir, temp_dir, manifest_paths=paths
+            state_db, house_dir, temp_dir, manifest_paths=paths,
+            preflight_receipt=decision_store.consume_preflight_validation_receipt(
+                state_db, house_dir, temp_dir
+            ),
         )
         try:
             conn = decision_store.connect_state_db(state_db)
@@ -635,11 +638,14 @@ def apply_quarantines(
                         _prepare_current_fingerprint(conn, item["file_id"])
                         prepared.add(item["file_id"])
                         paths.append(item["canonical_path"])
-            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
+            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir, reuse_preflight_doctor=True)
         finally:
             conn.close()
         run_id, manifest_path = decision_store.prepare_actual_run(
-            state_db, house_dir, temp_dir, manifest_paths=paths)
+            state_db, house_dir, temp_dir, manifest_paths=paths,
+            preflight_receipt=decision_store.consume_preflight_validation_receipt(
+                state_db, house_dir, temp_dir
+            ),)
         results = []
         conn = decision_store.connect_state_db(state_db)
         try:
@@ -690,11 +696,11 @@ def apply_purge_revalidations(
             backup = decision_store.backup_state_db(conn, _backup_path(state_db, "purge_revalidation"))
             for entry in entries:
                 _prepare_current_fingerprint(conn, entry["keep_file_id"])
-            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
+            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir, reuse_preflight_doctor=True)
         finally:
             conn.close()
         paths = sorted({p for e in entries for p in (e["quarantine_path"], e["keep_path"])})
-        run_id, manifest_path = decision_store.prepare_actual_run(state_db, house_dir, temp_dir, manifest_paths=paths)
+        run_id, manifest_path = decision_store.prepare_actual_run(state_db, house_dir, temp_dir, manifest_paths=paths, preflight_receipt=decision_store.consume_preflight_validation_receipt(state_db, house_dir, temp_dir))
         conn = decision_store.connect_state_db(state_db)
         try:
             try:
@@ -724,10 +730,12 @@ def _after_mutation(state_db: Path, result: dict) -> dict:
 
     The change already committed; a Doctor issue or a failed index refresh
     is reported (job ``needs_review``) instead of a green "succeeded".
+    The index refresh just ran the same full Doctor; when it found the DB
+    clean and nothing has written since, that result stands.
     """
     conn = decision_store.connect_state_db(state_db)
     try:
-        issues = decision_store.doctor_issues(conn)
+        issues = decision_store.doctor_issues(conn, reuse_clean_result=True)
     finally:
         conn.close()
     result["doctor_issue_count"] = len(issues)
@@ -1155,12 +1163,15 @@ def apply_restore(
             if issues:
                 raise RuntimeError(f"doctor failed before restore: {issues[0]['kind']}")
             backup = decision_store.backup_state_db(conn, _backup_path(state_db, "quarantine_restore"))
-            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
+            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir, reuse_preflight_doctor=True)
         finally:
             conn.close()
         run_id, manifest_path = decision_store.prepare_actual_run(
             state_db, house_dir, temp_dir,
             manifest_paths=[plan["quarantine_path"], plan["reference"]["canonical_path"]],
+            preflight_receipt=decision_store.consume_preflight_validation_receipt(
+                state_db, house_dir, temp_dir
+            ),
         )
         try:
             conn = decision_store.connect_state_db(state_db)
@@ -1228,12 +1239,15 @@ def apply_preferred_copy(
             if issues:
                 raise RuntimeError(f"doctor failed before preferred copy: {issues[0]['kind']}")
             backup = decision_store.backup_state_db(conn, _backup_path(state_db, "preferred_copy"))
-            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
+            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir, reuse_preflight_doctor=True)
         finally:
             conn.close()
         run_id, manifest_path = decision_store.prepare_actual_run(
             state_db, house_dir, temp_dir,
             manifest_paths=[plan["quarantine_path"], plan["reference"]["canonical_path"]],
+            preflight_receipt=decision_store.consume_preflight_validation_receipt(
+                state_db, house_dir, temp_dir
+            ),
         )
         try:
             conn = decision_store.connect_state_db(state_db)
@@ -1306,12 +1320,15 @@ def complete_preferred_copy(
             if issues:
                 raise RuntimeError(f"doctor failed before preferred-copy resume: {issues[0]['kind']}")
             backup = decision_store.backup_state_db(conn, _backup_path(state_db, "preferred_copy_resume"))
-            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
+            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir, reuse_preflight_doctor=True)
         finally:
             conn.close()
         run_id, manifest_path = decision_store.prepare_actual_run(
             state_db, house_dir, temp_dir,
             manifest_paths=[displaced["canonical_path"], adopted["canonical_path"]],
+            preflight_receipt=decision_store.consume_preflight_validation_receipt(
+                state_db, house_dir, temp_dir
+            ),
         )
         try:
             conn = decision_store.connect_state_db(state_db)
@@ -1456,7 +1473,7 @@ def apply_purge(
             if issues:
                 raise RuntimeError(f"doctor failed before purge: {issues[0]['kind']}")
             backup = decision_store.backup_state_db(conn, _backup_path(state_db, "quarantine_purge"))
-            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
+            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir, reuse_preflight_doctor=True)
         finally:
             conn.close()
         manifest_paths = [item["path"] for item in plan["items"]]
@@ -1465,7 +1482,10 @@ def apply_purge(
             if item.get("keep_path") and item["keep_path"] not in manifest_paths
         )
         run_id, manifest_path = decision_store.prepare_actual_run(
-            state_db, house_dir, temp_dir, manifest_paths=manifest_paths
+            state_db, house_dir, temp_dir, manifest_paths=manifest_paths,
+            preflight_receipt=decision_store.consume_preflight_validation_receipt(
+                state_db, house_dir, temp_dir
+            ),
         )
         purged = []
         try:

@@ -575,3 +575,29 @@ def test_a_fresh_full_scan_validates_for_part_and_numbered_side_story_files(tmp_
     assert generate_file_list([str(house)], str(file_list), str(index), state_db_path=str(state_db))
     # Without rewriting the index from the DB first.
     assert validate_index_snapshot(house, index, state_db)["valid"] is True
+
+
+def test_projection_reuses_name_parse_without_leaking_db_values(tmp_path, monkeypatch):
+    state_db, house, _, file_list, index, first = _fixture(tmp_path)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        with decision_store.transaction(conn):
+            conn.execute(
+                "UPDATE file_analysis SET core_title = '사람교정제목' "
+                "WHERE file_id = (SELECT file_id FROM files WHERE canonical_path = ?)",
+                (str(first),),
+            )
+    finally:
+        conn.close()
+    scanner._analyze_name_cached.cache_clear()
+    parsed = []
+    real = scanner.analyze_name
+    monkeypatch.setattr(scanner, "analyze_name", lambda name: parsed.append(name) or real(name))
+
+    for _ in range(2):
+        entries, _revision = build_index_entries_from_state_db(house, state_db)
+        entry = next(item for item in entries if item.get("name") == first.name)
+        assert entry["core_title"] == "사람교정제목"
+    # Each name is parsed once; the DB override never reaches the cache.
+    assert parsed.count(first.name) == 1
+    assert scanner._analyze_name_cached(first.name)["core_title"] != "사람교정제목"

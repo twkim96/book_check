@@ -569,12 +569,15 @@ def _apply_relocations(state_db, house_dir, temp_dir, index_path, plans, progres
         if issues:
             raise RuntimeError(f"doctor failed before file relocation: {issues[0]['kind']}")
         backup = decision_store.backup_state_db(conn, _backup_path(state_db))
-        decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
+        decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir, reuse_preflight_doctor=True)
     finally:
         conn.close()
     run_id, manifest_path = decision_store.prepare_actual_run(
         state_db, house_dir, temp_dir,
         manifest_paths=[plan["source"]["canonical_path"] for plan in plans],
+        preflight_receipt=decision_store.consume_preflight_validation_receipt(
+            state_db, house_dir, temp_dir
+        ),
     )
     conn = decision_store.connect_state_db(state_db)
     try:
@@ -840,12 +843,15 @@ def apply_managed_folder_create(
                 conn, _backup_path(state_db, "managed_folder_create")
             )
             decision_store.issue_actual_run_token(
-                conn, str(backup), house_dir=house_dir, temp_dir=temp_dir
+                conn, str(backup), house_dir=house_dir, temp_dir=temp_dir, reuse_preflight_doctor=True
             )
         finally:
             conn.close()
         run_id, manifest_path = decision_store.prepare_actual_run(
-            state_db, house_dir, temp_dir, manifest_paths=[]
+            state_db, house_dir, temp_dir, manifest_paths=[],
+            preflight_receipt=decision_store.consume_preflight_validation_receipt(
+                state_db, house_dir, temp_dir
+            ),
         )
         try:
             conn = decision_store.connect_state_db(state_db)
@@ -1329,7 +1335,7 @@ def apply_managed_folder_adopt(
                 conn, _backup_path(state_db, "managed_folder_adopt")
             )
             decision_store.issue_actual_run_token(
-                conn, str(backup), house_dir=house_dir, temp_dir=temp_dir
+                conn, str(backup), house_dir=house_dir, temp_dir=temp_dir, reuse_preflight_doctor=True
             )
         finally:
             conn.close()
@@ -1338,6 +1344,9 @@ def apply_managed_folder_adopt(
             house_dir,
             temp_dir,
             manifest_paths=[item["source_path"] for item in plan["items"]],
+            preflight_receipt=decision_store.consume_preflight_validation_receipt(
+                state_db, house_dir, temp_dir
+            ),
         )
         try:
             conn = decision_store.connect_state_db(state_db)
@@ -2119,12 +2128,15 @@ def apply_folder_quarantine(
                     else:
                         fingerprinted = _ensure_intake_fingerprint(conn, source_row)
                     item["fingerprint_id"] = fingerprinted["current_fingerprint_id"]
-            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir)
+            decision_store.issue_actual_run_token(conn, str(backup), house_dir=house_dir, temp_dir=temp_dir, reuse_preflight_doctor=True)
         finally:
             conn.close()
         run_id, manifest_path = decision_store.prepare_actual_run(
             state_db, house_dir, temp_dir,
             manifest_paths=[item["source_path"] for item in plan["items"]],
+            preflight_receipt=decision_store.consume_preflight_validation_receipt(
+                state_db, house_dir, temp_dir
+            ),
         )
         try:
             conn = decision_store.connect_state_db(state_db)
@@ -2359,13 +2371,16 @@ def apply_managed_folder_relocate(
                 conn, _backup_path(state_db, "managed_folder_relocate")
             )
             decision_store.issue_actual_run_token(
-                conn, str(backup), house_dir=house_dir, temp_dir=temp_dir
+                conn, str(backup), house_dir=house_dir, temp_dir=temp_dir, reuse_preflight_doctor=True
             )
         finally:
             conn.close()
         manifest_paths = [item["source_path"] for item in plan["items"]]
         run_id, manifest_path = decision_store.prepare_actual_run(
-            state_db, house_dir, temp_dir, manifest_paths=manifest_paths
+            state_db, house_dir, temp_dir, manifest_paths=manifest_paths,
+            preflight_receipt=decision_store.consume_preflight_validation_receipt(
+                state_db, house_dir, temp_dir
+            ),
         )
         try:
             conn = decision_store.connect_state_db(state_db)

@@ -932,3 +932,98 @@ def test_purge_refuses_a_keep_whose_bytes_changed_under_the_same_identity(tmp_pa
     os.utime(keep, ns=(before.st_atime_ns, before.st_mtime_ns))
     purge = purge_preview(state_db, operation_ids=[quarantined["operation_id"]])
     assert purge["apply_available"] is False
+
+
+def _count_full_doctors(monkeypatch):
+    calls = []
+    original = decision_store._doctor_issues_uncached
+
+    def counting(conn, **kwargs):
+        if kwargs.get("verify_files", True) and kwargs.get("check_integrity", True):
+            calls.append(kwargs.get("allowed_active_run_id"))
+        return original(conn, **kwargs)
+
+    monkeypatch.setattr(decision_store, "_doctor_issues_uncached", counting)
+    return calls
+
+
+def test_managed_quarantine_and_purge_do_not_repeat_the_full_doctor(tmp_path, monkeypatch):
+    state_db, house, temp, index, paths, ids = _fixture(tmp_path)
+    plan = quarantine_preview(state_db, temp_dir=temp, source_file_id=ids[0], keep_file_id=ids[1])
+    calls = _count_full_doctors(monkeypatch)
+    quarantined = apply_quarantine(
+        state_db, house_dir=house, temp_dir=temp, index_path=index,
+        source_file_id=ids[0], keep_file_id=ids[1],
+        confirm_count=1, confirm_plan_sha256=plan["plan_sha256"],
+    )
+    # Before: preflight; readiness reuses it.  After: the index refresh's
+    # Doctor; the post-change report reuses it (was 4 full Doctors).
+    assert len(calls) == 2
+    assert quarantined["doctor_issue_count"] == 0
+
+    calls.clear()
+    purge = purge_preview(state_db, operation_ids=[quarantined["operation_id"]])
+    result = apply_purge(
+        state_db, house_dir=house, temp_dir=temp,
+        operation_ids=[quarantined["operation_id"]], confirm_count=1,
+        confirm_plan_sha256=purge["plan_sha256"],
+    )
+    assert result["purged_count"] == 1
+    assert len(calls) == 2  # preflight + post-change (was 3)
+
+
+def test_clean_doctor_reuse_requires_an_unchanged_db_and_a_clean_result(tmp_path, monkeypatch):
+    state_db, house, temp, index, paths, ids = _fixture(tmp_path)
+    calls = _count_full_doctors(monkeypatch)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        assert decision_store.doctor_issues(conn) == []
+        assert decision_store.doctor_issues(conn, reuse_clean_result=True) == []
+        assert len(calls) == 1
+        # Any committed write changes the storage identity: check again.
+        with decision_store.transaction(conn):
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES ('reuse_probe', '1') "
+                "ON CONFLICT(key) DO UPDATE SET value = '2'"
+            )
+        assert decision_store.doctor_issues(conn, reuse_clean_result=True) == []
+        assert len(calls) == 2
+        # A result with issues is never reused.
+        paths[1].unlink()
+        assert decision_store.doctor_issues(conn)
+        assert decision_store.doctor_issues(conn, reuse_clean_result=True)
+        assert len(calls) == 4
+    finally:
+        conn.close()
+
+
+def test_run_token_gets_no_doctor_receipt_after_a_write(tmp_path):
+    state_db, house, temp, index, paths, ids = _fixture(tmp_path)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        assert decision_store.doctor_issues(conn) == []
+        backup = decision_store.backup_state_db(conn, tmp_path / "backups" / "probe.sqlite3")
+        with decision_store.transaction(conn):
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES ('reuse_probe', '1') "
+                "ON CONFLICT(key) DO UPDATE SET value = '2'"
+            )
+        decision_store.issue_actual_run_token(
+            conn, str(backup), house_dir=house, temp_dir=temp, reuse_preflight_doctor=True
+        )
+    finally:
+        conn.close()
+    assert decision_store.consume_preflight_validation_receipt(state_db, house, temp) is None
+
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        decision_store.disable_actual_run(conn)
+        assert decision_store.doctor_issues(conn) == []
+        backup = decision_store.backup_state_db(conn, tmp_path / "backups" / "probe2.sqlite3")
+        run_id = decision_store.issue_actual_run_token(
+            conn, str(backup), house_dir=house, temp_dir=temp, reuse_preflight_doctor=True
+        )
+    finally:
+        conn.close()
+    receipt = decision_store.consume_preflight_validation_receipt(state_db, house, temp)
+    assert receipt is not None and receipt.run_id == run_id
