@@ -3,6 +3,7 @@ import { NavLink, useSearchParams } from "react-router-dom";
 
 import { api } from "./api";
 import { fileBasename, formatBytes, formatNumber } from "./format";
+import { reviewCategoryLabel as reviewClassLabel } from "./labels";
 import { useModalDismiss } from "./modalDismiss";
 import { TERMINAL_JOB_STATES, jobOutcome, jobOutcomeMessage, useJobOutcome } from "./jobOutcome";
 import { FileRelocateManager, FolderQuarantineManager, ManagedFolderAdoptManager, ManagedFolderManager, ManagedFolderRelocateManager, PurgeManager, QuarantineManager, QuickTitleCorrectionManager, RelationshipManager, RestoreManager } from "./ManagementModals";
@@ -51,20 +52,6 @@ function queuedJobNotice(job: JobRecord, action?: string): string {
   if (job.state === "succeeded") return `${label} 작업이 완료되었습니다.`;
   if (jobOutcome(job) === "applied_with_review") return jobOutcomeMessage(job, label);
   return `${label} 작업을 시작했습니다.`;
-}
-
-function reviewClassLabel(value: string | undefined): string {
-  return ({
-    text_equivalent: "본문 동일 추정",
-    epub_equivalent: "EPUB 내용 동일 추정",
-    epub_package_variant: "EPUB 동일판 패키지 변형",
-    metadata_only: "제목·좌표 기반 검토",
-    decode_lossy: "본문 디코딩 불확실",
-    longer_unresolved: "더 긴 판본 여부 미확정",
-    near_identical: "거의 동일한 본문",
-    contained_exact: "본문 포함 관계",
-    contained_version: "다른 범위를 포함한 판본",
-  } as Record<string, string>)[value ?? ""] ?? value ?? "검토 관계";
 }
 
 function reviewCoordinate(item: ExplorerReviewItem): string {
@@ -287,6 +274,20 @@ function FileCatalog() {
   const search = params.get("search") ?? "", source = params.get("source") ?? "active", extension = params.get("extension") ?? "all", sort = params.get("sort") ?? "name", direction = params.get("direction") ?? "asc", cursor = params.get("cursor") ?? "";
   const load = () => { const query = new URLSearchParams({ search, source, extension, sort, direction, limit: "50" }); if (cursor) query.set("cursor", cursor); api<ExplorerFileListing>(`/api/explorer/files?${query}`).then((value) => { setListing(value); setError(""); }).catch((reason) => setError(reason.message)); };
   useEffect(load, [search, source, extension, sort, direction, cursor]);
+  // Deep links from other screens (review queue): open once, then drop the
+  // parameter so closing the modal or reloading does not reopen it.
+  useEffect(() => {
+    const compareParam = params.get("compare");
+    const inspectParam = params.get("inspect");
+    if (!compareParam && !inspectParam) return;
+    const ids = (compareParam ?? "").split(",").filter(Boolean);
+    if (ids.length === 2) setCompare(ids);
+    else if (inspectParam) setDetailId(inspectParam);
+    const next = new URLSearchParams(params);
+    next.delete("compare");
+    next.delete("inspect");
+    setParams(next, { replace: true });
+  }, [params]);
   useJobOutcome(pendingJobId, (record) => {
     setPendingJobId(undefined);
     if (jobOutcome(record) === "not_applied") {

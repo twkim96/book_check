@@ -118,6 +118,15 @@ def test_routes_staleness_inheritance_and_no_human_decision(tmp_path):
         decision_store.reconcile_file_metadata(conn, house / '0.txt', source='house')
     _ensure_intake_fingerprint(conn, _file_state(conn, ids[0]))
     assert library_catalog.review_queue_listing(db, temp)['total_visible'] == 2
+    # Pages of one: each item carries its pair's file IDs for the compare link.
+    first = library_catalog.review_queue_listing(db, temp, limit=1)
+    second = library_catalog.review_queue_listing(db, temp, limit=1, cursor=first['next_cursor'])
+    assert first['next_cursor'] == '1' and second['next_cursor'] is None
+    paged = first['items'] + second['items']
+    assert len({item['review_id'] for item in paged}) == 2
+    for item in paged:
+        row = conn.execute('SELECT candidate_file_id, reference_file_id FROM review_items WHERE review_id=?', (item['review_id'],)).fetchone()
+        assert (item['candidate_file_id'], item['reference_file_id']) == tuple(row)
     assert library_explorer.file_listing(db, source='review')['total'] == 3
     with decision_store.transaction(conn):
         conn.execute("UPDATE review_items SET state='superseded' WHERE review_id=?", (inherited,))

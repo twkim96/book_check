@@ -1839,6 +1839,7 @@ def create_app(
                 physical=request.args.get("physical", "all"),
                 audience=request.args.get("audience", "human"),
                 limit=request.args.get("limit", 100, type=int),
+                cursor=request.args.get("cursor") or None,
             ),
         })
 

@@ -13,7 +13,7 @@
 | GET `/health` | DB 실제 연결·schema·migration/build 상태 |
 | GET `/api/dashboard`, `/api/services`, `/api/services/<id>` | 현황·service readiness |
 | POST `/api/services/<id>/start` | 서비스 job 시작; 실행/대기 변경이 있으면 exclusive 차단 |
-| GET `/api/catalog`, `/api/review/queue` | 작품·검토 projection; 검토 `audience=human` 기본값, `ai_followup`·`preserve`·`all` 보기 및 `audience_counts` |
+| GET `/api/catalog`, `/api/review/queue` | 작품·검토 projection; 검토 `audience=human` 기본값, `ai_followup`·`preserve`·`all` 보기 및 `audience_counts`. 검토 큐는 `cursor`/`next_cursor` offset 페이지(최대 100건)이고 DB 항목에 `candidate_file_id`·`reference_file_id`를 싣는다 |
 | GET `/api/explorer/files`, `/files/<id>`, `/compare`, `/folders`, `/quarantine` | explorer prefix 아래 조회·상세·비교 |
 | POST `/api/review/titles/{preview,plan,apply}` | 제목 재입고 계획·승인 |
 | POST `/api/review/volumes/{preview,apply}` | 시리즈 구성·이동 계획 |

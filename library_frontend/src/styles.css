@@ -492,7 +492,7 @@ input:focus, select:focus { border-color: var(--blue-2); box-shadow: 0 0 0 3px v
 .review-queue-summary button { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border: 1px solid var(--line-strong); border-radius: 9px; color: color-mix(in srgb, var(--text) 72%, var(--bg)); background: var(--surface-low); }
 .review-queue-summary button:hover, .review-queue-summary button.active { color: var(--text); border-color: var(--blue-2); background: color-mix(in srgb, var(--blue-2) 14%, var(--surface-low)); }
 .review-queue-summary strong { font-size: 20px; }
-.review-queue-list article { display: grid; grid-template-columns: 135px minmax(200px, .7fr) minmax(360px, 1.3fr) auto; gap: 12px; align-items: start; padding: 12px; border: 1px solid var(--line-strong); border-radius: 9px; background: var(--surface-low); }
+.review-queue-list article { display: grid; grid-template-columns: 135px minmax(200px, .7fr) minmax(360px, 1.3fr) auto auto; gap: 12px; align-items: start; padding: 12px; border: 1px solid var(--line-strong); border-radius: 9px; background: var(--surface-low); }
 .review-queue-list article > div strong, .review-queue-list article > div small, .queue-paths small { display: block; }
 .review-queue-list article > div > small { margin-top: 5px; color: var(--muted); font-size: 13px; }
 .review-queue-list article > b { color: var(--muted); font-size: 13px; }

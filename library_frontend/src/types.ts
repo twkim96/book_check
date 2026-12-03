@@ -964,6 +964,8 @@ export interface ReviewQueueItem {
   physical_state: "relation_only" | "quarantined" | "queue_missing";
   route: "human" | "ai_followup" | "preserve" | "resolved" | "unclassified";
   review_id?: number;
+  candidate_file_id?: string | null;
+  reference_file_id?: string | null;
   candidate_path?: string | null;
   reference_path?: string | null;
   queue_path?: string | null;
@@ -977,6 +979,7 @@ export interface ReviewQueueItem {
 export interface ReviewQueueListing {
   items: ReviewQueueItem[];
   total_visible: number;
+  next_cursor: string | null;
   summary: Record<"relation_only" | "quarantined" | "queue_missing", number>;
   audience: "human" | "ai_followup" | "preserve" | "all";
   audience_counts: Record<"human" | "ai_followup" | "preserve" | "all", number>;

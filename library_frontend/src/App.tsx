@@ -4,6 +4,7 @@ import { NavLink, Navigate, Route, Routes, useParams, useSearchParams } from "re
 import { ApiError, api, postJson } from "./api";
 import { fileBasename, formatBytes, formatNumber } from "./format";
 import { ACTIVE_JOB_STATES, TERMINAL_JOB_STATES, jobOutcome, jobOutcomeMessage, useJobOutcome } from "./jobOutcome";
+import { jobStateLabel, reviewCategoryLabel, reviewStateLabel } from "./labels";
 import { useModalDismiss } from "./modalDismiss";
 import { CatalogExplorer, CatalogTabs, type CatalogTab } from "./Explorer";
 import { folderlingProgress, folderlingSteps } from "./folderlingProgress";
@@ -28,6 +29,7 @@ import type {
   TitleListing,
   TitlePlan,
   TitlePreview,
+  ReviewQueueItem,
   ReviewQueueListing,
   VolumeCase,
   VolumeClassification,
@@ -400,16 +402,20 @@ function ReviewQueue() {
   const category = params.get("category") ?? "all";
   const physical = params.get("physical") ?? "all";
   const audience = params.get("audience") ?? "human";
+  const cursor = params.get("cursor") ?? "";
   const load = () => {
     const query = new URLSearchParams({ search, category, physical, audience, limit: "100" });
+    if (cursor) query.set("cursor", cursor);
     api<ReviewQueueListing>(`/api/review/queue?${query}`).then((value) => { setListing(value); setError(""); }).catch((reason) => setError(reason.message));
   };
-  useEffect(load, [search, category, physical, audience]);
+  useEffect(load, [search, category, physical, audience, cursor]);
   const update = (next: Record<string, string>) => {
     const value = new URLSearchParams(params);
     Object.entries(next).forEach(([key, item]) => item ? value.set(key, item) : value.delete(key));
+    if (!("cursor" in next)) value.delete("cursor");
     setParams(value);
   };
+  const offset = Number(cursor || 0);
   return <>
     <PageHeader eyebrow="REVIEW EVIDENCE" title="검토 큐·격리 현황" description="검토 관계와 격리 이력을 확인합니다." action={<span className="readonly-pill">READ ONLY</span>} />
     {error && <div className="inline-error">{error}</div>}
@@ -431,15 +437,37 @@ function ReviewQueue() {
       <button className={physical === "queue_missing" ? "active" : ""} onClick={() => update({ physical: "queue_missing" })}><span>격리 경로 확인</span><strong>{formatNumber(listing.summary.queue_missing)}</strong></button>
     </section>}
     <section className="table-panel review-queue-panel">
-      <div className="table-summary"><span>현재 조건 <strong>{formatNumber(listing?.total_visible ?? 0)}</strong>건 · 최대 {formatNumber(listing?.items.length ?? 0)}건 표시</span><span>파일 조작 없음</span></div>
+      <div className="table-summary"><span>현재 조건 <strong>{formatNumber(listing?.total_visible ?? 0)}</strong>건{listing?.items.length ? ` · ${formatNumber(offset + 1)}–${formatNumber(offset + listing.items.length)}번째 표시` : ""}</span><span>여기서는 파일을 바꾸지 않습니다 · 비교·검사 화면에서 처분</span></div>
       {!listing ? <Loading /> : listing.items.length ? <div className="review-queue-list">{listing.items.map((item, index) => <article key={`${item.kind}-${item.review_id ?? item.path}-${index}`}>
         <span className={`queue-kind queue-kind-${item.physical_state}`}>{item.physical_state === "relation_only" ? "관계 검토 · 미격리" : item.physical_state === "quarantined" ? "격리됨" : "격리 경로 확인"}</span>
-        <div><strong>{item.name ?? fileBasename(item.candidate_path ?? item.path ?? item.queue_path ?? "검토 항목")}</strong><small>{item.category} · {item.state} · {({human: "사람 검토", ai_followup: "AI 후속", preserve: "보존", resolved: "완료", unclassified: "AI 미검토"} as const)[item.route]}</small></div>
+        <div><strong>{item.name ?? fileBasename(item.candidate_path ?? item.path ?? item.queue_path ?? "검토 항목")}</strong><small>{reviewCategoryLabel(item.category)} · {reviewStateLabel(item.state)} · {({human: "사람 검토", ai_followup: "AI 후속", preserve: "보존", resolved: "완료", unclassified: "AI 미검토"} as const)[item.route]}</small></div>
         <div className="queue-paths">{item.candidate_path && <small>후보: {item.candidate_path}</small>}{item.reference_path && <small>비교: {item.reference_path}</small>}{item.path && <small>격리: {item.path}</small>}{item.queue_path && <small>큐: {item.queue_path}</small>}</div>
-        {item.size !== undefined && <b>{formatBytes(item.size)}</b>}
+        {item.size !== undefined ? <b>{formatBytes(item.size)}</b> : <b />}
+        <ReviewQueueAction item={item} />
       </article>)}</div> : <div className="empty">조건에 맞는 검토 항목이 없습니다.</div>}
+      {listing && <div className="pagination">
+        <button className="button secondary" disabled={!offset} onClick={() => update({ cursor: offset > listing.limit ? String(offset - listing.limit) : "" })}>이전</button>
+        <button className="button secondary" disabled={!listing.next_cursor} onClick={() => update({ cursor: listing.next_cursor ?? "" })}>다음</button>
+      </div>}
     </section>
   </>;
+}
+
+/** Where to act on a review item: the pair compare, the file inspector, or the quarantine archive. */
+function ReviewQueueAction({ item }: { item: ReviewQueueItem }) {
+  if (item.candidate_file_id && item.reference_file_id) {
+    const ids = `${encodeURIComponent(item.candidate_file_id)},${encodeURIComponent(item.reference_file_id)}`;
+    return <NavLink className="button secondary" to={`/catalog?tab=files&compare=${ids}`}>두 파일 비교</NavLink>;
+  }
+  const single = item.candidate_file_id ?? item.reference_file_id;
+  if (single) {
+    return <NavLink className="button secondary" to={`/catalog?tab=files&inspect=${encodeURIComponent(single)}`}>파일 검사</NavLink>;
+  }
+  if (item.path) {
+    const query = new URLSearchParams({ tab: "quarantine", state: "all", search: fileBasename(item.path) });
+    return <NavLink className="button secondary" to={`/catalog?${query}`}>격리 보관함에서 보기</NavLink>;
+  }
+  return <span />;
 }
 
 function ServiceRunButton({ service, source, onGeneralBookFinished }: {
@@ -516,7 +544,7 @@ function Services() {
           <p>{item.summary}</p>
           <div className="service-count"><strong>{formatNumber(item.target_count)}</strong><span>{item.target_label}</span></div>
           {!item.ready && <div className="service-reason">{item.blocked_reason}</div>}
-          {item.latest_job && <NavLink className="service-latest" to={`/jobs/${item.latest_job.job_id}`}>최근 실행 · {item.latest_job.state}</NavLink>}
+          {item.latest_job && <NavLink className="service-latest" to={`/jobs/${item.latest_job.job_id}`}>최근 실행 · {jobStateLabel(item.latest_job.state)}</NavLink>}
           <footer>
             <NavLink className="button secondary" to={`/services/${item.id}`}>자세히</NavLink>
             <ServiceRunButton service={item} source="service_detail" />
@@ -1599,7 +1627,7 @@ function FolderlingJobOutput({ events, result }: { events: JobEvent[]; result: R
           <div><strong>{folderlingPhaseLabels[event.phase] ?? event.phase}</strong><small>{new Date(event.recorded_at).toLocaleTimeString("ko-KR")}</small></div>
           {grouped
             ? <span className="folderling-event-count" title={`연속 이벤트 ${group.count}개`}>×{formatNumber(group.count)}</span>
-            : <span className={`folderling-status folderling-status-${status}`}>{status}</span>}
+            : <span className={`folderling-status folderling-status-${status}`}>{jobStateLabel(status)}</span>}
           {Boolean(event.fallback_reason) && <p>{eventText(event.fallback_reason)}</p>}
           {Boolean(event.error) && <p className="blocked">{eventText(event.error)}</p>}
         </article>;
@@ -1816,8 +1844,8 @@ function JobDetail() {
       <p>{overall.complete ? "최종 검사와 작업 종료가 확인되었습니다." : overall.stopped ? "작업 상태와 오류 내용을 확인해 주세요." : "단계별 작업량과 소요 시간은 다릅니다. 세부 단계가 100%여도 전체 작업은 계속 진행됩니다."}{overall.retrying && " 본문 감사 재검사 중입니다."}</p>
     </section>}
     <section className="job-detail-summary">
-      <article className="panel"><span>상태</span><strong className={`state-text state-text-${job.state}`}>{job.state}</strong><small>{job.message}</small></article>
-      <article className="panel"><span>현재 단계</span><strong>{job.stage}</strong><small>{job.updated_at ? new Date(job.updated_at).toLocaleString("ko-KR") : "-"}</small></article>
+      <article className="panel"><span>상태</span><strong className={`state-text state-text-${job.state}`}>{jobStateLabel(job.state)}</strong><small>{job.message}</small></article>
+      <article className="panel"><span>현재 단계</span><strong>{jobStateLabel(job.stage)}</strong><small>{job.updated_at ? new Date(job.updated_at).toLocaleString("ko-KR") : "-"}</small></article>
       <article className="panel"><span>{overall ? "현재 세부 단계 진행률" : "진행률"}</span><strong>{job.progress.total ? `${percent}%` : overall ? (overall.complete ? "완료" : overall.stopped ? "중단" : overall.waiting ? "대기" : "진행 중") : "대기"}</strong><small>{overall && !job.progress.total ? "이 단계는 수량을 집계하지 않습니다" : `${job.progress.current}/${job.progress.total}`}</small></article>
     </section>
     {job.progress.total > 0 && <div className="progress job-detail-progress"><i style={{ width: `${percent}%` }} /><small>{job.progress.current}/{job.progress.total}</small></div>}
@@ -1856,7 +1884,7 @@ function JobList({ jobs, empty, detailed = false }: { jobs: JobSummary[]; empty:
   return <div className="job-list">{jobs.map((job) => {
     const percent = job.progress.total ? Math.round(job.progress.current / job.progress.total * 100) : 0;
     return <NavLink className="job job-link" to={`/jobs/${job.job_id}`} key={job.job_id}>
-      <div className={`job-state state-${job.state}`}>{job.state}</div>
+      <div className={`job-state state-${job.state}`}>{jobStateLabel(job.state)}</div>
       <div className="job-main">
         <strong>{jobLabel(job.job_type)}</strong>
         <span>{job.state === "queued" ? `대기열 ${job.queue_position ?? "?"}번째 · 앞 작업 ${job.jobs_ahead ?? 0}개` : job.message}</span>

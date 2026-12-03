@@ -299,9 +299,11 @@ def review_queue_listing(
     physical: str = "all",
     audience: str = "human",
     limit: int = 100,
+    cursor: str | None = None,
 ) -> dict:
     """Combine DB review rows and managed queue files without mutating either."""
     limit = _bounded_limit(limit)
+    offset = _offset(cursor)
     search = str(search or "").strip()
     if category not in {"all", "database", *REVIEW_QUEUE_NAMES}:
         raise ValueError("unknown review queue category")
@@ -360,7 +362,9 @@ def review_queue_listing(
             item = {
                 "kind": "database", "category": row["classification"],
                 "state": row["state"], "route": route, "physical_state": physical_state,
-                "review_id": row["review_id"], "candidate_path": row["candidate_path"],
+                "review_id": row["review_id"],
+                "candidate_file_id": row["candidate_file_id"], "reference_file_id": row["reference_file_id"],
+                "candidate_path": row["candidate_path"],
                 "reference_path": row["reference_path"], "queue_path": row["queue_path"],
                 "created_at": row["created_at"],
             }
@@ -412,8 +416,9 @@ def review_queue_listing(
         if physical == "all" or item["physical_state"] == physical
     ]
     return {
-        "items": items[:limit],
+        "items": items[offset:offset + limit],
         "total_visible": len(items),
+        "next_cursor": str(offset + limit) if offset + limit < len(items) else None,
         "summary": summary,
         "limit": limit,
         "search": search,
