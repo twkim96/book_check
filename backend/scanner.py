@@ -512,6 +512,78 @@ def _state_projection_rows(conn):
     ).fetchall()
 
 
+# A backup or sync client watching the house (Google Drive's local-folder
+# backup, for one) briefly holds a second hard link to a file it is uploading.
+# Files this run just published are the ones it is busy with, so the index
+# Doctor waits this long for those links to drop before giving up the
+# snapshot projection for the full Scanner fallback.
+TRANSIENT_LINK_WAIT_SECONDS = 60.0
+TRANSIENT_LINK_POLL_SECONDS = 1.0
+
+
+def _run_published_extra_link_paths(conn, issues, run_id):
+    """Paths whose only Doctor issue is an extra link on this run's output.
+
+    Returns None unless every issue is ``unsafe_file_link`` on a regular file
+    we own that an operation of ``run_id`` published at that exact path.  Any
+    other issue, an older file or a foreign owner keeps the fail-closed path.
+    """
+    if not run_id or not issues:
+        return None
+    paths = []
+    for issue in issues:
+        if issue.get("kind") != "unsafe_file_link":
+            return None
+        path = issue.get("path")
+        published = conn.execute(
+            """
+            SELECT 1 FROM operations
+            WHERE run_id = ? AND file_id = ? AND dest_path = ?
+            LIMIT 1
+            """,
+            (run_id, issue.get("file_id"), path),
+        ).fetchone()
+        if published is None:
+            return None
+        try:
+            info = os.stat(path, follow_symlinks=False)
+        except OSError:
+            return None
+        if hasattr(os, "getuid") and info.st_uid != os.getuid():
+            return None
+        paths.append(path)
+    return paths
+
+
+def _wait_for_single_links(
+    paths,
+    *,
+    timeout=None,
+    poll=None,
+    clock=time.monotonic,
+    sleep=time.sleep,
+):
+    """Poll until every path has exactly one link, or the timeout passes."""
+    timeout = TRANSIENT_LINK_WAIT_SECONDS if timeout is None else timeout
+    poll = TRANSIENT_LINK_POLL_SECONDS if poll is None else poll
+    deadline = clock() + timeout
+    while True:
+        pending = []
+        for path in paths:
+            try:
+                links = os.stat(path, follow_symlinks=False).st_nlink
+            except OSError:
+                return False
+            if links != 1:
+                pending.append(path)
+        if not pending:
+            return True
+        if clock() >= deadline:
+            return False
+        paths = pending
+        sleep(poll)
+
+
 def _build_verified_index_snapshot_from_state_db(
     house_dir,
     state_db_path,
@@ -550,6 +622,15 @@ def _build_verified_index_snapshot_from_state_db(
             issues = decision_store.doctor_issues(
                 conn, allowed_active_run_id=allowed_active_run_id
             )
+            linked = _run_published_extra_link_paths(
+                conn, issues, allowed_active_run_id
+            )
+            if linked and _wait_for_single_links(linked):
+                # Only the link count was outside the contract, so run the
+                # complete Doctor again instead of trusting the wait.
+                issues = decision_store.doctor_issues(
+                    conn, allowed_active_run_id=allowed_active_run_id
+                )
             if issues:
                 raise IndexSnapshotStale(
                     f"doctor issues: {len(issues)} ({issues[0]['kind']})"

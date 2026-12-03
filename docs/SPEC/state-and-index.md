@@ -60,7 +60,7 @@ Scanner는 legacy `file_list.json` 배열과 분석 메타 `file_index.json`을 
 
 파일·디렉터리의 `volume_number`는 부 단독 좌표를 포함해 JSON 배열 또는 null로 투영한다. 메모리의 tuple과 저장 후 list 차이로 정상 snapshot을 stale로 판단하지 않는다.
 
-현재 house 경로 집합·DB identity·분석·index가 맞으면 Folderling은 pre-scan snapshot을 사용하고, 변경 뒤 index는 journal이 갱신한 DB에서 투영한다. 외부 변경이나 parser/index 차이는 전체 Scanner로 fallback한다. 빈 정상 index로 오류를 숨기지 않는다.
+현재 house 경로 집합·DB identity·분석·index가 맞으면 Folderling은 pre-scan snapshot을 사용하고, 변경 뒤 index는 journal이 갱신한 DB에서 투영한다. 외부 변경이나 parser/index 차이는 전체 Scanner로 fallback한다. 빈 정상 index로 오류를 숨기지 않는다. 단, 투영 직전 Doctor 문제가 이번 actual run의 operation이 바로 그 경로에 게시한 파일의 추가 하드링크(`unsafe_file_link`)뿐이면 링크가 1개로 돌아올 때까지 최대 60초 기다린 뒤 전체 Doctor를 다시 실행한다. 서재를 백업하는 동기화 클라이언트(예: Google Drive 로컬 폴더 백업)가 업로드 중인 새 파일에 링크를 잠시 걸기 때문이다. 다른 문제, 이전 파일, 다른 소유자 파일은 기다리지 않고 그대로 fallback한다.
 
 게시 전 staging JSON을 다시 읽어 검증하고 manifest를 마지막에 게시한다. project·house·선택 extension surface는 이전 세대를 snapshot하고 실패 시 복원한다. persistent deployment journal은 재시작 때 검증된 generation을 미완료 surface에 재게시한다. 외부에서 바꾼 항목은 소유권이 없으므로 덮거나 삭제하지 않는다. rollback 실패 시 backup을 보존한다. 각 파일의 원자 교체는 no-follow이며 목적지 symlink는 차단한다.
 

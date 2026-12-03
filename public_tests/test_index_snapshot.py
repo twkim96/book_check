@@ -1,4 +1,7 @@
 import json
+import os
+import threading
+import time
 
 import pytest
 
@@ -628,3 +631,96 @@ def test_folderling_loaders_reuse_the_projection_name_parse(tmp_path, monkeypatc
     edited = normalizer.analyze_name_shared(first.name)
     edited["core_title"] = "caller edit"
     assert normalizer.analyze_name_shared(first.name)["core_title"] != "caller edit"
+
+
+def _run_published_file(tmp_path):
+    """A house file that an operation of the active actual run published."""
+    state_db, house, temp, file_list, index, first = _fixture(tmp_path)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        backup = decision_store.backup_state_db(
+            conn, state_db.parent / "backups" / "before-link-wait.sqlite3"
+        )
+        decision_store.issue_actual_run_token(
+            conn, str(backup), house_dir=house, temp_dir=temp
+        )
+    finally:
+        conn.close()
+    run_id, _ = decision_store.prepare_actual_run(state_db, house, temp)
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        file_id = conn.execute(
+            "SELECT file_id FROM files WHERE canonical_path = ?", (str(first),)
+        ).fetchone()["file_id"]
+        row = _ensure_intake_fingerprint(conn, _file_state(conn, file_id))
+        with decision_store.transaction(conn):
+            operation_id = decision_store.create_operation(
+                conn,
+                run_id=run_id,
+                action="volume_group_merge",
+                source_path=str(temp / "staged.txt"),
+                dest_path=str(first),
+                file_id=row["file_id"],
+                expected_size=row["size"],
+                expected_mtime_ns=row["mtime_ns"],
+                expected_fingerprint_id=row["current_fingerprint_id"],
+            )
+            decision_store.record_operation_destination(
+                conn, operation_id, inspect_regular_file(first)
+            )
+            for state in ("fs_done", "db_done", "committed"):
+                decision_store.transition_operation(conn, operation_id, state)
+    finally:
+        conn.close()
+    return state_db, house, file_list, index, first, run_id
+
+
+def test_index_waits_for_a_sync_client_to_release_this_runs_new_file(
+    tmp_path, monkeypatch
+):
+    # Google Drive's local-folder backup briefly holds a second link to a file
+    # it uploads.  The index Doctor must wait for it instead of falling back.
+    state_db, house, file_list, index, first, run_id = _run_published_file(tmp_path)
+    held = tmp_path / "sync_client" / "held.txt"
+    held.parent.mkdir()
+    os.link(first, held)
+    monkeypatch.setattr(scanner, "TRANSIENT_LINK_POLL_SECONDS", 0.05)
+    release = threading.Timer(0.3, held.unlink)
+    release.start()
+    try:
+        result = generate_file_list_from_state_db(
+            house, file_list, index, state_db, allowed_active_run_id=run_id
+        )
+    finally:
+        release.join()
+    assert result["index_mode"] == "state_db_projection"
+
+
+def test_index_link_wait_is_bounded_and_limited_to_this_runs_output(
+    tmp_path, monkeypatch
+):
+    state_db, house, file_list, index, first, run_id = _run_published_file(tmp_path)
+    held = tmp_path / "sync_client" / "held.txt"
+    held.parent.mkdir()
+    os.link(first, held)
+    monkeypatch.setattr(scanner, "TRANSIENT_LINK_WAIT_SECONDS", 0.2)
+    monkeypatch.setattr(scanner, "TRANSIENT_LINK_POLL_SECONDS", 0.05)
+    started = time.monotonic()
+    with pytest.raises(scanner.IndexSnapshotStale, match="unsafe_file_link"):
+        generate_file_list_from_state_db(
+            house, file_list, index, state_db, allowed_active_run_id=run_id
+        )
+    assert time.monotonic() - started < 5
+
+    # A file this run did not publish is never waited for.
+    def no_wait(*args, **kwargs):
+        raise AssertionError("waited for a file outside this run's output")
+
+    held.unlink()
+    older = house / "ㄱ" / "검증 작품" / "검증 작품 2권.epub"
+    os.link(older, tmp_path / "sync_client" / "older.epub")
+    monkeypatch.setattr(scanner, "_wait_for_single_links", no_wait)
+    with pytest.raises(scanner.IndexSnapshotStale, match="unsafe_file_link"):
+        generate_file_list_from_state_db(
+            house, file_list, index, state_db, allowed_active_run_id=run_id
+        )
