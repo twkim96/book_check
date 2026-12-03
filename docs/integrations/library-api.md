@@ -14,7 +14,7 @@
 | GET `/api/dashboard`, `/api/services`, `/api/services/<id>` | 현황·service readiness |
 | POST `/api/services/<id>/start` | 서비스 job 시작; 실행/대기 변경이 있으면 exclusive 차단 |
 | GET `/api/catalog`, `/api/review/queue` | 작품·검토 projection; 검토 `audience=human` 기본값, `ai_followup`·`preserve`·`all` 보기 및 `audience_counts`. 검토 큐는 `cursor`/`next_cursor` offset 페이지(최대 100건)이고 DB 항목에 `candidate_file_id`·`reference_file_id`를 싣는다 |
-| GET `/api/explorer/files`, `/files/<id>`, `/compare`, `/folders`, `/quarantine` | explorer prefix 아래 조회·상세·비교 |
+| GET `/api/explorer/files`, `/files/<id>`, `/compare`, `/folders`, `/quarantine` | explorer prefix 아래 조회·상세·비교. `/folders` 목록 행의 `core_titles`는 최대 3개이고 전체 수는 `core_title_count` |
 | POST `/api/review/titles/{preview,plan,apply}` | 제목 재입고 계획·승인 |
 | POST `/api/review/volumes/{preview,apply}` | 시리즈 구성·이동 계획 |
 | POST `/api/management/relationships/{preview,apply}` | 현재 fingerprint의 사람 관계 |
@@ -33,3 +33,5 @@ health는 version·build_commit·build_dirty·schema·migration_state를 반환�
 job의 queued/running/succeeded/failed/interrupted/cancelled/needs_review를 구분한다. 대기 등록은 영구 실행 권한이 아니며 current plan이 바뀌면 `reconfirmation_required`로 needs_review가 된다. 재시작된 queued/running job은 자동 강행하지 않는다. Folderling actual 연결은 명시 run 증거를 사용한다. [웹 관리 사양](../SPEC/library-ui.md#job-대기와-전체-진행도) 참고.
 
 runtime은 Git 제외 local 저장이며 비밀·도서 본문이 포함될 수 있는 raw log를 외부에 보내지 않는다. API 회귀는 `public_tests/test_library_server.py`와 각 provider의 공개 테스트를 사용한다.
+
+프런트 빌드의 `/assets/` 파일은 내용 해시 이름이라 `Cache-Control: public, max-age=31536000, immutable`로 내려가고, `index.html`과 SPA 경로는 매번 재검증한다.

@@ -5,6 +5,7 @@ import { ApiError, api, postJson } from "./api";
 import { fileBasename, formatBytes, formatDate, formatDateTime, formatNumber, formatTime } from "./format";
 import { ACTIVE_JOB_STATES, TERMINAL_JOB_STATES, jobOutcome, jobOutcomeMessage, useJobOutcome } from "./jobOutcome";
 import { jobStateLabel, reviewCategoryLabel, reviewStateLabel } from "./labels";
+import { useLatestRequest } from "./latestRequest";
 import { useModalDismiss } from "./modalDismiss";
 import { CatalogExplorer, CatalogTabs, type CatalogTab } from "./Explorer";
 import { folderlingProgress, folderlingSteps } from "./folderlingProgress";
@@ -327,10 +328,11 @@ function WorksCatalog() {
   const search = params.get("search") ?? "";
   const status = params.get("status") ?? "all";
   const cursor = params.get("cursor") ?? "";
+  const { track, pending } = useLatestRequest();
   const load = () => {
     const query = new URLSearchParams({ search, status, limit: "50" });
     if (cursor) query.set("cursor", cursor);
-    api<CatalogListing>(`/api/catalog?${query}`).then((value) => { setListing(value); setError(""); }).catch((reason) => setError(reason.message));
+    track(api<CatalogListing>(`/api/catalog?${query}`), (value) => { setListing(value); setError(""); }, setError);
   };
   useEffect(load, [search, status, cursor]);
   const update = (next: Record<string, string>) => {
@@ -359,7 +361,7 @@ function WorksCatalog() {
         <option value="error">오류 포함</option>
       </select>
     </div>
-    <section className="table-panel catalog-panel">
+    <section className="table-panel catalog-panel" aria-busy={pending}>
       <div className="table-summary"><span>현재 조건 <strong>{formatNumber(listing?.total ?? 0)}</strong>작품</span><span>행을 열면 실제 보유 파일과 마지막 수집 시각을 확인합니다.</span></div>
       {!listing ? <Loading /> : listing.items.length ? <div className="catalog-table-wrap"><table className="catalog-table">
         <thead><tr><th>작품·core title</th><th>보유</th><th>시리즈</th><th>카카오</th><th>노벨피아</th><th>상세</th></tr></thead>
@@ -401,10 +403,11 @@ function ReviewQueue() {
   const physical = params.get("physical") ?? "all";
   const audience = params.get("audience") ?? "human";
   const cursor = params.get("cursor") ?? "";
+  const { track, pending } = useLatestRequest();
   const load = () => {
     const query = new URLSearchParams({ search, category, physical, audience, limit: "100" });
     if (cursor) query.set("cursor", cursor);
-    api<ReviewQueueListing>(`/api/review/queue?${query}`).then((value) => { setListing(value); setError(""); }).catch((reason) => setError(reason.message));
+    track(api<ReviewQueueListing>(`/api/review/queue?${query}`), (value) => { setListing(value); setError(""); }, setError);
   };
   useEffect(load, [search, category, physical, audience, cursor]);
   const update = (next: Record<string, string>) => {
@@ -434,7 +437,7 @@ function ReviewQueue() {
       <button className={physical === "quarantined" ? "active" : ""} onClick={() => update({ physical: "quarantined" })}><span>실제 격리됨</span><strong>{formatNumber(listing.summary.quarantined)}</strong></button>
       <button className={physical === "queue_missing" ? "active" : ""} onClick={() => update({ physical: "queue_missing" })}><span>격리 경로 확인</span><strong>{formatNumber(listing.summary.queue_missing)}</strong></button>
     </section>}
-    <section className="table-panel review-queue-panel">
+    <section className="table-panel review-queue-panel" aria-busy={pending}>
       <div className="table-summary"><span>현재 조건 <strong>{formatNumber(listing?.total_visible ?? 0)}</strong>건{listing?.items.length ? ` · ${formatNumber(offset + 1)}–${formatNumber(offset + listing.items.length)}번째 표시` : ""}</span><span>여기서는 파일을 바꾸지 않습니다 · 비교·검사 화면에서 처분</span></div>
       {!listing ? <Loading /> : listing.items.length ? <div className="review-queue-list">{listing.items.map((item, index) => <article key={`${item.kind}-${item.review_id ?? item.path}-${index}`}>
         <span className={`queue-kind queue-kind-${item.physical_state}`}>{item.physical_state === "relation_only" ? "관계 검토 · 미격리" : item.physical_state === "quarantined" ? "격리됨" : "격리 경로 확인"}</span>
@@ -619,10 +622,9 @@ function TitleReview() {
   const [planning, setPlanning] = useState(false);
   const [pendingJob, setPendingJob] = useState<PendingTitleJob>();
   const [jobNotice, setJobNotice] = useState<{ job_id: string; message: string }>();
-  const listingRequestVersion = useRef(0);
+  const { track } = useLatestRequest();
 
   const load = (preservePosition = false) => {
-    const requestVersion = ++listingRequestVersion.current;
     const params = new URLSearchParams({
       search: submittedSearch,
       status,
@@ -633,13 +635,7 @@ function TitleReview() {
     if (cursor) params.set("cursor", cursor);
     setError("");
     if (!preservePosition) setListing(undefined);
-    api<TitleListing>(`/api/review/titles?${params}`)
-      .then((value) => {
-        if (requestVersion === listingRequestVersion.current) setListing(value);
-      })
-      .catch((reason) => {
-        if (requestVersion === listingRequestVersion.current) setError(reason.message);
-      });
+    track(api<TitleListing>(`/api/review/titles?${params}`), setListing, setError);
   };
   useEffect(() => { load(); }, [submittedSearch, status, sort, direction, cursor]);
 
@@ -1011,6 +1007,7 @@ function VolumeReview() {
     setCursor(null);
     setCursorHistory([]);
   };
+  const { track } = useLatestRequest();
   const load = (preservePosition = false) => {
     const params = new URLSearchParams({
       search: submittedSearch,
@@ -1022,9 +1019,7 @@ function VolumeReview() {
     if (cursor) params.set("cursor", cursor);
     setError("");
     if (!preservePosition) setListing(undefined);
-    api<VolumeListing>(`/api/review/volumes?${params}`)
-      .then(setListing)
-      .catch((reason) => setError(reason.message));
+    track(api<VolumeListing>(`/api/review/volumes?${params}`), setListing, setError);
   };
   useEffect(load, [submittedSearch, classification, sort, direction, cursor]);
 
@@ -1351,12 +1346,11 @@ function DedupReports() {
   const [kind, setKind] = useState<"all" | "dedup" | "strong_candidates" | "cleanup">("all");
   const [cursor, setCursor] = useState("");
   const [error, setError] = useState("");
+  const { track, pending } = useLatestRequest();
   const load = () => {
     const query = new URLSearchParams({ search: submittedSearch, kind, limit: "20" });
     if (cursor) query.set("cursor", cursor);
-    api<DedupReportListing>(`/api/reports/dedup?${query}`)
-      .then((result) => { setData(result); setError(""); })
-      .catch((reason) => setError(reason.message));
+    track(api<DedupReportListing>(`/api/reports/dedup?${query}`), (result) => { setData(result); setError(""); }, setError);
   };
   useEffect(load, [submittedSearch, kind, cursor]);
   return <>
@@ -1379,7 +1373,7 @@ function DedupReports() {
       </select>
     </section>
     {error && <div className="inline-error">{error}</div>}
-    <section className="panel">
+    <section className="panel" aria-busy={pending}>
       <div className="panel-title">
         <div><span className="eyebrow">DEDUP LOGS</span><h2>누적 보고서</h2></div>
         <span>{formatNumber(data?.total ?? 0)}개</span>

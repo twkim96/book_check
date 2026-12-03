@@ -216,6 +216,7 @@ def test_folder_explorer_distinguishes_registered_and_auxiliary_files(tmp_path):
     listing = folder_listing(state_db, house, search="검사 작품")
     assert listing["total"] == 1
     assert listing["items"][0]["file_count"] == 2
+    assert listing["items"][0]["core_title_count"] == len(listing["items"][0]["core_titles"]) >= 1
     detail = folder_detail(state_db, house, str(folder))
     assert detail["registered_count"] == 2
     assert detail["unregistered_count"] == 1
@@ -224,6 +225,26 @@ def test_folder_explorer_distinguishes_registered_and_auxiliary_files(tmp_path):
     assert detail["actions"]["move"] is False
 
     assert _snapshot(state_db, house, temp) == before
+
+
+def test_folder_listing_sends_a_few_core_titles_with_the_total(tmp_path, monkeypatch):
+    import library_explorer
+
+    titles = [f"작품{index:02d}" for index in range(12)]
+    folder = {
+        "path": str(tmp_path / "root"), "name": "root", "relative_path": "root",
+        "file_count": 12, "total_size": 1, "core_titles": titles, "work_bucket_ids": [],
+        "variant_ids": [], "sample_files": [], "mixed_core": True, "mixed_work": False,
+        "depth": 1, "managed_folder_id": None, "managed_work_title": None,
+    }
+    monkeypatch.setattr(library_explorer, "_folder_snapshot", lambda *_: [folder])
+
+    [item] = library_explorer.folder_listing(tmp_path / "db", tmp_path)["items"]
+    assert item["core_titles"] == titles[:3]
+    assert item["core_title_count"] == 12
+    # Search still sees every title, and the cached snapshot is not trimmed.
+    assert library_explorer.folder_listing(tmp_path / "db", tmp_path, search="작품11")["total"] == 1
+    assert folder["core_titles"] == titles
 
 
 def test_quarantine_explorer_shows_tracked_and_untracked_bytes(tmp_path):

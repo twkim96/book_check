@@ -2105,7 +2105,12 @@ def create_app(
         except ValueError:
             candidate = None
         if candidate is not None and candidate.is_file():
-            return send_from_directory(config.frontend_dist, path)
+            response = send_from_directory(config.frontend_dist, path)
+            if path.startswith("assets/"):
+                # Vite puts a content hash in every asset name; a new build
+                # gets new names, so the browser never needs to revalidate.
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            return response
         return index_response()
 
     return app

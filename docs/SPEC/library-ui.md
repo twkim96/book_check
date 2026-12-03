@@ -16,9 +16,9 @@
 | `/reports/dedup` | 과거 TXT와 새 구조화 JSON 보고서 조회·검색·내보내기 |
 | `/settings` | 색상·사용자 프리셋 |
 
-파일 목록은 활성/비활성·house/temp/queue, 좌표, work/variant, fingerprint·review·decision·operation을 보여준다. 폴더 목록은 DB projection을 사용하고 상세에서만 실제 도서·미등록 부속 파일을 구분한다. 격리는 committed journal과 실제 inventory를 대조해 보관·누락·미추적·삭제 이력을 구별한다. 퇴역 가상 경로와 이미 해소된 과거 destination을 현재 격리 파일로 세지 않는다. 기본은 실제 보관이며 삭제 이력은 명시 선택한다.
+파일 목록은 활성/비활성·house/temp/queue, 좌표, work/variant, fingerprint·review·decision·operation을 보여준다. 폴더 목록은 DB projection을 사용하고 상세에서만 실제 도서·미등록 부속 파일을 구분한다. 목록 행은 대표 제목 3개와 전체 수(`외 N개`)만 받는다. 작품·검토 큐·제목/분권 검토·보고서·파일/폴더/격리 목록은 가장 최근 요청의 응답만 반영하고, 새 응답을 기다리는 동안 기존 목록을 흐리게 두고 "갱신 중"을 표시한다(`aria-busy`). 격리는 committed journal과 실제 inventory를 대조해 보관·누락·미추적·삭제 이력을 구별한다. 퇴역 가상 경로와 이미 해소된 과거 destination을 현재 격리 파일로 세지 않는다. 기본은 실제 보관이며 삭제 이력은 명시 선택한다.
 
-목록은 SQLite read model의 페이지 조회를 사용한다. 폴더 projection은 실제 상태 갱신에서 새로 계산하고 실제 walk에는 상한이 있다. 대시보드 기본 통계와 서비스 preview는 독립 표시하며 화면을 열 때마다 full integrity/house identity를 재검사하지 않는다. 플랫폼 preview는 짧게 공유하지만 실제 mutation preflight와 사후 Doctor는 유지한다.
+목록은 SQLite read model의 페이지 조회를 사용한다. 폴더 projection은 실제 상태 갱신에서 새로 계산하고 실제 walk에는 상한이 있다. 대시보드 기본 통계와 서비스 preview는 독립 표시하며 화면을 열 때마다 full integrity/house identity를 재검사하지 않는다. 플랫폼 preview는 15초 동안 공유하고, 그 뒤 5분 안의 값은 즉시 보여주며 백그라운드에서 한 번 다시 계산한다. job이 끝나면 캐시를 버리고, 플랫폼 서비스 실행 시작은 새로 계산한 대상 수로 판단하며 실제 mutation preflight와 사후 Doctor는 유지한다.
 
 ## 관계 판정과 격리
 

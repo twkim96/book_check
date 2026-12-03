@@ -149,6 +149,9 @@ input:focus, select:focus { border-color: var(--blue-2); box-shadow: 0 0 0 3px v
 .table-summary { display: flex; justify-content: space-between; padding: 14px 18px; color: var(--muted); border-bottom: 1px solid var(--line-strong); }
 .table-summary strong { color: var(--text); }
 .table-scroll { overflow: auto; max-height: calc(100vh - 290px); }
+/* A list whose newest request is still running is dimmed instead of looking current. */
+[aria-busy="true"] > :not(.table-summary):not(.panel-title):not(.pagination) { opacity: .55; transition: opacity .15s ease; }
+[aria-busy="true"] .table-summary > span:first-child::after { content: " · 갱신 중…"; color: var(--muted); }
 .catalog-toolbar select { width: 220px; }
 .catalog-tabs { display: flex; gap: 6px; margin: -10px 0 18px; padding: 5px; width: fit-content; border: 1px solid var(--line); border-radius: 11px; background: var(--surface-low); }
 .catalog-tabs a { min-width: 84px; padding: 9px 14px; border-radius: 8px; color: var(--muted); text-align: center; text-decoration: none; font-size: 13px; font-weight: 800; }

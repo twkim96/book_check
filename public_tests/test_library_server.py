@@ -540,6 +540,76 @@ def test_platform_service_preview_is_shared_briefly_and_invalidatable(tmp_path, 
     assert calls == ["compute", "compute"]
 
 
+def test_platform_service_preview_serves_recent_stale_counts_while_refreshing(tmp_path, monkeypatch):
+    import threading
+
+    import library_services
+
+    app, _ = _server_fixture(tmp_path)
+    registry = app.extensions["library_service_registry"]
+    clock = [1000.0]
+    monkeypatch.setattr(library_services.time, "monotonic", lambda: clock[0])
+    first = {"platform-update": (1, {})}
+    second = {"platform-update": (2, {})}
+    release = threading.Event()
+    results = iter([first, second])
+    calls = []
+
+    def compute():
+        calls.append("compute")
+        value = next(results)
+        if value is second:
+            assert release.wait(5)
+        return value
+
+    monkeypatch.setattr(registry, "_compute_platform_previews", compute)
+    assert registry._platform_previews() is first
+
+    # Past the fresh window but inside the stale window: no waiting, one refresh.
+    clock[0] += library_services.PLATFORM_PREVIEW_CACHE_SECONDS + 1
+    assert registry._platform_previews() is first
+    assert registry._platform_previews() is first
+    release.set()
+    for _ in range(100):
+        with registry._platform_preview_lock:
+            if not registry._platform_preview_refreshing:
+                break
+        threading.Event().wait(0.01)
+    assert calls == ["compute", "compute"]
+    assert registry._platform_previews() is second
+
+    # A refresh that started before an invalidation must not refill the cache.
+    release.clear()
+    stale = {"platform-update": (3, {})}
+    after = {"platform-update": (4, {})}
+    results = iter([stale, after])
+
+    def compute_slow():
+        value = next(results)
+        if value is stale:
+            assert release.wait(5)
+        return value
+
+    monkeypatch.setattr(registry, "_compute_platform_previews", compute_slow)
+    clock[0] += library_services.PLATFORM_PREVIEW_CACHE_SECONDS + 1
+    assert registry._platform_previews() is second
+    registry._invalidate_platform_previews()
+    release.set()
+    for _ in range(100):
+        with registry._platform_preview_lock:
+            if not registry._platform_preview_refreshing:
+                break
+        threading.Event().wait(0.01)
+    assert registry._platform_preview_cache is None
+    assert registry._platform_previews() is after
+
+    # Too old to show: compute before answering.
+    results = iter([first])
+    monkeypatch.setattr(registry, "_compute_platform_previews", lambda: next(results))
+    clock[0] += library_services.PLATFORM_PREVIEW_STALE_SECONDS + 1
+    assert registry._platform_previews() is first
+
+
 def test_platform_update_preview_includes_durable_metadata_completion_pairs(tmp_path):
     app, _ = _server_fixture(tmp_path)
     registry = app.extensions["library_service_registry"]
@@ -1213,6 +1283,22 @@ def test_job_list_views_omit_heavy_result_but_detail_keeps_it(tmp_path):
     detail = client.get(f"/api/jobs/{job_id}").get_json()["data"]
     assert detail["result"]["files"] == 1
     assert detail["last_event"]["phase"] == "scanner_result"
+
+
+def test_hashed_frontend_assets_are_cached_but_index_revalidates(tmp_path):
+    app, _ = _server_fixture(tmp_path)
+    config = app.config["library_server_config"]
+    (config.frontend_dist / "assets").mkdir()
+    (config.frontend_dist / "assets" / "index-abc123.js").write_text("ok", encoding="utf-8")
+    client = app.test_client()
+
+    asset = client.get("/assets/index-abc123.js")
+    assert asset.status_code == 200
+    assert asset.headers["Cache-Control"] == "public, max-age=31536000, immutable"
+    for path in ("/", "/jobs"):
+        page = client.get(path)
+        assert page.status_code == 200
+        assert "immutable" not in page.headers.get("Cache-Control", "")
 
 
 def test_blocked_service_start_returns_current_descriptor(tmp_path):

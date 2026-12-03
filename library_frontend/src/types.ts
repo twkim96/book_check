@@ -756,7 +756,9 @@ export interface ExplorerFolder {
   relative_path: string;
   file_count: number;
   total_size: number;
+  /** In folder lists only the first few; core_title_count has the total. */
   core_titles: string[];
+  core_title_count?: number;
   work_bucket_ids: number[];
   variant_ids: number[];
   sample_files: string[];

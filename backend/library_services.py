@@ -18,6 +18,10 @@ from project_paths import FILE_INDEX, HOUSE_DIR, PROJECT_ROOT, STATE_DB, TEMP_DI
 
 SUPPORTED_EXTENSIONS = frozenset({".txt", ".epub", ".pdf"})
 PLATFORM_PREVIEW_CACHE_SECONDS = 15.0
+# Past the fresh window a preview younger than this is still shown while a
+# background refresh runs, so the services page does not wait seconds for
+# display-only counts.  Starting a platform job always recomputes.
+PLATFORM_PREVIEW_STALE_SECONDS = 300.0
 _PLATFORM_PROGRESS_THROTTLE_PHASES = frozenset({
     "progress",
     "auth_progress",
@@ -232,6 +236,9 @@ class LibraryServiceRegistry:
         self._platform_preview_lock = threading.RLock()
         self._platform_preview_cache: dict[str, tuple[int, dict]] | None = None
         self._platform_preview_deadline = 0.0
+        self._platform_preview_computed_at = 0.0
+        self._platform_preview_generation = 0
+        self._platform_preview_refreshing = False
         self.handlers: dict[str, Callable] = {
             "folderling": self._run_folderling,
             "scanner": self._run_scanner,
@@ -454,23 +461,56 @@ class LibraryServiceRegistry:
             ),
         }
 
+    def _store_platform_previews(self, previews, computed_at: float) -> None:
+        self._platform_preview_cache = previews
+        self._platform_preview_computed_at = computed_at
+        self._platform_preview_deadline = computed_at + PLATFORM_PREVIEW_CACHE_SECONDS
+
     def _platform_previews(self) -> dict[str, tuple[int, dict]]:
         now = time.monotonic()
         with self._platform_preview_lock:
+            cached = self._platform_preview_cache
+            if cached is not None and now < self._platform_preview_deadline:
+                return cached
             if (
-                self._platform_preview_cache is not None
-                and now < self._platform_preview_deadline
+                cached is not None
+                and now - self._platform_preview_computed_at < PLATFORM_PREVIEW_STALE_SECONDS
             ):
-                return self._platform_preview_cache
+                self._refresh_platform_previews_in_background()
+                return cached
+            started = time.monotonic()
             previews = self._compute_platform_previews()
-            self._platform_preview_cache = previews
-            self._platform_preview_deadline = time.monotonic() + PLATFORM_PREVIEW_CACHE_SECONDS
+            self._store_platform_previews(previews, started)
+            self._platform_preview_generation += 1
             return previews
+
+    def _refresh_platform_previews_in_background(self) -> None:
+        # Caller holds the lock.  One refresh at a time; a result computed
+        # before an invalidation is dropped because it may predate a job.
+        if self._platform_preview_refreshing:
+            return
+        self._platform_preview_refreshing = True
+        generation = self._platform_preview_generation
+
+        def refresh() -> None:
+            started = time.monotonic()
+            try:
+                previews = self._compute_platform_previews()
+            except Exception:
+                previews = None
+            with self._platform_preview_lock:
+                self._platform_preview_refreshing = False
+                if previews is not None and generation == self._platform_preview_generation:
+                    self._store_platform_previews(previews, started)
+
+        threading.Thread(target=refresh, name="platform-preview-refresh", daemon=True).start()
 
     def _invalidate_platform_previews(self) -> None:
         with self._platform_preview_lock:
             self._platform_preview_cache = None
             self._platform_preview_deadline = 0.0
+            self._platform_preview_computed_at = 0.0
+            self._platform_preview_generation += 1
 
     def _platform_preview(self, service_id: str) -> tuple[int, dict]:
         return self._platform_previews()[service_id]
@@ -684,6 +724,9 @@ class LibraryServiceRegistry:
         ]
 
     def start(self, service_id: str, *, source: str) -> dict:
+        if service_id.startswith("platform-") or service_id == "novelpia-auth-retry":
+            # A shown preview may be a few minutes old; decide on current rows.
+            self._invalidate_platform_previews()
         descriptor = self.descriptor(service_id)
         if not descriptor["ready"]:
             raise ServiceBlocked(descriptor)

@@ -760,6 +760,9 @@ def _folder_snapshot(state_db: os.PathLike | str, house_dir: os.PathLike | str) 
     return output
 
 
+_FOLDER_LIST_CORE_TITLES = 3
+
+
 def folder_listing(
     state_db: os.PathLike | str,
     house_dir: os.PathLike | str,
@@ -803,12 +806,20 @@ def folder_listing(
         "depth": lambda item: (item["depth"], item["name"].casefold()),
     }
     items.sort(key=keys[sort], reverse=direction == "desc")
-    return _page(
+    page = _page(
         items,
         offset=_offset(cursor),
         limit=_bounded_limit(limit, 200),
         extra={"search": search, "state": state, "sort": sort, "direction": direction},
     )
+    # A root-like folder can hold thousands of core titles; the list shows a
+    # few and the count. Copies keep the shared snapshot cache intact.
+    page["items"] = [
+        {**item, "core_titles": item["core_titles"][:_FOLDER_LIST_CORE_TITLES],
+         "core_title_count": len(item["core_titles"])}
+        for item in page["items"]
+    ]
+    return page
 
 
 def file_destination_candidates(
