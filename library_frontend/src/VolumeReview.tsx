@@ -72,6 +72,15 @@ export function VolumeReview() {
   const [cursor, setCursor] = useState<string | null>(null);
   const [cursorHistory, setCursorHistory] = useState<(string | null)[]>([]);
   const [activeCase, setActiveCase] = useState<VolumeCase>();
+  const [openingCaseId, setOpeningCaseId] = useState<string>();
+  const openCase = (caseId: string) => {
+    setOpeningCaseId(caseId);
+    setError("");
+    api<VolumeCase>(`/api/review/volumes/${encodeURIComponent(caseId)}`)
+      .then(setActiveCase)
+      .catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "구성을 불러오지 못했습니다."))
+      .finally(() => setOpeningCaseId(undefined));
+  };
   const [pendingJob, setPendingJob] = useState<PendingVolumeJob>();
   const [jobNotice, setJobNotice] = useState<{ job_id: string; message: string }>();
   const [error, setError] = useState("");
@@ -193,18 +202,20 @@ export function VolumeReview() {
                     {item.approved_duplicate_coordinates.length > 0 && <small className="safe-note">승인된 동일 권 판본 {item.approved_duplicate_coordinates.join(", ")}</small>}
                     {item.missing_coordinates.length > 0 && <small className="collision">누락 {item.missing_coordinates.slice(0, 8).join(", ")}{item.missing_coordinates.length > 8 ? "…" : ""}</small>}
                   </td>
-                  <td><button className="button secondary" disabled={Boolean(pendingJob)} onClick={() => setActiveCase(item)}>구성 보기</button></td>
+                  <td><button className="button secondary" disabled={Boolean(pendingJob) || Boolean(openingCaseId)} onClick={() => openCase(item.case_id)}>{openingCaseId === item.case_id ? "불러오는 중…" : "구성 보기"}</button></td>
                 </tr>
               ))}</tbody>
             </table>
           </div>
           <div className="pagination">
-            <button className="button secondary" disabled={!cursorHistory.length} onClick={() => {
+            <button className="button secondary" disabled={pending || !cursorHistory.length} onClick={() => {
               const history = [...cursorHistory];
               setCursor(history.pop() ?? null);
               setCursorHistory(history);
             }}>이전</button>
-            <button className="button secondary" disabled={!listing.next_cursor} onClick={() => {
+            <button className="button secondary" disabled={pending || !listing.next_cursor} onClick={() => {
+              // The shown page is older than cursor only when that page failed: retry it.
+              if (listing.next_cursor === cursor) { load(); return; }
               setCursorHistory((history) => [...history, cursor]);
               setCursor(listing.next_cursor);
             }}>다음</button>

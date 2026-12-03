@@ -137,8 +137,11 @@ export interface VolumeCase {
   items: VolumeItem[];
 }
 
+/** A listed case: the file list comes with the single-case read. */
+export type VolumeCaseSummary = Omit<VolumeCase, "items">;
+
 export interface VolumeListing {
-  items: VolumeCase[];
+  items: VolumeCaseSummary[];
   total: number;
   summary: Record<VolumeClassification, number>;
   limit: number;

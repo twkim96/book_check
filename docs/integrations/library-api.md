@@ -16,6 +16,7 @@
 | GET `/api/catalog`, `/api/review/queue` | 작품·검토 projection; 검토 `audience=human` 기본값, `ai_followup`·`preserve`·`all` 보기 및 `audience_counts`. 검토 큐는 `cursor`/`next_cursor` offset 페이지(최대 100건)이고 DB 항목에 `candidate_file_id`·`reference_file_id`를 싣는다 |
 | GET `/api/explorer/files`, `/files/<id>`, `/compare`, `/folders`, `/quarantine` | explorer prefix 아래 조회·상세·비교. `/folders` 목록 행의 `core_titles`는 최대 3개이고 전체 수는 `core_title_count` |
 | POST `/api/review/titles/{preview,plan,apply}` | 제목 재입고 계획·승인 |
+| GET `/api/review/volumes`, `/api/review/volumes/<case_id>` | 분권 케이스 목록(케이스별 파일 배열 `items` 제외)·단건(파일 배열 포함) |
 | POST `/api/review/volumes/{preview,apply}` | 시리즈 구성·이동 계획 |
 | POST `/api/management/relationships/{preview,apply}` | 현재 fingerprint의 사람 관계 |
 | POST `/api/management/quarantine/...`, `/files/relocate/...`, `/folders/...`, `/works/...` | management prefix 아래 격리·복원·purge·폴더·work 계획/변경 |

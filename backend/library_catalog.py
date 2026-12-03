@@ -327,6 +327,12 @@ def review_queue_listing(
             FROM review_items r
             LEFT JOIN files candidate ON candidate.file_id = r.candidate_file_id
             LEFT JOIN files reference ON reference.file_id = r.reference_file_id
+            -- Only rows the loop below can emit: open ones, or closed ones that
+            -- still point at a physical queue file (most history is neither).
+            WHERE r.state IN ('pending', 'deferred')
+               OR r.queue_path IS NOT NULL
+               OR candidate.source = 'queue'
+               OR reference.source = 'queue'
             ORDER BY r.created_at DESC, r.review_id DESC
         """).fetchall()
         for row in rows:

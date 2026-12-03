@@ -688,6 +688,24 @@ def test_platform_preview_is_dropped_when_any_job_finishes(tmp_path, monkeypatch
     registry._note_finished_jobs([{"finished_at": "2026-12-03T01:05:00+00:00"}])
     assert registry._platform_preview_cache is None
 
+    # A request still holding the older job list must not rewind the mark
+    # and drop the newer cache.
+    registry._platform_previews()
+    registry._note_finished_jobs([{"finished_at": "2026-12-03T01:00:00+00:00"}])
+    assert registry._platform_preview_cache is not None
+
+
+def test_single_platform_service_descriptor_also_drops_cache_after_a_job(tmp_path, monkeypatch):
+    app, _ = _server_fixture(tmp_path)
+    registry = app.extensions["library_service_registry"]
+    monkeypatch.setattr(registry, "_compute_platform_previews", lambda: {"platform-update": (1, {})})
+    registry._platform_previews()
+    finished = [{"job_id": "a", "state": "succeeded", "finished_at": "2026-12-03T02:00:00+00:00"}]
+    monkeypatch.setattr(registry.runner, "list", lambda limit=50: finished)
+    monkeypatch.setattr(registry, "_doctor_state", lambda: (True, 0, 0))
+    registry.descriptor("folderling")
+    assert registry._platform_preview_cache is None
+
 
 def test_platform_update_preview_includes_durable_metadata_completion_pairs(tmp_path):
     app, _ = _server_fixture(tmp_path)
@@ -3047,3 +3065,44 @@ def test_job_store_list_reuses_parses_but_sees_rewrites_and_removals(tmp_path):
     (store.jobs_dir / f"{second['job_id']}.json").unlink()
     assert [r["job_id"] for r in store.list(limit=10)] == [first["job_id"]]
     assert set(store._parsed) == {f"{first['job_id']}.json"}
+
+
+def test_job_store_get_sees_updates_and_events_keep_the_newest_valid_lines(tmp_path):
+    store = JobStore(tmp_path / "runtime")
+    job = store.create("unit", {})
+    assert store.get(job["job_id"])["state"] == "queued"
+    store.update(job["job_id"], state="running")
+    assert store.get(job["job_id"])["state"] == "running"
+    for index in range(5):
+        store.append_event(job["job_id"], {"phase": "step", "index": index})
+    events_path = Path(store.get(job["job_id"])["event_path"])
+    with events_path.open("a", encoding="utf-8") as stream:
+        stream.write("not json\n[1, 2]\n")
+    newest = store.events(job["job_id"], limit=3)
+    assert [event["index"] for event in newest] == [2, 3, 4]
+    assert [event["index"] for event in store.events(job["job_id"], limit=None)] == [0, 1, 2, 3, 4]
+
+
+def test_index_counts_are_reused_until_the_index_is_rewritten(tmp_path):
+    index = tmp_path / "file_index.json"
+    index.write_text(json.dumps({"entries": [{"type": "file"}, {"type": "dir"}]}), encoding="utf-8")
+    assert library_server._index_counts(index)["files"] == 1
+    replacement = tmp_path / "file_index.json.tmp"
+    replacement.write_text(json.dumps({"entries": [{"type": "file"}] * 3}), encoding="utf-8")
+    replacement.replace(index)
+    counts = library_server._index_counts(index)
+    assert counts["files"] == 3 and counts["directories"] == 0
+    index.unlink()
+    assert library_server._index_counts(index)["exists"] is False
+
+
+def test_volume_listing_leaves_file_lists_to_the_single_case_read(tmp_path):
+    app, _ = _server_fixture(tmp_path)
+    provider = app.extensions["library_volume_provider"]
+    case = {"case_id": "c1", "display_title": "작품", "file_count": 2, "items": [{"file_id": "a"}, {"file_id": "b"}]}
+    provider.list_cases = lambda **_: {"items": [case], "total": 1}
+    provider.get_case = lambda case_id: case
+    client = app.test_client()
+    [listed] = client.get("/api/review/volumes").get_json()["data"]["items"]
+    assert "items" not in listed and listed["file_count"] == 2
+    assert client.get("/api/review/volumes/c1").get_json()["data"]["items"] == case["items"]

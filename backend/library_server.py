@@ -579,9 +579,29 @@ def _count_supported(root: Path, *, intake_only: bool = False) -> int:
     return count
 
 
+# index path -> ((inode, size, mtime_ns), counts): the index is several MB
+# and only changes when a scan rewrites it.
+_INDEX_COUNTS_CACHE: dict[str, tuple[tuple[int, int, int], dict]] = {}
+
+
 def _index_counts(index_path: Path) -> dict:
-    if not index_path.is_file():
+    try:
+        stat = index_path.stat()
+    except OSError:
+        stat = None
+    if stat is None or not index_path.is_file():
         return {"exists": False, "files": 0, "directories": 0, "generated_at": None}
+    key = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    cached = _INDEX_COUNTS_CACHE.get(str(index_path))
+    if cached and cached[0] == key:
+        return dict(cached[1])
+    counts = _read_index_counts(index_path)
+    if not counts.get("invalid"):
+        _INDEX_COUNTS_CACHE[str(index_path)] = (key, counts)
+    return dict(counts)
+
+
+def _read_index_counts(index_path: Path) -> dict:
     try:
         payload = json.loads(index_path.read_text(encoding="utf-8"))
         entries = payload.get("entries") or []
@@ -1926,6 +1946,15 @@ def create_app(
             sort=request.args.get("sort", "classification"),
             direction=request.args.get("direction", "asc"),
         )
+        # The table shows case summaries; each case's file list (most of the
+        # payload) is read from /api/review/volumes/<case_id> when opened.
+        result = {
+            **result,
+            "items": [
+                {key: value for key, value in case.items() if key != "items"}
+                for case in result["items"]
+            ],
+        }
         return jsonify({"ok": True, "data": result})
 
     @app.get("/api/review/volumes/<case_id>")

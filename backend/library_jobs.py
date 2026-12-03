@@ -123,7 +123,22 @@ class JobStore:
             path = self._path(job_id)
             if not path.is_file():
                 raise KeyError(job_id)
-            return json.loads(path.read_text(encoding="utf-8"))
+            try:
+                return self._read(path)
+            except FileNotFoundError:
+                raise KeyError(job_id) from None
+
+    def _read(self, path: Path) -> dict:
+        """Shallow copy of the parsed record, reparsed only when the file was
+        replaced (inode/size/mtime).  Caller holds the lock; callers must not
+        mutate nested values in place."""
+        stat = path.stat()
+        key = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        cached = self._parsed.get(path.name)
+        if cached is None or cached[0] != key:
+            cached = (key, json.loads(path.read_text(encoding="utf-8")))
+            self._parsed[path.name] = cached
+        return dict(cached[1])
 
     def update(self, job_id: str, **changes) -> dict:
         with self._lock:
@@ -179,17 +194,22 @@ class JobStore:
         path = Path(record.get("event_path") or "")
         if not path.is_file():
             return []
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        wanted = None if limit is None else max(1, min(int(limit), 2000))
         values = []
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        # Newest first, stopping at the limit: a long run has thousands of
+        # events and the detail view polls for the last few hundred.
+        for line in reversed(lines):
+            if wanted is not None and len(values) >= wanted:
+                break
             try:
                 value = json.loads(line)
             except json.JSONDecodeError:
                 continue
             if isinstance(value, dict):
                 values.append(value)
-        if limit is None:
-            return values
-        return values[-max(1, min(int(limit), 2000)):]
+        values.reverse()
+        return values
 
     def _all_records(self) -> list[dict]:
         """Every record, newest first.  Each is a shallow copy of a parse that
@@ -199,16 +219,10 @@ class JobStore:
         seen = set()
         for path in self.jobs_dir.glob("*.json"):
             try:
-                stat = path.stat()
-                key = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
-                cached = self._parsed.get(path.name)
-                if cached is None or cached[0] != key:
-                    cached = (key, json.loads(path.read_text(encoding="utf-8")))
-                    self._parsed[path.name] = cached
+                records.append(self._read(path))
             except (OSError, json.JSONDecodeError):
                 continue
             seen.add(path.name)
-            records.append(dict(cached[1]))
         for name in self._parsed.keys() - seen:
             del self._parsed[name]
         records.sort(key=lambda item: item.get("created_at") or "", reverse=True)

@@ -245,7 +245,7 @@ class LibraryServiceRegistry:
         self._platform_preview_generation = 0
         self._platform_preview_refreshing = False
         self._platform_preview_retry_at = 0.0
-        self._platform_preview_jobs_mark: str | None = None
+        self._platform_preview_jobs_mark = ""
         self.handlers: dict[str, Callable] = {
             "folderling": self._run_folderling,
             "scanner": self._run_scanner,
@@ -282,15 +282,6 @@ class LibraryServiceRegistry:
             and self.temp_dir == TEMP_DIR.resolve()
             and self.index_path == FILE_INDEX.resolve()
             and self.project_root == PROJECT_ROOT.resolve()
-        )
-
-    def _active_job(self):
-        return next(
-            (
-                record for record in self.runner.list(limit=200)
-                if record.get("state") in ACTIVE_STATES
-            ),
-            None,
         )
 
     def _latest_job(self, definition: ServiceDefinition, *, jobs=None):
@@ -333,14 +324,16 @@ class LibraryServiceRegistry:
             # selected service validates with the default fail-closed path when
             # the job actually starts.
             decision_store.validate_schema(conn, check_integrity=False)
-            titles = platform_catalog.discover_catalog_titles(conn)
-            stats = platform_catalog._stats_by_title(conn)
+            # Every count below reads the same rows: load them once.
+            snapshot = platform_catalog.load_catalog_snapshot(conn)
+            titles = snapshot.titles
+            stats = snapshot.stats
             current = platform_catalog.utc_now()
             update_targets = platform_catalog.select_refresh_targets(
-                conn, limit=None, now=current
+                conn, limit=None, now=current, snapshot=snapshot
             )
             retry_targets = platform_catalog.select_refresh_targets(
-                conn, limit=None, now=current, failed_retry=True
+                conn, limit=None, now=current, failed_retry=True, snapshot=snapshot
             )
             existing_targets = []
             for title in sorted(titles, key=lambda item: item.title_key):
@@ -355,10 +348,10 @@ class LibraryServiceRegistry:
                 if platforms:
                     existing_targets.append((title, platforms))
             metadata_targets = platform_catalog.select_metadata_backfill_targets(
-                conn, limit=None
+                conn, limit=None, snapshot=snapshot
             )
             identity_targets = platform_catalog.select_metadata_identity_targets(
-                conn, limit=None
+                conn, limit=None, snapshot=snapshot
             )
             completion_pairs = set()
             completion_review_pairs = set()
@@ -391,7 +384,7 @@ class LibraryServiceRegistry:
             else:
                 cutoff = platform_catalog._parse_time(state["cutoff"])
                 novelpia_targets = platform_catalog.select_authenticated_novelpia_targets(
-                    conn, limit=None, attempted_before=cutoff
+                    conn, limit=None, attempted_before=cutoff, snapshot=snapshot
                 )
                 novelpia_preview = {
                     "dry_run": True,
@@ -474,6 +467,7 @@ class LibraryServiceRegistry:
         self._platform_preview_cache = previews
         self._platform_preview_computed_at = computed_at
         self._platform_preview_deadline = time.monotonic() + PLATFORM_PREVIEW_CACHE_SECONDS
+        self._platform_preview_retry_at = 0.0
 
     def _cached_platform_previews(self):
         # Caller holds the state lock.  None means the caller must compute.
@@ -529,12 +523,14 @@ class LibraryServiceRegistry:
             finally:
                 with self._platform_preview_lock:
                     self._platform_preview_refreshing = False
-                    if previews is None:
+                    if generation != self._platform_preview_generation:
+                        pass  # invalidated or replaced meanwhile: neither store nor pause
+                    elif previews is None:
                         # Keep showing the recent value; retry after a pause.
                         self._platform_preview_retry_at = (
                             time.monotonic() + PLATFORM_PREVIEW_CACHE_SECONDS
                         )
-                    elif generation == self._platform_preview_generation:
+                    else:
                         self._store_platform_previews(previews, started)
 
         try:
@@ -558,10 +554,11 @@ class LibraryServiceRegistry:
         management jobs change the titles the counts come from."""
         mark = max((str(record.get("finished_at") or "") for record in jobs), default="")
         with self._platform_preview_lock:
-            previous = self._platform_preview_jobs_mark
-            self._platform_preview_jobs_mark = mark
-        if previous is not None and mark != previous:
-            self._invalidate_platform_previews()
+            # Only move forward: a request holding an older job list must not
+            # rewind the mark and drop a newer cache.
+            if mark > self._platform_preview_jobs_mark:
+                self._platform_preview_jobs_mark = mark
+                self._invalidate_platform_previews()
 
     def _platform_preview(self, service_id: str) -> tuple[int, dict]:
         return self._platform_previews()[service_id]
@@ -595,12 +592,17 @@ class LibraryServiceRegistry:
             raise KeyError(service_id)
         definition = self.definitions[service_id]
         if context is None:
+            jobs = self.runner.list(limit=200)
             context = {
-                "jobs": self.runner.list(limit=200),
-                "active": self._active_job(),
+                "jobs": jobs,
+                "active": next(
+                    (record for record in jobs if record.get("state") in ACTIVE_STATES),
+                    None,
+                ),
                 "platform_previews": {},
                 "platform_error": None,
             }
+            self._note_finished_jobs(jobs)
             (
                 context["doctor_ok"],
                 context["doctor_issue_count"],

@@ -2,7 +2,7 @@ import { Fragment, useEffect, useState, type FormEvent } from "react";
 import { NavLink, useSearchParams } from "react-router-dom";
 import { api } from "./api";
 import { formatDateTime, formatNumber } from "./format";
-import { ACTIVE_JOB_STATES, TERMINAL_JOB_STATES, jobOutcome, jobOutcomeMessage, useJobOutcome } from "./jobOutcome";
+import { TERMINAL_JOB_STATES, jobOutcome, jobOutcomeMessage, useJobOutcome } from "./jobOutcome";
 import { useLatestRequest } from "./latestRequest";
 import { CatalogExplorer, CatalogTabs, type CatalogTab } from "./Explorer";
 import { GeneralBookDetails } from "./GeneralBookMetadata";
@@ -54,7 +54,8 @@ function WorksCatalog() {
     track(api<CatalogListing>(`/api/catalog?${query}`), (value) => { setListing(value); setError(""); }, setError);
   };
   useEffect(load, [search, status, cursor]);
-  useJobOutcome(jobNotice && ACTIVE_JOB_STATES.includes(jobNotice.state) ? jobNotice.job_id : undefined, (record) => {
+  // By id even if the 202 reply is already terminal (fast DB-only jobs); same id never re-polls.
+  useJobOutcome(jobNotice?.job_id, (record) => {
     if (jobOutcome(record) === "not_applied") { setJobNotice(undefined); setError(jobOutcomeMessage(record, "작품 관계")); return; }
     setJobNotice(record);
     load();

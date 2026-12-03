@@ -1396,6 +1396,26 @@ def preview_catalog_refresh(
         conn.close()
 
 
+@dataclass(frozen=True)
+class CatalogSnapshot:
+    """Rows every target selector reads.  Load once to count several
+    selections against the same state (the services page does five)."""
+
+    titles: List[CatalogTitle]
+    stats: Dict[str, Dict[str, sqlite3.Row]]
+    title_rows: Dict[str, sqlite3.Row]
+    tombstones: Dict[Tuple[str, str], Dict[str, object]]
+
+
+def load_catalog_snapshot(conn: sqlite3.Connection) -> CatalogSnapshot:
+    return CatalogSnapshot(
+        titles=discover_catalog_titles(conn),
+        stats=_stats_by_title(conn),
+        title_rows=_catalog_title_rows(conn),
+        tombstones=_load_identity_tombstones(conn),
+    )
+
+
 def select_refresh_targets(
     conn: sqlite3.Connection,
     *,
@@ -1406,10 +1426,12 @@ def select_refresh_targets(
     force: bool = False,
     failed_retry: bool = False,
     failure_retry_cutoff: Optional[datetime] = None,
+    snapshot: Optional[CatalogSnapshot] = None,
 ) -> List[RefreshTarget]:
+    snapshot = snapshot or load_catalog_snapshot(conn)
     return _refresh_targets(
-        discover_catalog_titles(conn),
-        _stats_by_title(conn),
+        snapshot.titles,
+        snapshot.stats,
         limit=limit,
         now=now or utc_now(),
         retry_not_found=retry_not_found,
@@ -1417,8 +1439,8 @@ def select_refresh_targets(
         force=force,
         failed_retry=failed_retry,
         failure_retry_cutoff=failure_retry_cutoff,
-        title_rows=_catalog_title_rows(conn),
-        tombstones=_load_identity_tombstones(conn),
+        title_rows=snapshot.title_rows,
+        tombstones=snapshot.tombstones,
     )
 
 
@@ -1487,21 +1509,18 @@ def select_metadata_backfill_targets(
     conn: sqlite3.Connection,
     *,
     limit: Optional[int] = None,
+    snapshot: Optional[CatalogSnapshot] = None,
 ) -> List[RefreshTarget]:
     """Select successful rows missing a cover, genre, or supported tag snapshot."""
     if limit is not None and limit < 0:
         raise ValueError("limit must be non-negative")
     if limit == 0:
         return []
-    stats = _stats_by_title(conn)
-    title_rows = {
-        row["title_key"]: row
-        for row in conn.execute(
-            "SELECT title_key, query_title, updated_at FROM catalog_titles"
-        )
-    }
+    snapshot = snapshot or load_catalog_snapshot(conn)
+    stats = snapshot.stats
+    title_rows = snapshot.title_rows
     targets = []
-    for title in sorted(discover_catalog_titles(conn), key=lambda item: item.title_key):
+    for title in sorted(snapshot.titles, key=lambda item: item.title_key):
         rows = stats.get(title.title_key, {})
         platforms = tuple(
             platform
@@ -1544,21 +1563,18 @@ def select_metadata_identity_targets(
     conn: sqlite3.Connection,
     *,
     limit: Optional[int] = None,
+    snapshot: Optional[CatalogSnapshot] = None,
 ) -> List[RefreshTarget]:
     """Select active successful Series/Kakao rows for remote identity audit."""
     if limit is not None and limit < 0:
         raise ValueError("limit must be non-negative")
     if limit == 0:
         return []
-    stats = _stats_by_title(conn)
-    title_rows = {
-        row["title_key"]: row
-        for row in conn.execute(
-            "SELECT title_key, query_title, updated_at FROM catalog_titles"
-        )
-    }
+    snapshot = snapshot or load_catalog_snapshot(conn)
+    stats = snapshot.stats
+    title_rows = snapshot.title_rows
     targets = []
-    for title in sorted(discover_catalog_titles(conn), key=lambda item: item.title_key):
+    for title in sorted(snapshot.titles, key=lambda item: item.title_key):
         rows = stats.get(title.title_key, {})
         platforms = tuple(
             platform
@@ -3642,17 +3658,19 @@ def select_authenticated_novelpia_targets(
     *,
     limit: Optional[int] = None,
     attempted_before: Optional[datetime] = None,
+    snapshot: Optional[CatalogSnapshot] = None,
 ) -> List[RefreshTarget]:
     """Select triple-miss NovelPia retries with a CAS snapshot."""
     if limit is not None and limit < 0:
         raise ValueError("limit must be non-negative")
     if limit == 0:
         return []
-    stats = _stats_by_title(conn)
-    title_rows = _catalog_title_rows(conn)
-    tombstones = _load_identity_tombstones(conn)
+    snapshot = snapshot or load_catalog_snapshot(conn)
+    stats = snapshot.stats
+    title_rows = snapshot.title_rows
+    tombstones = snapshot.tombstones
     targets = []
-    for title in discover_catalog_titles(conn):
+    for title in snapshot.titles:
         by_platform = stats.get(title.title_key, {})
         if not all(
             by_platform.get(platform) is not None

@@ -6,6 +6,8 @@ import { useModalDismiss } from "./modalDismiss";
 import type { FileDestinationCandidate, FileDestinationListing, FileRelocatePlan, FolderQuarantinePlan, JobRecord, ManagedFolderAdoptPlan, ManagedFolderPlan, ManagedFolderRelocatePlan, PurgePlan, QuarantinePlan, RelationshipPlan, RestorePlan, TitleCase, TitlePlan, TitlePreview, WorkSearchItem, WorkSearchListing } from "./types";
 
 const ModalBusy = createContext(false);
+// Choices made with buttons (work and folder pickers) fire no change event.
+const ModalEdited = createContext<() => void>(() => undefined);
 
 /**
  * busy blocks every way to close (Escape, backdrop, the 닫기 button); a plan
@@ -14,7 +16,7 @@ const ModalBusy = createContext(false);
 export function Modal({ close, children, danger = false, busy = false, hasPlan = false }: { close: () => void; children: ReactNode; danger?: boolean; busy?: boolean; hasPlan?: boolean }) {
   const [edited, setEdited] = useState(false);
   const backdrop = useModalDismiss(close, { busy, keepOnBackdrop: hasPlan || edited });
-  return <ModalBusy.Provider value={busy}><div className="modal-backdrop" {...backdrop}><section className={`modal management-modal${danger ? " management-modal-danger" : ""}`} role="dialog" aria-modal="true" onChange={() => setEdited(true)}>{children}</section></div></ModalBusy.Provider>;
+  return <ModalBusy.Provider value={busy}><ModalEdited.Provider value={() => setEdited(true)}><div className="modal-backdrop" {...backdrop}><section className={`modal management-modal${danger ? " management-modal-danger" : ""}`} role="dialog" aria-modal="true" onChange={() => setEdited(true)}>{children}</section></div></ModalEdited.Provider></ModalBusy.Provider>;
 }
 
 export function Top({ eyebrow, title, close }: { eyebrow: string; title: string; close: () => void }) {
@@ -43,6 +45,7 @@ export function PlanCheck({ sha, blockers }: { sha: string; blockers: string[] }
 }
 
 function WorkPicker({ value, defaultWorkId, changed }: { value: string; defaultWorkId?: number; changed: (value: string) => void }) {
+  const markEdited = useContext(ModalEdited);
   const [query, setQuery] = useState("");
   const [items, setItems] = useState<WorkSearchItem[]>([]);
   const [error, setError] = useState("");
@@ -60,7 +63,7 @@ function WorkPicker({ value, defaultWorkId, changed }: { value: string; defaultW
     <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="작품명 또는 작품 번호로 검색"/>
     {error && <small className="picker-error">{error}</small>}
     <div className="work-picker-results">
-      {items.map((item) => <button type="button" key={item.work_bucket_id} className={String(item.work_bucket_id) === value ? "selected" : ""} onClick={() => changed(String(item.work_bucket_id))}>
+      {items.map((item) => <button type="button" key={item.work_bucket_id} className={String(item.work_bucket_id) === value ? "selected" : ""} onClick={() => { markEdited(); changed(String(item.work_bucket_id)); }}>
         <span><strong>{item.display_title || "제목 미지정"}</strong><small>작품 #{item.work_bucket_id}</small></span>
         <small>파일 {item.active_file_count.toLocaleString("ko-KR")} · 관리 폴더 {item.active_folder_count}</small>
       </button>)}
@@ -70,6 +73,7 @@ function WorkPicker({ value, defaultWorkId, changed }: { value: string; defaultW
 }
 
 function FolderPathPicker({ fileId, value, changed }: { fileId: string; value: string; changed: (value: string) => void }) {
+  const markEdited = useContext(ModalEdited);
   const [query, setQuery] = useState("");
   const [listing, setListing] = useState<FileDestinationListing>();
   const [loading, setLoading] = useState(false);
@@ -87,7 +91,7 @@ function FolderPathPicker({ fileId, value, changed }: { fileId: string; value: s
     <header><div><strong>목적 폴더 선택</strong><small>{listing?.source.core_title ? `현재 core · ${listing.source.core_title}` : "현재 제목과 가까운 폴더를 찾습니다."}</small></div><span>{label}</span></header>
     <div className="destination-search"><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="폴더명·core title·보유 파일명 검색"/>{loading && <small>검색 중…</small>}</div>
     <div className="destination-grid">
-      {listing?.items.map((item: FileDestinationCandidate, index) => <button type="button" key={item.path} className={`${item.path === value ? "selected" : ""}${item.current ? " current" : ""}`} onClick={() => changed(item.path)}>
+      {listing?.items.map((item: FileDestinationCandidate, index) => <button type="button" key={item.path} className={`${item.path === value ? "selected" : ""}${item.current ? " current" : ""}`} onClick={() => { markEdited(); changed(item.path); }}>
         <div className="destination-rank"><b>{item.current ? "현재" : query.trim() ? "검색" : `추천 ${index + 1}`}</b>{item.managed_folder_id && <span>관리</span>}</div>
         <strong>{item.name}</strong>
         <small className="destination-relative">{item.relative_path}</small>

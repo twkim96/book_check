@@ -239,15 +239,17 @@ export function TitleReview() {
             </table>
           </div>
           <div className="pagination">
-            <button className="button secondary" disabled={!cursorHistory.length} onClick={() => {
+            <button className="button secondary" disabled={pending || !cursorHistory.length} onClick={() => {
               if (!confirmDiscardDrafts()) return;
               const history = [...cursorHistory];
               setCursor(history.pop() ?? null);
               setCursorHistory(history);
               setDrafts({});
             }}>이전</button>
-            <button className="button secondary" disabled={!listing.next_cursor} onClick={() => {
+            <button className="button secondary" disabled={pending || !listing.next_cursor} onClick={() => {
               if (!confirmDiscardDrafts()) return;
+              // The shown page is older than cursor only when that page failed: retry it.
+              if (listing.next_cursor === cursor) { setDrafts({}); load(); return; }
               setCursorHistory((history) => [...history, cursor]);
               setCursor(listing.next_cursor);
               setDrafts({});

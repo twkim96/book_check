@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from collections import defaultdict
 from difflib import SequenceMatcher
@@ -27,7 +28,11 @@ MAX_FOLDER_INVENTORY = 5_000
 MAX_QUARANTINE_INVENTORY = 10_000
 MAX_QUARANTINE_RELATED_FILES = 100
 _FOLDER_CACHE: dict[str, tuple[tuple[int, ...], float, list[dict[str, Any]]]] = {}
-_FOLDER_CACHE_TTL = 15.0
+# The DB+WAL signature catches recorded changes; the TTL only bounds how long
+# an unrecorded symlink change can hide.  "실제 상태 갱신" drops the cache.
+_FOLDER_CACHE_TTL = 300.0
+# One cold build at a time: concurrent first requests share its result.
+_FOLDER_CACHE_LOCK = threading.Lock()
 
 
 def _bounded_limit(value: int, maximum: int = 100) -> int:
@@ -663,6 +668,16 @@ def _folder_snapshot(state_db: os.PathLike | str, house_dir: os.PathLike | str) 
     cached = _FOLDER_CACHE.get(cache_key)
     if cached and cached[0] == signature and time.monotonic() - cached[1] < _FOLDER_CACHE_TTL:
         return cached[2]
+    with _FOLDER_CACHE_LOCK:
+        cached = _FOLDER_CACHE.get(cache_key)
+        if cached and cached[0] == signature and time.monotonic() - cached[1] < _FOLDER_CACHE_TTL:
+            return cached[2]
+        output = _build_folder_snapshot(state_db, house_dir)
+        _FOLDER_CACHE[cache_key] = (signature, time.monotonic(), output)
+        return output
+
+
+def _build_folder_snapshot(state_db: os.PathLike | str, house_dir: os.PathLike | str) -> list[dict]:
     house = Path(house_dir).resolve()
     conn = decision_store.connect_state_db_readonly(state_db)
     try:
@@ -690,17 +705,36 @@ def _folder_snapshot(state_db: os.PathLike | str, house_dir: os.PathLike | str) 
     finally:
         conn.close()
     grouped: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        path = Path(str(row["canonical_path"])).resolve()
+    # ~20k files share a few hundred folders: resolve each folder once.  A
+    # file that is itself a symlink still resolves on its own.
+    # folder as stored -> (resolved folder, its name, path under house or None)
+    resolved_folders: dict[str, tuple[str, str, str | None]] = {}
+
+    def folder_info(parent_path: Path) -> tuple[str, str, str | None]:
         try:
-            relative = path.parent.relative_to(house)
+            relative = str(parent_path.relative_to(house))
         except ValueError:
+            relative = None
+        return str(parent_path), parent_path.name, relative
+
+    for row in rows:
+        text = str(row["canonical_path"])
+        if os.path.islink(text):
+            resolved_file = Path(text).resolve()
+            parent, parent_name, relative = folder_info(resolved_file.parent)
+            file_name = resolved_file.name
+        else:
+            folder, file_name = os.path.split(os.path.normpath(os.path.abspath(text)))
+            info = resolved_folders.get(folder)
+            if info is None:
+                info = resolved_folders[folder] = folder_info(Path(folder).resolve())
+            parent, parent_name, relative = info
+        if relative is None:
             continue
-        parent = str(path.parent)
         item = grouped.setdefault(parent, {
             "path": parent,
-            "name": path.parent.name,
-            "relative_path": str(relative),
+            "name": parent_name,
+            "relative_path": relative,
             "file_count": 0,
             "total_size": 0,
             "core_titles": set(),
@@ -720,7 +754,7 @@ def _folder_snapshot(state_db: os.PathLike | str, house_dir: os.PathLike | str) 
         if row["variant_id"] is not None:
             item["variant_ids"].add(int(row["variant_id"]))
         if len(item["sample_files"]) < 5:
-            item["sample_files"].append(path.name)
+            item["sample_files"].append(file_name)
     for row in managed_rows:
         path = Path(str(row["canonical_path"]))
         try:
@@ -756,7 +790,6 @@ def _folder_snapshot(state_db: os.PathLike | str, house_dir: os.PathLike | str) 
             "mixed_work": len(item["work_bucket_ids"]) > 1,
             "depth": len(Path(item["relative_path"]).parts),
         })
-    _FOLDER_CACHE[cache_key] = (signature, time.monotonic(), output)
     return output
 
 
@@ -1098,28 +1131,49 @@ def quarantine_listing(
         conn.close()
     items = []
     linked_paths = set()
+    # Purge history is most rows (tens of thousands) and owns nothing at its
+    # old path, so resolve those by folder once; live rows resolve the file.
+    # (resolved folder, category or None when outside the trash) per folder
+    resolved_folders: dict[str, tuple[str, str | None]] = {}
     for row in operations:
         physical = row["quarantine_path"] or row["dest_path"]
         if not physical:
             continue
-        path = Path(str(physical)).expanduser()
-        try:
-            category = str(path.resolve().parent.relative_to(trash))
-        except ValueError:
-            continue
-        resolved = str(path.resolve())
-        if not row["purged_at"]:
+        if row["purged_at"]:
+            folder, name = os.path.split(os.path.normpath(os.path.expanduser(str(physical))))
+            cached = resolved_folders.get(folder)
+            if cached is None:
+                parent = Path(folder).resolve()
+                try:
+                    cached = (str(parent), str(parent.relative_to(trash)))
+                except ValueError:
+                    cached = (str(parent), None)
+                resolved_folders[folder] = cached
+            parent_text, category = cached
+            if category is None:
+                continue
+            resolved = os.path.join(parent_text, name)
+            # A purged row owns nothing at its old path: never report a new
+            # file's size/time as the purged item's.
+            item_state, stat = "purged", None
+        else:
+            path = Path(str(physical)).expanduser()
+            full = path.resolve()
+            try:
+                category = str(full.parent.relative_to(trash))
+            except ValueError:
+                continue
+            name = path.name
+            resolved = str(full)
             # A purged operation no longer owns its path: a new file there is
             # listed (as untracked), not hidden behind the old record.
             linked_paths.add(resolved)
-        # A purged row owns nothing at its old path: never report a new
-        # file's size/time as the purged item's.
-        exists = not row["purged_at"] and path.is_file() and not path.is_symlink()
-        item_state = "purged" if row["purged_at"] else "present" if exists else "missing"
-        stat = path.stat() if exists else None
+            exists = path.is_file() and not path.is_symlink()
+            item_state = "present" if exists else "missing"
+            stat = path.stat() if exists else None
         items.append({
             **dict(row),
-            "name": path.name,
+            "name": name,
             "path": resolved,
             # From the resolved path: /var vs /private/var must not raise.
             "category": category,

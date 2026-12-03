@@ -337,6 +337,8 @@ export function JobDetail() {
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  // undefined: the default for the job type (closed for Folderling's long event list).
+  const [eventsOpen, setEventsOpen] = useState<boolean>();
   const { track, pending } = useLatestRequest();
   const pendingRef = useRef(false);
   pendingRef.current = pending;
@@ -354,6 +356,7 @@ export function JobDetail() {
   };
   useEffect(() => {
     // Another job: drop the previous one's view; a late reply for it is ignored.
+    setEventsOpen(undefined);
     setJob(undefined);
     setLog("");
     setEvents([]);
@@ -372,13 +375,17 @@ export function JobDetail() {
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
   }, [job?.state, jobId]);
+  // Up to 2 MiB of log: filter only when the log or the filter changes.
+  const visibleLog = useMemo(() => {
+    if (!filter) return log;
+    const needle = filter.toLocaleLowerCase();
+    return log.split("\n").filter((line) => line.toLocaleLowerCase().includes(needle)).join("\n");
+  }, [log, filter]);
   if (error && !job) return <ErrorPanel message={error} retry={load} />;
   if (!job) return <Loading />;
   const percent = job.progress.total ? Math.round(job.progress.current / job.progress.total * 100) : 0;
   const overall = job.job_type === "service_folderling" ? folderlingProgress(job, events) : null;
-  const visibleLog = filter
-    ? log.split("\n").filter((line) => line.toLocaleLowerCase().includes(filter.toLocaleLowerCase())).join("\n")
-    : log;
+  const showEvents = eventsOpen ?? job.job_type !== "service_folderling";
   const copy = async () => {
     await navigator.clipboard.writeText(visibleLog);
     setCopied(true);
@@ -422,9 +429,9 @@ export function JobDetail() {
     {job.job_type === "service_folderling" && <FolderlingJobOutput events={events} result={job.result} />}
     {(job.job_type.startsWith("service_platform_") || job.job_type === "service_novelpia_auth_retry") && <PlatformJobOutput events={events} result={job.result} />}
     {job.job_type === "service_google_sheet" && <SheetJobOutput events={events} result={job.result} />}
-    <details className="panel event-panel" open={job.job_type !== "service_folderling"}>
+    <details className="panel event-panel" open={showEvents} onToggle={(event) => setEventsOpen(event.currentTarget.open)}>
       <summary className="panel-title"><div><span className="eyebrow">STRUCTURED EVENTS</span><h2>전체 구조화 이벤트</h2></div><span>{events.length}개 이벤트</span></summary>
-      {events.length ? <div className="event-list">{events.map((event, index) => <article key={`${event.recorded_at}-${index}`}>
+      {!showEvents ? null : events.length ? <div className="event-list">{events.map((event, index) => <article key={`${event.recorded_at}-${index}`}>
         <time>{formatTime(event.recorded_at)}</time>
         <strong>{String(event.phase ?? "event")}</strong>
         <code>{JSON.stringify(event)}</code>

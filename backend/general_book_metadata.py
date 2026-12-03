@@ -119,11 +119,20 @@ def _due(attempt, now):
     )
 
 
+# Implied by _eligible (which still decides): most house files are episode
+# serials and need not leave SQLite.
+_ELIGIBLE_PREFILTER = """
+  AND (f.coordinate_kind IS NULL OR f.coordinate_kind NOT IN ('episode', 'symbol'))
+  AND (a.unit IS NULL OR a.unit <> '화')
+  AND (LOWER(f.canonical_path) LIKE '%.epub' OR f.coordinate_kind = 'volume' OR a.effective_max = 0)
+"""
+
+
 def _targets(conn, now):
     attempts = _attempts(conn)
     targets = []
     counts = Counter()
-    for file in conn.execute(_FILES + " ORDER BY f.file_id", (NORMALIZER_VERSION,)):
+    for file in conn.execute(_FILES + _ELIGIBLE_PREFILTER + " ORDER BY f.file_id", (NORMALIZER_VERSION,)):
         if not _eligible(file):
             continue
         previous = attempts.get(file["file_id"])

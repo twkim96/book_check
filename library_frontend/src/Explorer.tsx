@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { NavLink, useSearchParams } from "react-router-dom";
 
 import { api } from "./api";
@@ -225,18 +225,19 @@ function FileInspector({ fileId, close, compareWith, quarantine, organize, corre
 function CompareModal({ leftId, rightId, close, manage, quarantine, correctTitle }: { leftId: string; rightId: string; close: () => void; manage: (decisionId?: number | null) => void; quarantine: (sourceId: string, keepId: string) => void; correctTitle: (fileId: string) => void }) {
   const [result, setResult] = useState<ExplorerComparison>();
   const [error, setError] = useState("");
-  const [refreshing, setRefreshing] = useState(false);
+  const { track, pending: refreshing } = useLatestRequest();
+  // Returning to the tab fires focus and visibilitychange together: one request.
+  const inFlight = useRef(false);
   const load = () => {
-    setRefreshing(true);
-    api<ExplorerComparison>(`/api/explorer/compare?left=${encodeURIComponent(leftId)}&right=${encodeURIComponent(rightId)}`)
-      .then((value) => { setResult(value); setError(""); })
-      .catch((reason) => setError(reason.message))
-      .finally(() => setRefreshing(false));
+    inFlight.current = true;
+    const request = api<ExplorerComparison>(`/api/explorer/compare?left=${encodeURIComponent(leftId)}&right=${encodeURIComponent(rightId)}`);
+    void request.finally(() => { inFlight.current = false; }).catch(() => undefined);
+    track(request, (value) => { setResult(value); setError(""); }, setError);
   };
   useEffect(() => {
     void load();
-    const refreshOnFocus = () => { void load(); };
-    const refreshWhenVisible = () => { if (document.visibilityState === "visible") void load(); };
+    const refreshOnFocus = () => { if (!inFlight.current) void load(); };
+    const refreshWhenVisible = () => { if (document.visibilityState === "visible" && !inFlight.current) void load(); };
     window.addEventListener("focus", refreshOnFocus);
     document.addEventListener("visibilitychange", refreshWhenVisible);
     return () => {
