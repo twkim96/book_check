@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -24,6 +25,80 @@ PLATFORM_PREVIEW_CACHE_SECONDS = 15.0
 # display-only counts.  Starting a platform job always recomputes.
 PLATFORM_PREVIEW_STALE_SECONDS = 300.0
 LOGGER = logging.getLogger(__name__)
+# DB-only status reads (light Doctor, review counts, the general-book
+# preview) are reused while the state DB and its WAL keep the same identity,
+# for at most this long: some also depend on the clock or on evidence files.
+STATE_MEMO_MAX_AGE_SECONDS = 30.0
+_state_memo_lock = threading.Lock()
+_state_memo: dict[tuple[str, str], tuple[tuple, float, object]] = {}
+_state_memo_compute_locks: dict[tuple[str, str], threading.Lock] = {}
+
+
+def _state_db_signature(state_db: Path) -> tuple:
+    signature = []
+    for path in (Path(state_db), Path(f"{state_db}-wal")):
+        try:
+            stat = path.stat()
+        except OSError:
+            signature.append(None)
+        else:
+            signature.append((stat.st_ino, stat.st_size, stat.st_mtime_ns))
+    return tuple(signature)
+
+
+def memo_state_read(name: str, state_db: Path, compute: Callable[[], object], *, fresh: bool = False):
+    """Return ``compute()``, reused while the state DB files are unchanged.
+
+    The signature is taken before computing, so a write that lands during the
+    computation gives the next caller a new signature and a recompute.  One
+    computation runs per key at a time; concurrent callers (the dashboard and
+    the services page load together) wait for it instead of repeating it.
+    ``fresh`` always recomputes (used before starting a job).
+    """
+    key = (name, str(state_db))
+    with _state_memo_lock:
+        compute_lock = _state_memo_compute_locks.setdefault(key, threading.Lock())
+    with compute_lock:
+        signature = _state_db_signature(state_db)
+        now = time.monotonic()
+        with _state_memo_lock:
+            cached = _state_memo.get(key)
+        if (
+            not fresh and cached is not None and cached[0] == signature
+            and now - cached[1] < STATE_MEMO_MAX_AGE_SECONDS
+        ):
+            return copy.deepcopy(cached[2])
+        value = compute()
+        with _state_memo_lock:
+            _state_memo[key] = (signature, now, value)
+        return copy.deepcopy(value)
+
+
+def light_doctor_state(state_db: Path, *, fresh: bool = False) -> dict:
+    """DB-only Doctor issues and the analyzed house file count, for status UI.
+
+    Mutation paths run their own full Doctor; this never gates a change.
+    """
+    def compute():
+        conn = decision_store.connect_state_db_readonly(state_db)
+        try:
+            issues = decision_store.doctor_issues(
+                conn,
+                verify_files=False,
+                check_integrity=False,
+            )
+            supported_house_files = conn.execute(
+                """
+                SELECT COUNT(*) FROM files AS f
+                JOIN file_analysis AS fa ON fa.file_id = f.file_id
+                WHERE f.active = 1 AND f.source = 'house'
+                """
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        return {"issues": issues, "supported_house_files": supported_house_files}
+
+    return memo_state_read("light_doctor", state_db, compute, fresh=fresh)
 _PLATFORM_PROGRESS_THROTTLE_PHASES = frozenset({
     "progress",
     "auth_progress",
@@ -293,26 +368,12 @@ class LibraryServiceRegistry:
             None,
         )
 
-    def _doctor_state(self) -> tuple[bool, int, int]:
+    def _doctor_state(self, *, fresh: bool = False) -> tuple[bool, int, int]:
         if not self.state_db.is_file():
             return False, 0, 0
-        conn = decision_store.connect_state_db_readonly(self.state_db)
-        try:
-            issues = decision_store.doctor_issues(
-                conn,
-                verify_files=False,
-                check_integrity=False,
-            )
-            supported_house_files = conn.execute(
-                """
-                SELECT COUNT(*) FROM files AS f
-                JOIN file_analysis AS fa ON fa.file_id = f.file_id
-                WHERE f.active = 1 AND f.source = 'house'
-                """
-            ).fetchone()[0]
-            return not issues, len(issues), supported_house_files
-        finally:
-            conn.close()
+        state = light_doctor_state(self.state_db, fresh=fresh)
+        issues = state["issues"]
+        return not issues, len(issues), state["supported_house_files"]
 
     def _compute_platform_previews(self) -> dict[str, tuple[int, dict]]:
         import platform_catalog
@@ -587,7 +648,7 @@ class LibraryServiceRegistry:
                 context["platform_error"] = str(exc)
         return context
 
-    def descriptor(self, service_id: str, *, context=None) -> dict:
+    def descriptor(self, service_id: str, *, context=None, fresh: bool = False) -> dict:
         if service_id not in self.definitions:
             raise KeyError(service_id)
         definition = self.definitions[service_id]
@@ -607,7 +668,7 @@ class LibraryServiceRegistry:
                 context["doctor_ok"],
                 context["doctor_issue_count"],
                 context["supported_house_files"],
-            ) = self._doctor_state()
+            ) = self._doctor_state(fresh=fresh)
         active = context["active"]
         doctor_ok = bool(context["doctor_ok"])
         doctor_issue_count = int(context["doctor_issue_count"])
@@ -636,13 +697,16 @@ class LibraryServiceRegistry:
                     intake_count = _count_supported(
                         self.temp_dir, intake_only=True
                     )
-                    strong_review_count = (
-                        count_actionable_pending_strong_reviews(self.state_db)
-                    )
-                    decided_review_count = (
-                        count_pending_active_distinct_decision_reviews(
-                            self.state_db
-                        )
+                    strong_review_count, decided_review_count = memo_state_read(
+                        "folderling_reviews",
+                        self.state_db,
+                        lambda: (
+                            count_actionable_pending_strong_reviews(self.state_db),
+                            count_pending_active_distinct_decision_reviews(
+                                self.state_db
+                            ),
+                        ),
+                        fresh=fresh,
                     )
                     from review_actions import action_directories, should_exclude_file
 
@@ -679,7 +743,12 @@ class LibraryServiceRegistry:
                 elif service_id == "general-book-metadata":
                     from general_book_metadata import preview as general_book_preview
 
-                    target_count, preview = general_book_preview(self.state_db)
+                    target_count, preview = memo_state_read(
+                        "general_book_preview",
+                        self.state_db,
+                        lambda: general_book_preview(self.state_db),
+                        fresh=fresh,
+                    )
                     if not self.house_dir.is_dir():
                         ready = False
                         blocked_code = "missing_house"
@@ -781,7 +850,7 @@ class LibraryServiceRegistry:
         if service_id.startswith("platform-") or service_id == "novelpia-auth-retry":
             # A shown preview may be a few minutes old; decide on current rows.
             self._invalidate_platform_previews()
-        descriptor = self.descriptor(service_id)
+        descriptor = self.descriptor(service_id, fresh=True)
         if not descriptor["ready"]:
             raise ServiceBlocked(descriptor)
         definition = self.definitions[service_id]

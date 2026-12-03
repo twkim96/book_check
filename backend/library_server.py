@@ -76,7 +76,12 @@ from library_review import (
     TitleCorrectionProvider,
     VolumeGroupProvider,
 )
-from library_services import LibraryServiceRegistry, ServiceBlocked
+from library_services import (
+    LibraryServiceRegistry,
+    ServiceBlocked,
+    light_doctor_state,
+    memo_state_read,
+)
 from library_wal_recovery import WalRecovery
 from library_work_management import (
     alias_preview,
@@ -616,8 +621,8 @@ def _read_index_counts(index_path: Path) -> dict:
         return {"exists": True, "files": 0, "directories": 0, "invalid": True}
 
 
-def dashboard_snapshot(config: LibraryServerConfig, runner: JobRunner) -> dict:
-    conn = decision_store.connect_state_db_readonly(config.state_db)
+def _dashboard_counts(state_db: Path) -> dict:
+    conn = decision_store.connect_state_db_readonly(state_db)
     try:
         active_by_source = {
             row["source"]: row["count"]
@@ -626,13 +631,6 @@ def dashboard_snapshot(config: LibraryServerConfig, runner: JobRunner) -> dict:
                 "WHERE active = 1 GROUP BY source"
             )
         }
-        supported_house = conn.execute(
-            """
-            SELECT COUNT(*) FROM files AS f
-            JOIN file_analysis AS fa ON fa.file_id = f.file_id
-            WHERE f.active = 1 AND f.source = 'house'
-            """
-        ).fetchone()[0]
         catalog_titles = conn.execute("SELECT COUNT(*) FROM catalog_titles").fetchone()[0]
         from review_routing import get_review_route
         pending_reviews = sum(get_review_route(conn, row) == "human" for row in conn.execute(
@@ -658,17 +656,34 @@ def dashboard_snapshot(config: LibraryServerConfig, runner: JobRunner) -> dict:
               )
             """
         ).fetchone()[0]
-        # The dashboard is informational.  Keep its status check DB-only and
-        # leave the expensive full integrity + 16k-file identity Doctor to the
-        # actual mutation preflight, where it remains fail-closed.
-        issues = decision_store.doctor_issues(
-            conn,
-            verify_files=False,
-            check_integrity=False,
-        )
-        integrity = "deferred"
     finally:
         conn.close()
+    return {
+        "active_by_source": active_by_source,
+        "catalog_titles": catalog_titles,
+        "pending_reviews": pending_reviews,
+        "quarantine_human_review": quarantine_human_review,
+        "no_ok_titles": no_ok_titles,
+    }
+
+
+def dashboard_snapshot(config: LibraryServerConfig, runner: JobRunner) -> dict:
+    counts = memo_state_read(
+        "dashboard_counts", config.state_db, lambda: _dashboard_counts(config.state_db)
+    )
+    active_by_source = counts["active_by_source"]
+    catalog_titles = counts["catalog_titles"]
+    pending_reviews = counts["pending_reviews"]
+    quarantine_human_review = counts["quarantine_human_review"]
+    no_ok_titles = counts["no_ok_titles"]
+    # The dashboard is informational.  Keep its status check DB-only and
+    # leave the expensive full integrity + 16k-file identity Doctor to the
+    # actual mutation preflight, where it remains fail-closed.  The services
+    # page shares this light Doctor (they load together).
+    doctor = light_doctor_state(config.state_db)
+    issues = doctor["issues"]
+    supported_house = doctor["supported_house_files"]
+    integrity = "deferred"
     warning_dir = config.temp_dir / "trash_bin" / "warning"
     folderling_pending = _count_supported(config.temp_dir, intake_only=True)
     warning_files = _count_supported(warning_dir)

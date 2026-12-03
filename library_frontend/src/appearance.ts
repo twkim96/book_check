@@ -71,9 +71,22 @@ export function readCustomAppearancePresets(): AppearancePreset[] {
   }
 }
 
-export async function fetchAppearanceSettings(): Promise<AppearanceResponse> {
+async function requestAppearanceSettings(): Promise<AppearanceResponse> {
   const response = await api<AppearanceResponse>("/api/settings/appearance");
   return { settings: normalizeAppearanceSettings(response.settings), persisted: response.persisted };
+}
+
+// The startup sync and a settings page opened at the same moment share one
+// request; once it settles, later reads fetch fresh values.
+let appearanceInFlight: Promise<AppearanceResponse> | undefined;
+
+export function fetchAppearanceSettings(): Promise<AppearanceResponse> {
+  if (appearanceInFlight) return appearanceInFlight;
+  const request = requestAppearanceSettings();
+  appearanceInFlight = request;
+  const settle = () => { if (appearanceInFlight === request) appearanceInFlight = undefined; };
+  request.then(settle, settle);
+  return request;
 }
 
 export async function syncAppearanceSettingsFromServer(): Promise<AppearanceResponse> {

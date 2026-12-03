@@ -208,6 +208,62 @@ def _page(items: list[dict], *, offset: int, limit: int, extra: dict | None = No
     }
 
 
+def _open_human_reviews_by_file(conn) -> dict[str, dict[str, Any]]:
+    """Open human-routed reviews between two active non-queue files, per file.
+
+    Each file gets the number of such reviews and the counterpart path and
+    classification of its most recently updated one (ties: higher review ID).
+    The set is small (open reviews only), so one pass here replaces three
+    correlated subqueries per listed row.
+    """
+    from review_routing import get_review_route
+
+    human_ids = {
+        row["review_id"] for row in conn.execute(
+            "SELECT * FROM review_items WHERE state IN ('pending', 'deferred')"
+        ).fetchall()
+        if get_review_route(conn, row) == "human"
+    }
+    if not human_ids:
+        return {}
+    rows = conn.execute(
+        """
+        SELECT open_review.review_id, open_review.candidate_file_id,
+               open_review.reference_file_id, open_review.classification,
+               open_review.updated_at,
+               candidate.canonical_path AS candidate_path,
+               reference.canonical_path AS reference_path
+        FROM review_items AS open_review
+        JOIN files AS candidate ON candidate.file_id = open_review.candidate_file_id
+        JOIN files AS reference ON reference.file_id = open_review.reference_file_id
+        WHERE open_review.state IN ('pending', 'deferred')
+          AND open_review.queue_path IS NULL
+          AND candidate.active = 1 AND reference.active = 1
+          AND candidate.source != 'queue' AND reference.source != 'queue'
+        """
+    ).fetchall()
+    by_file: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if row["review_id"] not in human_ids:
+            continue
+        # SQLite's ORDER BY updated_at DESC, review_id DESC: NULL sorts lowest.
+        rank = (row["updated_at"] is not None, row["updated_at"] or "", row["review_id"])
+        sides = (
+            (row["candidate_file_id"], row["reference_path"]),
+            (row["reference_file_id"], row["candidate_path"]),
+        )
+        for file_id, counterpart_path in sides:
+            entry = by_file.setdefault(str(file_id), {"count": 0, "rank": None})
+            entry["count"] += 1
+            if entry["rank"] is None or rank > entry["rank"]:
+                entry.update({
+                    "rank": rank,
+                    "sample_path": counterpart_path,
+                    "sample_classification": row["classification"],
+                })
+    return by_file
+
+
 def file_listing(
     state_db: os.PathLike | str,
     *,
@@ -235,18 +291,8 @@ def file_listing(
         clauses.append("f.active = 1")
     elif source == "review":
         clauses.append("f.active = 1")
-        clauses.append(
-            "EXISTS ("
-            "SELECT 1 FROM review_items AS open_review "
-            "JOIN files AS candidate ON candidate.file_id = open_review.candidate_file_id "
-            "JOIN files AS reference ON reference.file_id = open_review.reference_file_id "
-            "WHERE is_human_review(open_review.review_id) AND open_review.state IN ('pending', 'deferred') "
-            "AND open_review.queue_path IS NULL "
-            "AND candidate.active = 1 AND reference.active = 1 "
-            "AND candidate.source != 'queue' AND reference.source != 'queue' "
-            "AND (open_review.candidate_file_id = f.file_id "
-            "OR open_review.reference_file_id = f.file_id))"
-        )
+        # Filled in once the open human reviews are known (see below).
+        clauses.append("{review_filter}")
     elif source == "inactive":
         clauses.append("f.active = 0")
     elif source != "all":
@@ -267,7 +313,7 @@ def file_listing(
             "OR CAST(f.variant_id AS TEXT) = ? OR CAST(v.work_bucket_id AS TEXT) = ?)"
         )
         parameters.extend([needle] * 6 + [search, search])
-    where = " AND ".join(clauses) if clauses else "1 = 1"
+    where_template = " AND ".join(clauses) if clauses else "1 = 1"
     order = {
         "name": "f.canonical_path COLLATE NOCASE",
         "core": "COALESCE(a.core_title, '') COLLATE NOCASE",
@@ -278,11 +324,15 @@ def file_listing(
     direction_sql = "DESC" if direction == "desc" else "ASC"
     conn = decision_store.connect_state_db_readonly(state_db)
     try:
-        from review_routing import get_review_route
-        human_ids = {row["review_id"] for row in conn.execute(
-            "SELECT * FROM review_items WHERE state IN ('pending', 'deferred')"
-        ).fetchall() if get_review_route(conn, row) == "human"}
-        conn.create_function("is_human_review", 1, lambda review_id: int(review_id in human_ids))
+        open_reviews = _open_human_reviews_by_file(conn)
+        where = where_template
+        if source == "review":
+            # The review clause follows only "f.active = 1", so its single
+            # parameter goes first; json_each keeps any number of IDs to one.
+            where = where_template.replace(
+                "{review_filter}", "f.file_id IN (SELECT value FROM json_each(?))"
+            )
+            parameters = [json.dumps(sorted(open_reviews)), *parameters]
         base = f"""
             FROM files AS f
             LEFT JOIN file_analysis AS a ON a.file_id = f.file_id
@@ -305,50 +355,7 @@ def file_listing(
                    v.work_bucket_id, v.variant_kind, v.label AS variant_label,
                    CASE WHEN r.file_id IS NULL THEN 0 ELSE 1 END AS representative,
                    fp.fingerprint_id, fp.status AS fingerprint_status,
-                   fp.raw_sha256, fp.normalized_sha256, fp.normalized_length,
-                   (SELECT COUNT(*) FROM review_items AS open_review
-                    JOIN files AS candidate
-                      ON candidate.file_id = open_review.candidate_file_id
-                    JOIN files AS reference
-                      ON reference.file_id = open_review.reference_file_id
-                    WHERE is_human_review(open_review.review_id) AND open_review.state IN ('pending', 'deferred')
-                      AND open_review.queue_path IS NULL
-                      AND candidate.active = 1 AND reference.active = 1
-                      AND candidate.source != 'queue' AND reference.source != 'queue'
-                      AND (open_review.candidate_file_id = f.file_id
-                           OR open_review.reference_file_id = f.file_id)) AS open_review_count,
-                   (SELECT CASE
-                               WHEN open_review.candidate_file_id = f.file_id
-                               THEN reference.canonical_path
-                               ELSE candidate.canonical_path
-                           END
-                    FROM review_items AS open_review
-                    JOIN files AS candidate
-                      ON candidate.file_id = open_review.candidate_file_id
-                    JOIN files AS reference
-                      ON reference.file_id = open_review.reference_file_id
-                    WHERE is_human_review(open_review.review_id) AND open_review.state IN ('pending', 'deferred')
-                      AND open_review.queue_path IS NULL
-                      AND candidate.active = 1 AND reference.active = 1
-                      AND candidate.source != 'queue' AND reference.source != 'queue'
-                      AND (open_review.candidate_file_id = f.file_id
-                           OR open_review.reference_file_id = f.file_id)
-                    ORDER BY open_review.updated_at DESC, open_review.review_id DESC
-                    LIMIT 1) AS open_review_sample_path,
-                   (SELECT open_review.classification
-                    FROM review_items AS open_review
-                    JOIN files AS candidate
-                      ON candidate.file_id = open_review.candidate_file_id
-                    JOIN files AS reference
-                      ON reference.file_id = open_review.reference_file_id
-                    WHERE is_human_review(open_review.review_id) AND open_review.state IN ('pending', 'deferred')
-                      AND open_review.queue_path IS NULL
-                      AND candidate.active = 1 AND reference.active = 1
-                      AND candidate.source != 'queue' AND reference.source != 'queue'
-                      AND (open_review.candidate_file_id = f.file_id
-                           OR open_review.reference_file_id = f.file_id)
-                    ORDER BY open_review.updated_at DESC, open_review.review_id DESC
-                    LIMIT 1) AS open_review_sample_classification
+                   fp.raw_sha256, fp.normalized_sha256, fp.normalized_length
             {base}
             ORDER BY {order} {direction_sql}, f.file_id {direction_sql}
             LIMIT ? OFFSET ?
@@ -359,7 +366,13 @@ def file_listing(
         for row in rows:
             item = dict(row)
             path = Path(str(row["canonical_path"]))
+            open_review = open_reviews.get(str(row["file_id"]))
             item.update({
+                "open_review_count": open_review["count"] if open_review else 0,
+                "open_review_sample_path": open_review["sample_path"] if open_review else None,
+                "open_review_sample_classification": (
+                    open_review["sample_classification"] if open_review else None
+                ),
                 "name": path.name,
                 "extension": path.suffix.lower(),
                 "parent": str(path.parent),
@@ -391,47 +404,76 @@ def file_listing(
         conn.close()
 
 
+def _file_item(conn, file_id: str):
+    """One file's row with analysis, variant, work, representative and fingerprint."""
+    row = conn.execute(
+        """
+        SELECT f.*, a.*, v.work_bucket_id, v.variant_kind,
+               v.label AS variant_label, w.display_title AS work_title,
+               CASE WHEN r.file_id IS NULL THEN 0 ELSE 1 END AS representative,
+               fp.fingerprint_id, fp.fingerprint_version, fp.status AS fingerprint_status,
+               fp.raw_sha256, fp.normalized_sha256, fp.normalized_length,
+               fp.encoding, fp.front_anchor, fp.tail_anchor, fp.created_at AS fingerprint_created_at
+        FROM files AS f
+        LEFT JOIN file_analysis AS a ON a.file_id = f.file_id
+        LEFT JOIN variants AS v ON v.variant_id = f.variant_id
+        LEFT JOIN works AS w ON w.work_bucket_id = v.work_bucket_id
+        LEFT JOIN representatives AS r ON r.file_id = f.file_id
+        LEFT JOIN fingerprints AS fp ON fp.fingerprint_id = f.current_fingerprint_id
+        WHERE f.file_id = ?
+        """,
+        (file_id,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(file_id)
+    item = dict(row)
+    if row["fingerprint_id"] is not None:
+        item["front_anchor"], item["tail_anchor"] = (
+            decision_store.load_fingerprint_anchor_payload(
+                conn, row["fingerprint_id"]
+            )
+        )
+    item["active"] = bool(row["active"])
+    item["protected"] = bool(row["protected"])
+    item["representative"] = bool(row["representative"])
+    item["complete"] = bool(row["complete"] or 0)
+    path = Path(str(row["canonical_path"]))
+    item["name"] = path.name
+    item["parent"] = str(path.parent)
+    item["extension"] = path.suffix.lower()
+    item["retired_virtual_path"] = (
+        not item["active"] and ".dedup_state/retired_paths/" in str(row["canonical_path"])
+    )
+    return row, item
+
+
+def _file_actions(item: Mapping[str, Any]) -> dict:
+    common_blockers = []
+    if not item["active"]:
+        common_blockers.append("inactive_file")
+    if item["source"] != "house":
+        common_blockers.append("outside_active_house")
+    quarantine_blockers = list(common_blockers)
+    title_blockers = list(common_blockers)
+    if item["protected"] or item["representative"]:
+        title_blockers.append("protected_relationship")
+    if item["assignment_state"] == "managed":
+        title_blockers.append("managed_relationship")
+    return {
+        "compare": item["active"],
+        "title_correction": not title_blockers,
+        "quarantine": not quarantine_blockers,
+        "move": False,
+        "blocked_reasons": title_blockers,
+        "quarantine_blocked_reasons": quarantine_blockers,
+        "future_version": "1.3.3",
+    }
+
+
 def file_detail(state_db: os.PathLike | str, file_id: str) -> dict:
     conn = decision_store.connect_state_db_readonly(state_db)
     try:
-        row = conn.execute(
-            """
-            SELECT f.*, a.*, v.work_bucket_id, v.variant_kind,
-                   v.label AS variant_label, w.display_title AS work_title,
-                   CASE WHEN r.file_id IS NULL THEN 0 ELSE 1 END AS representative,
-                   fp.fingerprint_id, fp.fingerprint_version, fp.status AS fingerprint_status,
-                   fp.raw_sha256, fp.normalized_sha256, fp.normalized_length,
-                   fp.encoding, fp.front_anchor, fp.tail_anchor, fp.created_at AS fingerprint_created_at
-            FROM files AS f
-            LEFT JOIN file_analysis AS a ON a.file_id = f.file_id
-            LEFT JOIN variants AS v ON v.variant_id = f.variant_id
-            LEFT JOIN works AS w ON w.work_bucket_id = v.work_bucket_id
-            LEFT JOIN representatives AS r ON r.file_id = f.file_id
-            LEFT JOIN fingerprints AS fp ON fp.fingerprint_id = f.current_fingerprint_id
-            WHERE f.file_id = ?
-            """,
-            (file_id,),
-        ).fetchone()
-        if row is None:
-            raise KeyError(file_id)
-        item = dict(row)
-        if row["fingerprint_id"] is not None:
-            item["front_anchor"], item["tail_anchor"] = (
-                decision_store.load_fingerprint_anchor_payload(
-                    conn, row["fingerprint_id"]
-                )
-            )
-        item["active"] = bool(row["active"])
-        item["protected"] = bool(row["protected"])
-        item["representative"] = bool(row["representative"])
-        item["complete"] = bool(row["complete"] or 0)
-        path = Path(str(row["canonical_path"]))
-        item["name"] = path.name
-        item["parent"] = str(path.parent)
-        item["extension"] = path.suffix.lower()
-        item["retired_virtual_path"] = (
-            not item["active"] and ".dedup_state/retired_paths/" in str(row["canonical_path"])
-        )
+        row, item = _file_item(conn, file_id)
         reviews = []
         for review in conn.execute(
                 """
@@ -533,32 +575,13 @@ def file_detail(state_db: os.PathLike | str, file_id: str) -> dict:
                 """,
                 (file_id, row["core_title"], *values),
             )]
-        common_blockers = []
-        if not item["active"]:
-            common_blockers.append("inactive_file")
-        if item["source"] != "house":
-            common_blockers.append("outside_active_house")
-        quarantine_blockers = list(common_blockers)
-        title_blockers = list(common_blockers)
-        if item["protected"] or item["representative"]:
-            title_blockers.append("protected_relationship")
-        if item["assignment_state"] == "managed":
-            title_blockers.append("managed_relationship")
         return {
             "file": item,
             "reviews": reviews,
             "decisions": decisions,
             "operations": operations,
             "same_coordinate": same_coordinate,
-            "actions": {
-                "compare": item["active"],
-                "title_correction": not title_blockers,
-                "quarantine": not quarantine_blockers,
-                "move": False,
-                "blocked_reasons": title_blockers,
-                "quarantine_blocked_reasons": quarantine_blockers,
-                "future_version": "1.3.3",
-            },
+            "actions": _file_actions(item),
             "readonly": True,
         }
     finally:
@@ -568,17 +591,17 @@ def file_detail(state_db: os.PathLike | str, file_id: str) -> dict:
 def compare_files(state_db: os.PathLike | str, left_file_id: str, right_file_id: str) -> dict:
     if not left_file_id or not right_file_id or left_file_id == right_file_id:
         raise ValueError("two distinct file IDs are required")
-    left_detail = file_detail(state_db, left_file_id)
-    right_detail = file_detail(state_db, right_file_id)
-    left = left_detail["file"]
-    right = right_detail["file"]
-    pair_actions_available = all(
-        bool(item["active"]) and item["source"] == "house"
-        for item in (left, right)
-    )
     ordered = sorted((left_file_id, right_file_id))
     conn = decision_store.connect_state_db_readonly(state_db)
     try:
+        # Only the files and their actions are shown: skip file_detail's
+        # per-file review/decision/operation history.
+        _, left = _file_item(conn, left_file_id)
+        _, right = _file_item(conn, right_file_id)
+        pair_actions_available = all(
+            bool(item["active"]) and item["source"] == "house"
+            for item in (left, right)
+        )
         review = conn.execute(
             """
             SELECT * FROM review_items
@@ -625,8 +648,8 @@ def compare_files(state_db: os.PathLike | str, left_file_id: str, right_file_id:
             "latest_decision": ({**dict(decision), "evidence": _json(decision["evidence_json"])} if decision else None),
             "latest_pair_cache": ({**dict(pair), "evidence": _json(pair["evidence_json"])} if pair else None),
             "actions": {
-                "left": left_detail["actions"],
-                "right": right_detail["actions"],
+                "left": _file_actions(left),
+                "right": _file_actions(right),
                 "pair_available": pair_actions_available,
             },
             "relationship_preview": {

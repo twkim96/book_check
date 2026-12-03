@@ -702,7 +702,7 @@ def test_single_platform_service_descriptor_also_drops_cache_after_a_job(tmp_pat
     registry._platform_previews()
     finished = [{"job_id": "a", "state": "succeeded", "finished_at": "2026-12-03T02:00:00+00:00"}]
     monkeypatch.setattr(registry.runner, "list", lambda limit=50: finished)
-    monkeypatch.setattr(registry, "_doctor_state", lambda: (True, 0, 0))
+    monkeypatch.setattr(registry, "_doctor_state", lambda **_: (True, 0, 0))
     registry.descriptor("folderling")
     assert registry._platform_preview_cache is None
 
@@ -3106,3 +3106,78 @@ def test_volume_listing_leaves_file_lists_to_the_single_case_read(tmp_path):
     [listed] = client.get("/api/review/volumes").get_json()["data"]["items"]
     assert "items" not in listed and listed["file_count"] == 2
     assert client.get("/api/review/volumes/c1").get_json()["data"]["items"] == case["items"]
+
+
+def test_dashboard_and_services_share_status_reads_until_the_state_db_changes(tmp_path, monkeypatch):
+    import library_services
+
+    app, _ = _server_fixture(tmp_path)
+    config = app.config["library_server_config"]
+    calls = []
+    real_doctor = library_services.decision_store.doctor_issues
+
+    def counting_doctor(*args, **kwargs):
+        calls.append(kwargs)
+        return real_doctor(*args, **kwargs)
+
+    monkeypatch.setattr(library_services.decision_store, "doctor_issues", counting_doctor)
+    client = app.test_client()
+    assert client.get("/api/dashboard").get_json()["data"]["database"]["catalog_titles"] == 1
+    client.get("/api/services")
+    client.get("/api/dashboard")
+    assert len(calls) == 1
+
+    conn = decision_store.connect_state_db(config.state_db)
+    try:
+        with decision_store.transaction(conn):
+            conn.execute(
+                "INSERT INTO catalog_titles(title_key, display_title, query_title, normalizer_version) "
+                "VALUES ('추가작품', '추가 작품', '추가 작품', '1')"
+            )
+    finally:
+        conn.close()
+    assert client.get("/api/dashboard").get_json()["data"]["database"]["catalog_titles"] == 2
+    assert len(calls) == 2
+
+    # Starting a job decides on current rows, not on the shared reads.
+    registry = app.extensions["library_service_registry"]
+    registry.descriptor("scanner", fresh=True)
+    assert len(calls) == 3
+
+    monkeypatch.setattr(library_services, "STATE_MEMO_MAX_AGE_SECONDS", 0.0)
+    client.get("/api/dashboard")
+    assert len(calls) == 4
+
+
+def test_state_memo_computes_once_for_concurrent_callers(tmp_path):
+    import library_services
+
+    state_db = tmp_path / "state.sqlite3"
+    state_db.write_bytes(b"")
+    calls = []
+    started = threading.Event()
+
+    def compute():
+        calls.append(1)
+        started.set()
+        time.sleep(0.2)
+        return {"value": len(calls)}
+
+    results = []
+    threads = [
+        threading.Thread(target=lambda: results.append(
+            library_services.memo_state_read("concurrent", state_db, compute)
+        ))
+        for _ in range(3)
+    ]
+    threads[0].start()
+    started.wait(1)
+    for thread in threads[1:]:
+        thread.start()
+    for thread in threads:
+        thread.join(2)
+    assert calls == [1]
+    assert results == [{"value": 1}] * 3
+    # Callers get copies: changing one result does not change the next.
+    results[0]["value"] = 99
+    assert library_services.memo_state_read("concurrent", state_db, compute) == {"value": 1}

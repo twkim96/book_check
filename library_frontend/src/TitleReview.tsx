@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, useSearchParams } from "react-router-dom";
 import { ApiError, api, postJson } from "./api";
 import { formatNumber } from "./format";
@@ -39,6 +39,10 @@ export function TitleReview() {
   const [cursor, setCursor] = useState<string | null>(null);
   const [cursorHistory, setCursorHistory] = useState<(string | null)[]>([]);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+  // Stable, so typing in one row re-renders only that row.
+  const updateDraft = useCallback((fileId: string, draft: Draft) => {
+    setDrafts((current) => ({ ...current, [fileId]: draft }));
+  }, []);
   const [error, setError] = useState("");
   const [plan, setPlan] = useState<TitlePlan>();
   const [planChanges, setPlanChanges] = useState<Array<{ file_id: string; source_revision: string; new_body: string }>>([]);
@@ -233,7 +237,7 @@ export function TitleReview() {
                 {listing.items.map((item) => (
                   <TitleRow key={item.file_id} item={item} draft={drafts[item.file_id]}
                     pending={pendingJob?.file_ids.includes(item.file_id) ?? false}
-                    onChange={(draft) => setDrafts((current) => ({ ...current, [item.file_id]: draft }))} />
+                    onDraft={updateDraft} />
                 ))}
               </tbody>
             </table>
@@ -262,7 +266,8 @@ export function TitleReview() {
   );
 }
 
-function TitleRow({ item, draft, pending, onChange }: { item: TitleCase; draft?: Draft; pending: boolean; onChange: (draft: Draft) => void }) {
+const TitleRow = memo(function TitleRow({ item, draft, pending, onDraft }: { item: TitleCase; draft?: Draft; pending: boolean; onDraft: (fileId: string, draft: Draft) => void }) {
+  const onChange = (next: Draft) => onDraft(item.file_id, next);
   const timer = useRef<number | undefined>(undefined);
   const requestVersion = useRef(0);
   const titleInput = useRef<HTMLInputElement>(null);
@@ -351,7 +356,7 @@ function TitleRow({ item, draft, pending, onChange }: { item: TitleCase; draft?:
       </td>
     </tr>
   );
-}
+});
 
 function PlanDialog({ plan, busy, error, onClose, onApply }: { plan: TitlePlan; busy: boolean; error: string; onClose: () => void; onApply: () => void }) {
   const coreChanged = plan.items.filter((item) => item.core_changed);
