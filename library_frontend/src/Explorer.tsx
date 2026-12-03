@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { NavLink, useSearchParams } from "react-router-dom";
 
-import { ApiError, api } from "./api";
+import { api } from "./api";
+import { fileBasename, formatBytes, formatNumber } from "./format";
+import { TERMINAL_JOB_STATES, jobOutcome, jobOutcomeMessage, useJobOutcome } from "./jobOutcome";
 import { FileRelocateManager, FolderQuarantineManager, ManagedFolderAdoptManager, ManagedFolderManager, ManagedFolderRelocateManager, PurgeManager, QuarantineManager, QuickTitleCorrectionManager, RelationshipManager, RestoreManager } from "./ManagementModals";
 import { APP_VERSION } from "./version";
 import type {
@@ -27,55 +29,6 @@ const tabLabels: Array<[CatalogTab, string]> = [
   ["quarantine", "격리"]
 ];
 
-function formatNumber(value: number): string {
-  return new Intl.NumberFormat("ko-KR").format(value);
-}
-
-function formatBytes(value: number | null | undefined): string {
-  if (value === null || value === undefined) return "-";
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 * 1024) return `${Math.round(value / 1024)} KB`;
-  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function fileName(filePath: string | null | undefined): string {
-  if (!filePath) return "파일명 없음";
-  return filePath.replace(/\\/g, "/").split("/").filter(Boolean).at(-1) ?? filePath;
-}
-
-const TERMINAL_JOB_STATES = ["succeeded", "failed", "needs_review", "interrupted", "cancelled"];
-
-/** Follow a queued mutation job to its end so a background failure is shown here. */
-function useJobOutcome(job: JobRecord | undefined, finished: (record: JobRecord) => void) {
-  // Keep the latest callback: filters or pages may change while the job runs.
-  const finishedRef = useRef(finished);
-  finishedRef.current = finished;
-  useEffect(() => {
-    if (!job) return;
-    let cancelled = false;
-    let timer: number | undefined;
-    const poll = async () => {
-      try {
-        const record = await api<JobRecord>(`/api/jobs/${job.job_id}`);
-        if (cancelled) return;
-        if (TERMINAL_JOB_STATES.includes(record.state)) { finishedRef.current(record); return; }
-        timer = window.setTimeout(poll, 1500);
-      } catch (reason) {
-        if (cancelled) return;
-        // A missing or forbidden job will not appear later: stop polling.
-        if (reason instanceof ApiError && reason.status >= 400 && reason.status < 500) return;
-        timer = window.setTimeout(poll, 3000);
-      }
-    };
-    void poll();
-    return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [job?.job_id]);
-}
-
-function jobOutcomeError(record: JobRecord): string {
-  const label = record.state === "needs_review" ? "재확인 필요" : record.state === "cancelled" ? "취소됨" : "완료되지 않음";
-  return `변경 작업이 ${label} 상태로 끝났습니다: ${record.error?.message ?? record.message ?? record.job_id}`;
-}
 
 function queuedJobNotice(job: JobRecord, action?: string): string {
   const label = action ?? ({
@@ -94,9 +47,8 @@ function queuedJobNotice(job: JobRecord, action?: string): string {
   if (job.state === "queued") {
     return `${label} 작업을 대기열 ${job.queue_position ?? "?"}번째에 등록했습니다.`;
   }
-  if (job.state === "succeeded" || job.state === "needs_review") {
-    return `${label} 작업이 완료되었습니다.`;
-  }
+  if (job.state === "succeeded") return `${label} 작업이 완료되었습니다.`;
+  if (jobOutcome(job) === "applied_with_review") return jobOutcomeMessage(job, label);
   return `${label} 작업을 시작했습니다.`;
 }
 
@@ -248,7 +200,7 @@ function FileCatalogRow({ item, selected, toggle, inspect }: { item: ExplorerFil
       <td><b>작품 {item.work_bucket_id ?? "-"} · 변형 {item.variant_id ?? "-"}</b><small>{item.assignment_state} · {item.variant_kind ?? "미분류"}</small><small>{item.representative ? "대표 파일" : "일반 파일"}{item.protected ? " · 보호" : ""}</small></td>
       <td className="explorer-review-cell">{item.open_review_count > 0 ? <>
         <div className="explorer-review-summary">
-          <strong title={item.open_review_sample_path ?? undefined}>{fileName(item.open_review_sample_path)}</strong>
+          <strong title={item.open_review_sample_path ?? undefined}>{fileBasename(item.open_review_sample_path)}</strong>
           <button type="button" className="explorer-review-link" onClick={inspect} aria-label={`열린 검토 ${item.open_review_count}건 상세 보기`}>검토 {item.open_review_count}건</button>
         </div>
         <small>{reviewClassLabel(item.open_review_sample_classification ?? undefined)}{item.open_review_count > 1 ? ` · 외 ${item.open_review_count - 1}건` : ""}</small>
@@ -338,42 +290,19 @@ function FileCatalog() {
   const search = params.get("search") ?? "", source = params.get("source") ?? "active", extension = params.get("extension") ?? "all", sort = params.get("sort") ?? "name", direction = params.get("direction") ?? "asc", cursor = params.get("cursor") ?? "";
   const load = () => { const query = new URLSearchParams({ search, source, extension, sort, direction, limit: "50" }); if (cursor) query.set("cursor", cursor); api<ExplorerFileListing>(`/api/explorer/files?${query}`).then((value) => { setListing(value); setError(""); }).catch((reason) => setError(reason.message)); };
   useEffect(load, [search, source, extension, sort, direction, cursor]);
-  useEffect(() => {
-    if (!pendingJobId) return;
-    let cancelled = false;
-    let timer: number | undefined;
-    const poll = async () => {
-      try {
-        const record = await api<JobRecord>(`/api/jobs/${pendingJobId}`);
-        if (cancelled) return;
-        if (["succeeded", "failed", "needs_review", "interrupted", "cancelled"].includes(record.state)) {
-          setPendingJobId(undefined);
-          const reconfirm = record.error?.code === "reconfirmation_required";
-          if (record.state === "succeeded" || (record.state === "needs_review" && !reconfirm)) {
-            setJobNotice(record);
-            setSelected([]);
-            setDetailId(undefined);
-            setCompare(undefined);
-            load();
-          } else {
-            setJobNotice(undefined);
-            setError(record.error?.message ?? "변경 작업이 완료되지 않았습니다. 작업 이력을 확인하세요.");
-          }
-          return;
-        }
-        timer = window.setTimeout(poll, 1000);
-      } catch (reason) {
-        if (cancelled) return;
-        setPendingJobId(undefined);
-        setError(reason instanceof Error ? reason.message : "변경 작업 상태를 확인하지 못했습니다.");
-      }
-    };
-    void poll();
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [pendingJobId, search, source, extension, sort, direction, cursor]);
+  useJobOutcome(pendingJobId, (record) => {
+    setPendingJobId(undefined);
+    if (jobOutcome(record) === "not_applied") {
+      setJobNotice(undefined);
+      setError(jobOutcomeMessage(record, "변경"));
+      return;
+    }
+    setJobNotice(record);
+    setSelected([]);
+    setDetailId(undefined);
+    setCompare(undefined);
+    load();
+  }, (message) => { setPendingJobId(undefined); setError(message); });
   const update = (values: Record<string, string>) => { const next = new URLSearchParams(params); next.set("tab", "files"); Object.entries(values).forEach(([key, value]) => value ? next.set(key, value) : next.delete(key)); if (!("cursor" in values)) next.delete("cursor"); setParams(next); };
   const toggle = (id: string) => setSelected((current) => current.includes(id) ? current.filter((value) => value !== id) : current.length < 2 ? [...current, id] : [current[1], id]);
   const handleJobStarted = (job: JobRecord) => { setJobNotice(job); setPendingJobId(job.job_id); };
@@ -440,9 +369,13 @@ function FolderCatalog() {
   const [params, setParams] = useSearchParams(); const [listing, setListing] = useState<ExplorerFolderListing>(); const [error, setError] = useState(""); const [draft, setDraft] = useState(params.get("search") ?? ""); const [detail, setDetail] = useState<ExplorerFolder>(); const [createFrom, setCreateFrom] = useState<ExplorerFolder>(); const [adoptFolder, setAdoptFolder] = useState<ExplorerFolder>(); const [relocateFolder, setRelocateFolder] = useState<ExplorerFolder>(); const [jobNotice, setJobNotice] = useState<JobRecord>();
   const search = params.get("search") ?? "", state = params.get("state") ?? "all", sort = params.get("sort") ?? "name", direction = params.get("direction") ?? "asc", cursor = params.get("cursor") ?? "";
   const load = (refresh = false) => { const query = new URLSearchParams({ search, state, sort, direction, limit: "50" }); if (cursor) query.set("cursor", cursor); if (refresh) query.set("refresh", "1"); api<ExplorerFolderListing>(`/api/explorer/folders?${query}`).then((value) => { setListing(value); setError(""); }).catch((reason) => setError(reason.message)); }; useEffect(() => load(), [search, state, sort, direction, cursor]);
-  useJobOutcome(jobNotice, (record) => { setJobNotice(undefined); if (record.state === "succeeded") load(true); else setError(jobOutcomeError(record)); });
+  useJobOutcome(jobNotice?.job_id, (record) => {
+    if (jobOutcome(record) === "not_applied") { setJobNotice(undefined); setError(jobOutcomeMessage(record, "폴더 변경")); return; }
+    setJobNotice(record);
+    load(true);
+  }, (message) => { setJobNotice(undefined); setError(message); });
   const update = (values: Record<string, string>) => { const next = new URLSearchParams(params); next.set("tab", "folders"); Object.entries(values).forEach(([key, value]) => value ? next.set(key, value) : next.delete(key)); if (!("cursor" in values)) next.delete("cursor"); setParams(next); };
-  return <><Header title="폴더 탐색기" description="house 폴더의 DB 관계를 먼저 보고, 상세를 열 때만 실제 폴더의 미등록·부속 파일을 제한적으로 확인합니다."/><CatalogTabs active="folders"/>{error && <div className="inline-error">{error}</div>}{jobNotice && <div className="inline-notice"><span>{queuedJobNotice(jobNotice)} 완료 후 실제 상태 갱신으로 확인할 수 있습니다.</span><NavLink to={`/jobs/${jobNotice.job_id}`}>작업 이력 열기</NavLink></div>}<div className="toolbar explorer-toolbar"><form className="search-form" onSubmit={(event) => { event.preventDefault(); update({ search: draft.trim() }); }}><input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="폴더·core title·파일명 검색"/><button className="button secondary">검색</button></form><select value={state} onChange={(event) => update({ state: event.target.value })}><option value="all">전체 폴더</option><option value="managed">관리 폴더</option><option value="grouped">묶음 폴더</option><option value="single_file">파일 1개</option><option value="mixed_core">core 혼합</option><option value="mixed_work">작품 관계 혼합</option></select><select value={`${sort}:${direction}`} onChange={(event) => { const [a, b] = event.target.value.split(":"); update({ sort: a, direction: b }); }}><option value="name:asc">이름순</option><option value="files:desc">파일 많은순</option><option value="size:desc">큰 폴더순</option><option value="depth:desc">깊은 경로순</option></select><button className="button secondary" onClick={() => load(true)}>실제 상태 갱신</button></div>
+  return <><Header title="폴더 탐색기" description="house 폴더의 DB 관계를 먼저 보고, 상세를 열 때만 실제 폴더의 미등록·부속 파일을 제한적으로 확인합니다."/><CatalogTabs active="folders"/>{error && <div className="inline-error">{error}</div>}{jobNotice && <div className="inline-notice"><span>{queuedJobNotice(jobNotice)}{TERMINAL_JOB_STATES.includes(jobNotice.state) ? " 목록을 실제 상태로 갱신했습니다." : " 완료되면 목록을 실제 상태로 갱신합니다."}</span><NavLink to={`/jobs/${jobNotice.job_id}`}>작업 이력 열기</NavLink></div>}<div className="toolbar explorer-toolbar"><form className="search-form" onSubmit={(event) => { event.preventDefault(); update({ search: draft.trim() }); }}><input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="폴더·core title·파일명 검색"/><button className="button secondary">검색</button></form><select value={state} onChange={(event) => update({ state: event.target.value })}><option value="all">전체 폴더</option><option value="managed">관리 폴더</option><option value="grouped">묶음 폴더</option><option value="single_file">파일 1개</option><option value="mixed_core">core 혼합</option><option value="mixed_work">작품 관계 혼합</option></select><select value={`${sort}:${direction}`} onChange={(event) => { const [a, b] = event.target.value.split(":"); update({ sort: a, direction: b }); }}><option value="name:asc">이름순</option><option value="files:desc">파일 많은순</option><option value="size:desc">큰 폴더순</option><option value="depth:desc">깊은 경로순</option></select><button className="button secondary" onClick={() => load(true)}>실제 상태 갱신</button></div>
     <section className="table-panel"><div className="table-summary"><span>현재 조건 <strong>{formatNumber(listing?.total ?? 0)}</strong>폴더</span><span>가상 retired 경로 제외 · 상세만 실제 폴더 조회</span></div>{!listing ? <div className="loading"><span/>DB 폴더 관계를 확인하고 있습니다.</div> : listing.items.length ? <div className="catalog-table-wrap"><table className="explorer-folder-table"><thead><tr><th>폴더</th><th>보유</th><th>core title</th><th>작품·변형</th><th>상태</th><th>상세</th></tr></thead><tbody>{listing.items.map((item) => <tr key={item.path}><td><strong>{item.name}</strong><small>{item.relative_path}</small>{item.managed_folder_id && <small className="explorer-review-count">관리 · {item.managed_role}</small>}</td><td><b>{item.file_count}개</b><small>{formatBytes(item.total_size)}</small></td><td><span>{item.core_titles.slice(0, 3).join(" · ") || "없음"}</span>{item.core_titles.length > 3 && <small>외 {item.core_titles.length - 3}개</small>}</td><td><b>작품 {item.work_bucket_ids.length} · 변형 {item.variant_ids.length}</b><small>{item.managed_work_title ?? item.sample_files.slice(0, 2).join(" · ")}</small></td><td>{item.mixed_core && <span className="explorer-state warning">core 혼합</span>}{item.mixed_work && <span className="explorer-state warning">작품 혼합</span>}{!item.mixed_core && !item.mixed_work && <span className="explorer-state ok">일관됨</span>}</td><td><button className="button ghost" onClick={() => setDetail(item)}>파일 확인</button></td></tr>)}</tbody></table></div> : <div className="empty">조건에 맞는 폴더가 없습니다.</div>}{listing && <Pager cursor={cursor} next={listing.next_cursor} limit={listing.limit} setCursor={(value) => update({ cursor: value === "0" ? "" : value })}/>}</section>{detail && <FolderInspector folder={detail} close={() => setDetail(undefined)} createManaged={() => { setCreateFrom(detail); setDetail(undefined); }} adopt={() => { setAdoptFolder(detail); setDetail(undefined); }} relocate={(managedFolderId) => {
       // The list row can predate a just-finished adopt: use the inspector's fresh detail.
       if (!managedFolderId) { setError("관리 폴더로 등록된 뒤 정리할 수 있습니다. 실제 상태 갱신 후 다시 시도하세요."); return; }
@@ -498,7 +431,11 @@ function QuarantineCatalog() {
   const [selected, setSelected] = useState<number[]>([]); const [restore, setRestore] = useState<{ operationId: number; referenceId?: string | null }>(); const [purge, setPurge] = useState<number[]>(); const [detail, setDetail] = useState<ExplorerQuarantineListing["items"][number]>();
   const [jobNotice, setJobNotice] = useState<{ job: JobRecord; action: string }>();
   const load = () => { const query = new URLSearchParams({ search, state, limit: "50" }); if (cursor) query.set("cursor", cursor); api<ExplorerQuarantineListing>(`/api/explorer/quarantine?${query}`).then((value) => { setListing(value); setError(""); }).catch((reason) => setError(reason.message)); }; useEffect(load, [search, state, cursor]);
-  useJobOutcome(jobNotice?.job, (record) => { setJobNotice(undefined); if (record.state === "succeeded") load(); else setError(jobOutcomeError(record)); });
+  useJobOutcome(jobNotice?.job.job_id, (record) => {
+    if (jobOutcome(record) === "not_applied") { setJobNotice(undefined); setError(jobOutcomeMessage(record, jobNotice?.action ?? "격리 보관함 변경")); return; }
+    setJobNotice((current) => current && { ...current, job: record });
+    load();
+  }, (message) => { setJobNotice(undefined); setError(message); });
   const update = (values: Record<string, string>) => { const next = new URLSearchParams(params); next.set("tab", "quarantine"); Object.entries(values).forEach(([key, value]) => value ? next.set(key, value) : next.delete(key)); if (!("cursor" in values)) next.delete("cursor"); setParams(next); };
   const toggle = (operationId: number) => setSelected((current) => current.includes(operationId) ? current.filter((value) => value !== operationId) : [...current, operationId]);
   return <><Header title="격리 보관함" description="실제 격리 파일을 열람하고, 중복 아님 관계를 저장하며 복원하거나 강한 확인 후 영구 삭제합니다."/><CatalogTabs active="quarantine"/>{error && <div className="inline-error">{error}</div>}{jobNotice && <div className="inline-notice"><span>{queuedJobNotice(jobNotice.job, jobNotice.action)} 현재 화면에서 계속 작업할 수 있습니다.</span><NavLink to={`/jobs/${jobNotice.job.job_id}`}>작업 이력 열기</NavLink></div>}<div className="explorer-quarantine-summary">{(["present", "missing", "untracked", "purged"] as const).map((value) => <button className={state === value ? "active" : ""} key={value} onClick={() => update({ state: value })}><span>{{ present: "실제 보관", missing: "파일 없음", untracked: "이력 없음", purged: "삭제 이력" }[value]}</span><strong>{formatNumber(listing?.summary[value] ?? 0)}</strong></button>)}</div><div className="toolbar explorer-toolbar"><form className="search-form" onSubmit={(event) => { event.preventDefault(); update({ search: draft.trim() }); }}><input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="격리 파일·격리 전 위치·유지 파일 검색"/><button className="button secondary">검색</button></form><select value={state} onChange={(event) => update({ state: event.target.value })}><option value="all">전체 상태</option><option value="present">실제 보관</option><option value="missing">파일 없음</option><option value="untracked">이력 없음</option><option value="purged">삭제 이력</option></select><button className="button secondary" onClick={load}>실제 상태 갱신</button><button className="button danger" disabled={!selected.length} onClick={() => setPurge(selected)}>선택 {selected.length}개 영구 삭제</button></div>

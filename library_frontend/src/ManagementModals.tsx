@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 
 import { api, postJson } from "./api";
+import { formatBytes } from "./format";
 import type { FileDestinationCandidate, FileDestinationListing, FileRelocatePlan, FolderQuarantinePlan, JobRecord, ManagedFolderAdoptPlan, ManagedFolderPlan, ManagedFolderRelocatePlan, PurgePlan, QuarantinePlan, RelationshipPlan, RestorePlan, TitleCase, TitlePlan, TitlePreview, WorkSearchItem, WorkSearchListing } from "./types";
 
 export function Modal({ close, children, danger = false }: { close: () => void; children: ReactNode; danger?: boolean }) {
@@ -63,12 +64,6 @@ function WorkPicker({ value, defaultWorkId, changed }: { value: string; defaultW
   </label>;
 }
 
-function compactBytes(value: number): string {
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 * 1024) return `${Math.round(value / 1024)} KB`;
-  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 function FolderPathPicker({ fileId, value, changed }: { fileId: string; value: string; changed: (value: string) => void }) {
   const [query, setQuery] = useState("");
   const [listing, setListing] = useState<FileDestinationListing>();
@@ -92,7 +87,7 @@ function FolderPathPicker({ fileId, value, changed }: { fileId: string; value: s
         <strong>{item.name}</strong>
         <small className="destination-relative">{item.relative_path}</small>
         <div className="destination-reasons">{item.reasons.map((reason) => <span key={reason}>{reason}</span>)}</div>
-        <small>{item.file_count.toLocaleString("ko-KR")}개 · {compactBytes(item.total_size)}{item.core_titles[0] ? ` · ${item.core_titles[0]}` : ""}</small>
+        <small>{item.file_count.toLocaleString("ko-KR")}개 · {formatBytes(item.total_size)}{item.core_titles[0] ? ` · ${item.core_titles[0]}` : ""}</small>
       </button>)}
       {!loading && listing && listing.items.length === 0 && <div className="destination-empty">조건에 맞는 기존 폴더가 없습니다. 아래에서 경로를 직접 입력할 수 있습니다.</div>}
     </div>

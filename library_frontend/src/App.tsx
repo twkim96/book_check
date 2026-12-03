@@ -2,6 +2,8 @@ import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent } from "
 import { NavLink, Navigate, Route, Routes, useParams, useSearchParams } from "react-router-dom";
 
 import { ApiError, api, postJson } from "./api";
+import { fileBasename, formatBytes, formatNumber } from "./format";
+import { ACTIVE_JOB_STATES, TERMINAL_JOB_STATES, jobOutcome, jobOutcomeMessage, useJobOutcome } from "./jobOutcome";
 import { CatalogExplorer, CatalogTabs, type CatalogTab } from "./Explorer";
 import { folderlingProgress, folderlingSteps } from "./folderlingProgress";
 import { groupFolderlingTimelineEvents } from "./folderlingTimeline";
@@ -52,19 +54,8 @@ type PendingVolumeJob = {
 
 const platformLabels = { series: "시리즈", kakao: "카카오", novelpia: "노벨피아" };
 
-const ACTIVE_JOB_STATES = ["queued", "validating", "running", "verifying"];
-const TERMINAL_JOB_STATES = ["succeeded", "failed", "needs_review", "interrupted", "cancelled"];
 const JOB_LIST_ACTIVE_POLL_MS = 1_500;
 const JOB_LIST_IDLE_POLL_MS = 15_000;
-
-function formatNumber(value: number): string {
-  return new Intl.NumberFormat("ko-KR").format(value);
-}
-
-function formatBytes(value: number): string {
-  if (value < 1024 * 1024) return `${Math.max(1, Math.round(value / 1024))} KB`;
-  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
-}
 
 function statusLabel(status: PlatformStatus): string {
   return {
@@ -462,24 +453,15 @@ function ServiceRunButton({ service, source, onGeneralBookFinished }: {
   finishedCallback.current = onGeneralBookFinished;
   const jobId = jobNotice?.job_id;
   const pending = service.id === "general-book-metadata" && jobNotice
-    && ["queued", "validating", "running", "verifying"].includes(jobNotice.state);
+    && ACTIVE_JOB_STATES.includes(jobNotice.state);
   const notice = jobNotice?.state === "succeeded" ? "작업 완료"
     : jobNotice?.state === "needs_review" ? "결과 확인 필요"
     : jobNotice?.state === "failed" || jobNotice?.state === "interrupted" ? "작업 중단"
     : jobNotice?.state === "cancelled" ? "작업 취소" : "작업 시작됨";
-  useEffect(() => {
-    if (service.id !== "general-book-metadata" || !jobId) return;
-    let active = true;
-    const interval = window.setInterval(() => {
-      api<JobRecord>(`/api/jobs/${jobId}`).then((job) => {
-        if (!active || ["queued", "validating", "running", "verifying"].includes(job.state)) return;
-        window.clearInterval(interval);
-        setJobNotice(job);
-        finishedCallback.current?.();
-      }).catch(() => { /* Retry status on the next tick. */ });
-    }, 1500);
-    return () => { active = false; window.clearInterval(interval); };
-  }, [service.id, jobId]);
+  useJobOutcome(service.id === "general-book-metadata" ? jobId : undefined, (job) => {
+    setJobNotice(job);
+    finishedCallback.current?.();
+  });
   const run = async () => {
     setBusy(true);
     setError("");
@@ -634,43 +616,26 @@ function TitleReview() {
   };
   useEffect(() => { load(); }, [submittedSearch, status, sort, direction, cursor]);
 
-  useEffect(() => {
-    if (!pendingJob) return;
-    let cancelled = false;
-    let timer: number | undefined;
-    const poll = async () => {
-      try {
-        const record = await api<JobRecord>(`/api/jobs/${pendingJob.job_id}`);
-        if (cancelled) return;
-        if (["succeeded", "failed", "needs_review", "interrupted", "cancelled"].includes(record.state)) {
-          setPendingJob(undefined);
-          const reconfirm = record.error?.code === "reconfirmation_required";
-          if (record.state === "succeeded" || (record.state === "needs_review" && !reconfirm)) {
-            const completed = new Set(pendingJob.file_ids);
-            setDrafts((current) => Object.fromEntries(
-              Object.entries(current).filter(([fileId]) => !completed.has(fileId))
-            ));
-            setJobNotice({ job_id: record.job_id, message: "제목 교정이 완료되었습니다. 현재 위치에서 계속 작업할 수 있습니다." });
-            load(true);
-          } else {
-            setJobNotice(undefined);
-            setError(record.error?.message ?? (record.state === "cancelled" ? "대기 중인 제목 교정 작업을 취소했습니다." : "제목 교정 작업이 완료되지 않았습니다. 작업 이력을 확인하세요."));
-          }
-          return;
-        }
-        timer = window.setTimeout(poll, 1000);
-      } catch (reason) {
-        if (cancelled) return;
-        setPendingJob(undefined);
-        setError(reason instanceof Error ? reason.message : "제목 교정 작업 상태를 확인하지 못했습니다.");
-      }
-    };
-    void poll();
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [pendingJob?.job_id, submittedSearch, status, sort, direction, cursor]);
+  useJobOutcome(pendingJob?.job_id, (record) => {
+    const completed = new Set(pendingJob?.file_ids ?? []);
+    setPendingJob(undefined);
+    const outcome = jobOutcome(record);
+    if (outcome === "not_applied") {
+      setJobNotice(undefined);
+      setError(jobOutcomeMessage(record, "제목 교정"));
+      return;
+    }
+    setDrafts((current) => Object.fromEntries(
+      Object.entries(current).filter(([fileId]) => !completed.has(fileId))
+    ));
+    setJobNotice({
+      job_id: record.job_id,
+      message: outcome === "applied"
+        ? "제목 교정이 완료되었습니다. 현재 위치에서 계속 작업할 수 있습니다."
+        : jobOutcomeMessage(record, "제목 교정")
+    });
+    load(true);
+  }, (message) => { setPendingJob(undefined); setError(message); });
 
   const selectedChanges = useMemo(() => {
     if (!listing) return [];
@@ -1015,40 +980,23 @@ function VolumeReview() {
   };
   useEffect(load, [submittedSearch, classification, sort, direction, cursor]);
 
-  useEffect(() => {
-    if (!pendingJob) return;
-    let cancelled = false;
-    let timer: number | undefined;
-    const poll = async () => {
-      try {
-        const record = await api<JobRecord>(`/api/jobs/${pendingJob.job_id}`);
-        if (cancelled) return;
-        if (["succeeded", "failed", "needs_review", "interrupted", "cancelled"].includes(record.state)) {
-          setPendingJob(undefined);
-          const reconfirm = record.error?.code === "reconfirmation_required";
-          const actionLabel = pendingJob.kind === "title" ? "제목 교정" : "분권 묶기";
-          if (record.state === "succeeded" || (record.state === "needs_review" && !reconfirm)) {
-            setJobNotice({ job_id: record.job_id, message: `${pendingJob.kind === "title" ? "제목 교정이" : "분권 묶기가"} 완료되었습니다. 현재 위치에서 계속 작업할 수 있습니다.` });
-            load(true);
-          } else {
-            setJobNotice(undefined);
-            setError(record.error?.message ?? (record.state === "cancelled" ? `대기 중인 ${actionLabel} 작업을 취소했습니다.` : `${actionLabel} 작업이 완료되지 않았습니다. 작업 이력을 확인하세요.`));
-          }
-          return;
-        }
-        timer = window.setTimeout(poll, 1000);
-      } catch (reason) {
-        if (cancelled) return;
-        setPendingJob(undefined);
-        setError(reason instanceof Error ? reason.message : `${pendingJob.kind === "title" ? "제목 교정" : "분권 묶기"} 작업 상태를 확인하지 못했습니다.`);
-      }
-    };
-    void poll();
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [pendingJob?.job_id, submittedSearch, classification, sort, direction, cursor]);
+  useJobOutcome(pendingJob?.job_id, (record) => {
+    const actionLabel = pendingJob?.kind === "title" ? "제목 교정" : "분권 묶기";
+    setPendingJob(undefined);
+    const outcome = jobOutcome(record);
+    if (outcome === "not_applied") {
+      setJobNotice(undefined);
+      setError(jobOutcomeMessage(record, actionLabel));
+      return;
+    }
+    setJobNotice({
+      job_id: record.job_id,
+      message: outcome === "applied"
+        ? `${pendingJob?.kind === "title" ? "제목 교정이" : "분권 묶기가"} 완료되었습니다. 현재 위치에서 계속 작업할 수 있습니다.`
+        : jobOutcomeMessage(record, actionLabel)
+    });
+    load(true);
+  }, (message) => { setPendingJob(undefined); setError(message); });
 
   const handleJobStarted = (job: JobRecord) => {
     setActiveCase(undefined);
@@ -1564,11 +1512,6 @@ function eventText(value: unknown): string {
 
 function eventPaths(value: unknown): string[] {
   return Array.isArray(value) ? value.map((item) => String(item)).filter(Boolean) : [];
-}
-
-function fileBasename(path: string): string {
-  const parts = path.split(/[\\/]/).filter(Boolean);
-  return parts.at(-1) ?? path;
 }
 
 function FolderlingJobOutput({ events, result }: { events: JobEvent[]; result: Record<string, unknown> | null }) {
