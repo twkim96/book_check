@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import unicodedata
 from pathlib import Path
 
@@ -869,6 +870,36 @@ def apply(state_db, plan_path, build_path, review_path, *, house_dir, temp_dir, 
                  index_path=index_path, plan_sha256=confirm_plan_sha256)
 
 
+def _settled_doctor_issues(conn):
+    """Doctor, after waiting out a transient extra link on files we own.
+
+    A sync service can hold a second link to a file a managed move has just
+    published (the merged copy, a quarantined original) for a moment, so a
+    second merge in one batch, or the post-check, would see
+    ``unsafe_file_link``. The scanner waits for the same thing. Only when
+    every issue is such a link on a regular file we own does this wait for
+    single links, and then a complete Doctor must be clean again.
+    """
+    import scanner
+
+    issues = decision_store.doctor_issues(conn)
+    paths = []
+    for issue in issues:
+        path = issue.get("path")
+        if issue.get("kind") != "unsafe_file_link" or not path:
+            return issues
+        try:
+            info = os.stat(path, follow_symlinks=False)
+        except OSError:
+            return issues
+        if not stat.S_ISREG(info.st_mode) or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
+            return issues
+        paths.append(path)
+    if paths and scanner._wait_for_single_links(paths):
+        issues = decision_store.doctor_issues(conn)
+    return issues
+
+
 def adopt(state_db, build_path, review_path, *, house_dir, temp_dir, index_path, plan_sha256):
     """Adopt the merge whose current plan has ``plan_sha256`` (see ``apply``)."""
     import dedup_mutations
@@ -883,7 +914,7 @@ def adopt(state_db, build_path, review_path, *, house_dir, temp_dir, index_path,
             raise QuarantineReviewError("merge plan changed or is blocked; build a new plan")
         conn = decision_store.connect_state_db(state_db)
         try:
-            issues = decision_store.doctor_issues(conn)
+            issues = _settled_doctor_issues(conn)
             if issues:
                 raise QuarantineReviewError(f"doctor failed before merge adoption: {issues[0]['kind']}")
             backup = decision_store.backup_state_db(conn, _backup_path(Path(state_db), "merge_adoption"))
@@ -975,7 +1006,7 @@ def adopt(state_db, build_path, review_path, *, house_dir, temp_dir, index_path,
         conn = decision_store.connect_state_db_readonly(state_db)
         try:
             rebuilt, _texts = _compose_from_history(conn, report["manifest"], encodings)
-            doctor = decision_store.doctor_issues(conn)
+            doctor = _settled_doctor_issues(conn)
         finally:
             conn.close()
         rebuilt_ok = _sha(rebuilt.encode("utf-8")) == plan["candidate_sha256"]

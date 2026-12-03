@@ -146,6 +146,60 @@ def test_adoption_ingests_the_merge_and_quarantines_covered_originals(pair, tmp_
         conn.close()
 
 
+def _adopt_with_extra_link(pair, tmp_path, monkeypatch, *, transient):
+    """Adopt while a second link to the base exists, as a sync service makes."""
+    import scanner
+
+    _record_merge_verdict(pair)
+    report = merge_candidates.build(pair["state_db"], _write(pair["private"] / "m.json", pair["manifest"]),
+                                    pair["private"])
+    review = _write(pair["private"] / "review.json", {
+        "kind": "merge_join_review", "candidate_sha256": report["candidate_sha256"], "accepted": True,
+        "reason": "삽입 경계 앞뒤 회차가 자연스럽게 이어진다", "read_ranges": [{"chars": 3000}]})
+    plan = merge_candidates.build_plan(pair["state_db"], report["report_path"], review, temp_dir=pair["temp"])
+    extra = tmp_path / "sync-link.txt"
+    waited = []
+    original = scanner._wait_for_single_links
+    doctor = decision_store.doctor_issues
+
+    def doctor_meeting_the_link(conn, **kwargs):
+        # The link appears after the plan pinned the base, as Doctor runs.
+        if not waited and not extra.exists():
+            os.link(pair["base_path"], extra)
+        return doctor(conn, **kwargs)
+
+    def wait(paths, **_kwargs):
+        waited.append([str(p) for p in paths])
+        if transient:
+            extra.unlink()
+        return original(paths, timeout=0, poll=0)
+
+    monkeypatch.setattr(scanner, "_wait_for_single_links", wait)
+    monkeypatch.setattr(decision_store, "doctor_issues", doctor_meeting_the_link)
+    try:
+        return merge_candidates.adopt(pair["state_db"], report["report_path"], review, house_dir=pair["house"],
+                                      temp_dir=pair["temp"], index_path=tmp_path / "index.json",
+                                      plan_sha256=plan["plan_sha256"]), waited
+    finally:
+        if extra.exists():
+            extra.unlink()
+
+
+def test_adoption_waits_out_a_transient_extra_link(pair, tmp_path, monkeypatch):
+    # A second merge in one batch met the first one's freshly published file
+    # with a second link for a moment, and Doctor refused the adoption.
+    result, waited = _adopt_with_extra_link(pair, tmp_path, monkeypatch, transient=True)
+    assert waited == [[str(pair["base_path"])]]
+    assert result["status"] == "succeeded" and result["doctor_issue_count"] == 0
+    assert not pair["base_path"].exists()
+
+
+def test_adoption_refuses_a_lasting_extra_link(pair, tmp_path, monkeypatch):
+    with pytest.raises(QuarantineReviewError, match="doctor failed before merge adoption: unsafe_file_link"):
+        _adopt_with_extra_link(pair, tmp_path, monkeypatch, transient=False)
+    assert pair["base_path"].exists()
+
+
 def test_plan_requires_an_accepted_review_of_this_candidate(pair):
     _record_merge_verdict(pair)
     report = merge_candidates.build(pair["state_db"], _write(pair["private"] / "m.json", pair["manifest"]),
