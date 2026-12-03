@@ -74,7 +74,7 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py merge-apply --p
 1단계가 보류한 관계(`review_items`의 pending·deferred)는 사람 대기가 아니라 AI 검토 대기다. 대시보드는 AI 평가가 없는 열린 관계를 `AI 검토 대기`로, AI가 사람에게 넘긴 관계(`ai_review_assessment.disposition = human`)만 `검토 사람 확인`으로 센다. 격리 정리와 같은 호출에서 처리한다.
 
 1. **사전 확인.** 격리 정리 1단계와 같다. 직전 배치가 검토 처리함에 넣은 파일이 남아 있으면 Folderling을 먼저 한 번 실행한다(Doctor가 깨끗해야 실행된다).
-2. **읽기 전 분류.** `review_evidence.py gather`로 AI 평가가 없는 열린 관계와 양쪽 파일 상태·raw SHA·저장된 review 근거를 비공개 폴더에 모으고, `review_evidence.py coverage`로 쌍마다 양방향 문장 포함률과 한쪽에만 있는 가장 긴 구간의 발췌를 만든다(후보 근거일 뿐 중복 증명이 아니다. strict 디코딩이 안 되는 TXT는 `lossy_decode`로 표시한다). 입고 대기·warning이 걸린 관계를 먼저 본다. 저장된 본문 증거(coverage·copy_selection)로 결론이 나는 것은 읽지 않는다. 제목만 같은 관계(`metadata_only`)는 본문 비교로 양쪽 다 거의 겹치지 않으면 다른 작품으로 닫는다.
+2. **읽기 전 분류.** `review_evidence.py gather`로 AI 평가가 없는 열린 관계와 양쪽 파일 상태·raw SHA·저장된 review 근거를 비공개 폴더에 모으고, `review_evidence.py coverage`로 쌍마다 양방향 문장 포함률과 한쪽에만 있는 가장 긴 구간의 발췌를 만든다(후보 근거일 뿐 중복 증명이 아니다. strict 디코딩이 안 되는 TXT는 `lossy_decode`로 표시한다). 입고 대기·warning이 걸린 관계를 먼저 본다. 저장된 본문 증거(coverage·copy_selection)로 결론이 나는 것은 읽지 않는다. 제목만 같은 관계(`metadata_only`)는 본문 비교로 양쪽 다 거의 겹치지 않으면 다른 작품으로 닫는다. 이어서 `triage`가 기준 수치로 쌍을 나누고(버림 후보·합본 후보·보호·EPUB 등), `packet`이 읽을 텍스트를 만든다. 명령·수치·합본 시험(`merge-trial`·`merge-joins`)·결정 파일(`draft-batch`)은 [AI 작업 도구](ai-review-tools.md)에 있다.
 3. **AI 판정.** 필요한 쌍만 [후보와 직접 읽기](#후보와-직접-읽기) 기준으로 읽는다. 판정마다 review ID, 양쪽 file ID와 현재 raw SHA, 사유를 남긴다.
 4. **배치 작성.** 판정을 `open_review_batch` JSON으로 쓴다. 항목은 `review_id`·`action`·`reason`(과 `file_id`·`verdict`)이다. `raw_sha256`(두 파일 모두)을 생략하면 `plan --items <gather 결과>`가 gather 때 읽은 SHA로 채운다.
    - `decide`: 관계를 닫는다(`verdict`: `distinct_work`·`same_work_distinct_variant`·`same_content`, 선택 `variant_kind`). 결정 대상에 입고 대기(queue) 파일이 있으면 같은 승인 안에서 그 파일을 보류 전 위치로 되돌린다(관리형 queue 복원, 새 actual run). 결정이 그 파일을 관리 대표로 만들고 auditor는 서재·temp만 읽기 때문이다. 다음 원버튼이 이 파일을 입고하거나, 아직 결정되지 않은 다른 관계로 다시 보류한다. 같은 내용(`same_content`) 판정은 입고 대기 파일에 쓰지 않고 `discard`를 쓴다. 서재끼리 둘 다 유지도 이것으로 닫는다(파일을 옮기지 않아 동기화 폴더가 흔들리지 않는다).
@@ -95,7 +95,8 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py merge-apply --p
 ```bash
 PYTHONPATH=backend .venv/bin/python backend/review_evidence.py gather --output <비공개 경로>/items.json
 PYTHONPATH=backend .venv/bin/python backend/review_evidence.py coverage --items <비공개 경로>/items.json --output <비공개 경로>/coverage.json
-# AI가 coverage와 원문을 읽고 review_batch.json을 쓴다
+PYTHONPATH=backend .venv/bin/python backend/review_evidence.py triage --items <비공개 경로>/items.json --coverage <비공개 경로>/coverage.json --output <비공개 경로>/triage.json
+# AI가 packet과 원문을 읽고 decisions.json을 쓴 뒤 review_evidence.py draft-batch로 review_batch.json을 만든다
 PYTHONPATH=backend .venv/bin/python backend/review_batch.py plan --batch <비공개 경로>/review_batch.json --items <비공개 경로>/items.json --output <비공개 경로>/review_plan.json
 # 계획의 수량·목록을 사용자에게 보이고 승인받은 뒤에만 실행한다
 PYTHONPATH=backend .venv/bin/python backend/review_batch.py apply --plan <비공개 경로>/review_plan.json --confirm-count <N> --confirm-plan-sha256 <SHA>

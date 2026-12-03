@@ -7,6 +7,7 @@
 - 개발 설정·검증: [docs/development/setup.md](docs/development/setup.md)
 - 코드 소유권·실행기: [docs/development/architecture.md](docs/development/architecture.md)
 - “AI가 직접 검토해줘” 요청: [docs/operations/ai-review.md](docs/operations/ai-review.md)의 반복 감사·원문 대조·합본 검증 절차를 따른다. 현재 대화의 실행 승인 범위를 유지하고 검토 결과와 실제 처분을 구별한다.
+- 2·3단계 정리(열린 관계·합본·격리 정리) 이어받기: [docs/operations/ai-review-tools.md](docs/operations/ai-review-tools.md)의 CLI 실행서와 기준 수치를 쓴다. 일회성 scratch 스크립트를 새로 만들기 전에 `review_evidence.py`의 하위 명령을 먼저 쓰고, 빠진 기능은 그 모듈에 더한다.
 
 문서 유지보수에는 `project-wiki`를 사용한다. 사양 인덱스와 관련 TODO부터 읽고, 필요한 기능·가이드만 연다. 동작·진입점·운영 절차가 바뀌면 해당 문서와 TODO를 같은 변경에서 갱신한다. 문서 정리는 별도 승인 없는 제품 수정·실제 입고·서비스 재시작·커밋·push를 포함하지 않는다.
 

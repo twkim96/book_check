@@ -21,7 +21,7 @@ index → Chrome 로컬 다운로드 검색
 | 후보·본문 | `duplicate_auditor.py`, `text_preview.py`, `epub_review_context.py`, `dedup_episode_relation.py` |
 | 사본 선택·본문 후보 회수 | `copy_selection.py`의 동일성 이후 선택/복구 근거, `content_recall.py`의 후보 전용 스케치 |
 | 자동 이동·입고 | `deduplicator.py`, `dedup_mutations.py`, `folderling.py`, `run_folderling_one_button.py` |
-| 사람 판정·복구 | `dedup_decisions.py`, `dedup_recover.py`, `restore_suspects.py`, `review_actions.py`, `review_batch.py`(승인된 AI 검토 배치: 결정·버림·입고·합본), `review_evidence.py`(배치용 읽기 전용 근거) |
+| 사람 판정·복구 | `dedup_decisions.py`, `dedup_recover.py`, `restore_suspects.py`, `review_actions.py`, `review_batch.py`(승인된 AI 검토 배치: 결정·버림·입고·합본), `review_evidence.py`(배치용 읽기 전용 근거·분류·합본 시험·배치 초안, [AI 작업 도구](../operations/ai-review-tools.md)) |
 | 격리 정리·서재 sweep | `quarantine_review.py`(CLI), `quarantine_cleanup.py`(2단계 격리 정리), `stage3_sweep.py`(후보 목록), `stage3_hold.py`(3단계 보류 강등), `merge_candidates.py`(합본), `content_map.py`(내용 지도), `stage3_cleanup.py`(예전 3단계 실행 경로) |
 | 제목 교정 | `title_review.py`, `title_review_mutations.py`, `title_cleanup_*` |
 | 시리즈 | `volume_review.py`, `volume_group_mutations.py`, `volume_false_series_restore.py`, `bare_volume_context.py` |

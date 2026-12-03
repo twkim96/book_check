@@ -20,6 +20,7 @@
 - [개발 환경과 검증](development/setup.md), [코드 구조와 소유권](development/architecture.md)
 - [Folderling 실행·중단·인수](operations/folderling.md), [사람 검토·복원·삭제](operations/review.md)
 - [AI 직접 검토 운영](operations/ai-review.md): 읽기 전용 후보 확대·원문 검토·계보·합본 검증과 승인된 후속 실행
+- [AI 작업 도구](operations/ai-review-tools.md): 다른 세션·에이전트가 2·3단계 정리를 이어받는 CLI 실행서(근거·분류·합본 시험·배치 초안·재개)와 기준 수치
 - [상태 저장·백업·cold archive·schema 변환](operations/state-maintenance.md)
 - [플랫폼 서비스](integrations/platforms.md), [Google Sheet](integrations/google-sheet.md), [로컬 API](integrations/library-api.md)
 
