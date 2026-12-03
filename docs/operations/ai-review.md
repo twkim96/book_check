@@ -4,13 +4,13 @@
 
 ## 운영 주기
 
-중복 정리는 세 단계로 나눈다. 단계마다 범위가 다르며, 자주 실행하는 2단계에 3단계 범위를 섞지 않는다. 서재 파일끼리의 관계는 파일이 바뀌지 않으면 그대로이므로, 유효한 이전 판정이 있는 쌍을 매번 다시 읽지 않는다.
+중복 정리는 세 단계로 나눈다(2026-12-03 사용자 결정). 1단계는 기계 판정, 2단계는 사용자가 부른 AI의 처분 판정, 3단계는 서재 전체의 재검사다. 격리와 보류는 모두 2단계에서 AI가 본다. 사람은 AI가 판정할 수 없다고 넘긴 항목만 확인한다. 서재 파일끼리의 관계는 파일이 바뀌지 않으면 그대로이므로, 유효한 이전 판정이 있는 쌍을 매번 다시 읽지 않는다.
 
-| 단계 | 주기·주체 | 범위 | AI 역할 |
+| 단계 | 주기·주체 | 범위 | 결과 |
 | --- | --- | --- | --- |
-| 1. 입고 점검 | 새 도서마다, 사용자 실행 | 신규 입력 × 서재 | 없음. raw 동일은 exact 격리 뒤 영구 삭제 대상, [판정 기준](../SPEC/duplicate-policy.md)을 통과한 본문 중복은 복구 가능한 격리, 경계 사례는 review/warning으로 남긴다. |
-| 2. 격리 정리 | 격리가 충분히 쌓였을 때 사용자 요청 | 처분되지 않은 격리 operation 전체. 증분 회수(`recall`, 미구현)는 구현되면 기본으로 켜고 이번 입고 범위로 제한한다 | 읽기 전 분류에서 걸러진 항목만 읽고 판정한다. 승인된 목록을 영구 삭제·교체·복원한다. |
-| 3. 정기 sweep | 비정기. 탐지 규칙·정책 버전이 바뀌었을 때나 긴 간격으로 | 활성 서재 전체 쌍과 AI 판정이 없는 `user_approved_discard` 폴더 격리 | 1단계가 후보로 만들지 않은 관계(제목 독립·다른 core·과거 정책) 중 유효한 이전 판정이 없는 쌍과, 2단계가 영구 삭제를 미룬 폴더 승인 격리를 판정한다. |
+| 1. 입고 점검 | 새 도서마다, 원버튼(기계) | 신규 입력 × 서재 | raw 동일은 삭제(exact 격리 뒤 2단계 자동 영구 삭제), [판정 기준](../SPEC/duplicate-policy.md)을 통과한 본문 중복은 불완전한 판본 격리, 그 밖은 입고. 기계가 정할 수 없는 관계는 보류(입고 대기·warning·열린 검토 관계)한다. |
+| 2. 격리·보류 정리 | 사용자가 AI를 부를 때 | 처분되지 않은 격리 operation 전체와 열린 검토 관계(보류) | 기계 분류 뒤 필요한 것만 AI가 읽는다. 판정 목록을 한 번 승인받아 영구 삭제·입고(복원·채택)·관계 기록으로 처리한다. AI가 정말 판정할 수 없는 것만 사람 확인으로 넘긴다. 격리는 [격리 정리 절차](#격리-정리-절차-2단계), 보류는 [열린 검토 정리](#열린-검토-정리-2단계)를 따른다. |
+| 3. 정기 sweep | 비정기. 탐지 규칙·정책 버전이 바뀌었을 때나 긴 간격으로 | 입고된 서재 전체 | 1단계가 후보로 만들지 않은 관계(제목 독립·다른 core·과거 정책)를 찾아 중복 후보를 보류로 강등하고 2단계로 넘긴다. 현재 구현은 AI 판정 뒤 격리로 보내며, 보류 강등으로의 전환은 [TODO](../TODO.md)에 있다. |
 
 3단계 결과는 즉시 처분하지 않는다. 중복으로 판정된 쌍은 승인 뒤 관리형 격리로 보내 2단계와 같은 정리 절차를 거친다. 아래 절차를 자동화할 큐·근거·판정 기록 도구와 DB 관계는 [격리 정리 파이프라인 재설계](../design/quarantine-review-pipeline.md)에 있다. `queue`·`packet`·`assess`·`plan`·`apply`가 구현됐다. 판정 기록 이후 명령은 운영 DB가 schema 20으로 변환된 뒤에 쓰고, 변환 전에는 `queue`·`packet`만 쓴다. 3단계 후보 inventory(`sweep`), 쌍 packet(`pair-packet`), 판정 기록·계획·실행(`sweep-assess`·`sweep-plan`·`sweep-apply`), 합본(`merge-build`·`merge-plan`·`merge-apply`)과 2단계 증분 회수(`sweep --recall`)가 구현됐다. 내용 지도 cache가 먼저 채워져 있어야 하고, 증분 회수는 현재 탐지 정책의 전체 sweep이 한 번 끝난 뒤에 쓴다([3단계 설계](../design/stage3-sweep.md)). 외부 리뷰(GPT Pro·네온)는 반영했고 운영 사본 리허설 전이다.
 
@@ -44,7 +44,7 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py merge-apply --p
 1. **사전 확인.** 진행 중 입고, Doctor, 미완료 operation/group, 승인·활성 actual run이 모두 없어야 한다. 문제가 있으면 정리를 시작하지 않고 상태부터 보고한다.
 2. **대상 고정.** committed `user_quarantine`·`exact_quarantine`·`human_quarantine` 중 처분되지 않은 것이 대상이다. schema 20에서는 `quarantine_items`의 상태가 `purged`·`restored`가 아닌 것이다. 각 대상의 operation ID, 격리 경로와 현재 identity·SHA, keep과 현재 활성 keep까지의 계보를 inventory로 고정한다(`queue`의 `inventory_sha256`). 운영 DB 전체 사본은 장시간 기계 비교가 필요할 때만 만든다.
 3. **읽기 전 분류.** 파일 본문을 AI가 읽기 전에 기록만으로 나눈다(`queue`의 `auto_clear`·`needs_ai`·`blocked`와 `reasons`).
-   - 3단계로 넘김: `user_approved_discard` 폴더의 격리. 사용자가 이미 폐기를 승인했으므로 2단계에서 AI가 읽지 않지만 영구 삭제도 하지 않는다(`plan`의 `sweep_deferred`). 3단계 sweep에서 AI가 읽고 판정한 뒤 영구 삭제한다.
+   - 3단계로 넘김: `user_approved_discard` 폴더의 격리. 사용자가 이미 폐기를 승인했으므로 2단계에서 AI가 읽지 않지만 영구 삭제도 하지 않는다(`plan`의 `sweep_deferred`). 3단계 sweep에서 AI가 읽고 판정한 뒤 영구 삭제한다. 3단계가 보류 강등으로 바뀌면 이 항목은 2단계 AI 판정으로 옮긴다([TODO](../TODO.md)). 2026-12-03 기준 22건이며 모두 schema 20 이전 backfill이다. 그 뒤 검토 처리함 `delete`로 들어온 격리는 사람 결정으로 바로 영구 삭제 대상이다.
    - 바로 정리 가능: exact이고 현재 keep이 활성이며 양쪽 raw SHA가 다시 같다. 또는 본문 격리이고 양방향 근거와 현행 사본 선택 결과가 `policy_default`·`prefer_copy`이며 keep 활성, 보호·대표·판본·사람 관계와 충돌이 없다. 이전 사본 선택 정책으로만 확보한 기계 근거는 `--compute`로 현재 양쪽 파일을 재검증하거나 AI가 확인한다.
    - AI 확인: copy_selection `ai_review`·`ai_review_merge`, 근거가 단방향뿐이거나 없음(과거 정책 격리), keep이 교체돼 계보가 1단계 이상, 보호·대표·판본·사람 관계와 연결, 이전 AI 판정이 없거나 SHA가 바뀜.
    - 보류: 파일 누락, identity 변경, 계보 단절, 읽기 실패. 이유를 남기고 처분하지 않는다.
@@ -66,6 +66,29 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py merge-apply --p
 | 계보 | keep이 비활성이면 그 파일의 격리 operation `keep_file_id`를 따라 활성 파일까지. 끊기면 보류 | 같음 |
 | 보호·관계 | `files.protected`, variant·대표, `decisions`의 활성 관계. 패치 이후 사람 decision은 우선한다(결정 사항 6). | 같음(우선 규칙 없음) |
 | 이전 AI 판정 | `ai_assessments`(비-legacy, 가장 최근 1건, 양쪽 SHA·현재 keep·정책 주 버전 일치 시 재사용). legacy는 `verdict=legacy_route` | `review_items.evidence_json.ai_review_assessment`와 감사 기록 |
+
+## 열린 검토 정리 (2단계)
+
+1단계가 보류한 관계(`review_items`의 pending·deferred)는 사람 대기가 아니라 AI 검토 대기다. 대시보드는 AI 평가가 없는 열린 관계를 `AI 검토 대기`로, AI가 사람에게 넘긴 관계(`ai_review_assessment.disposition = human`)만 `검토 사람 확인`으로 센다. 격리 정리와 같은 호출에서 처리한다.
+
+1. **사전 확인.** 격리 정리 1단계와 같다. 직전 배치가 검토 처리함에 넣은 파일이 남아 있으면 Folderling을 먼저 한 번 실행한다(Doctor가 깨끗해야 실행된다).
+2. **읽기 전 분류.** 입고 대기·warning이 걸린 관계를 먼저 본다. 저장된 본문 증거(coverage·copy_selection)로 결론이 나는 것은 읽지 않는다. 제목만 같은 관계(`metadata_only`)는 본문 비교로 양쪽 다 거의 겹치지 않으면 다른 작품으로 닫는다.
+3. **AI 판정.** 필요한 쌍만 [후보와 직접 읽기](#후보와-직접-읽기) 기준으로 읽는다. 판정마다 review ID, 양쪽 file ID와 현재 raw SHA, 사유를 남긴다.
+4. **배치 작성.** 판정을 `open_review_batch` JSON으로 쓴다. 항목은 `review_id`·`action`·`raw_sha256`(두 파일 모두)·`reason`이다.
+   - `decide`: 관계를 닫는다(`verdict`: `distinct_work`·`same_work_distinct_variant`·`same_content`, 선택 `variant_kind`). 입고 대기 파일의 다른 작품 판정은 다음 원버튼이 보류를 풀고 입고한다. 서재끼리 둘 다 유지도 이것으로 닫는다(파일을 옮기지 않아 동기화 폴더가 흔들리지 않는다).
+   - `discard`: 버릴 파일(`file_id`)을 `txt_temp/review_actions/delete/`로 옮긴다. 보호·대표 파일은 거부한다.
+   - `accept`: 입고 대기·warning 파일(`file_id`)을 `txt_temp/review_actions/house/`로 옮긴다. 새 파일이 더 나으면 `accept`와 기존 파일의 `discard`를 함께 쓴다.
+   - AI가 판정할 수 없는 관계는 배치에 넣지 않고 `review_routing.record_ai_review_assessment`로 `human` 평가를 남긴다.
+5. **계획과 승인.** `review_batch.py plan`은 읽기 전용이다. 현재 fingerprint와 실제 바이트가 판정한 SHA와 같은지, 처리함 목적지가 비었는지 확인하고 수량·계획 SHA를 낸다. 사용자에게 목록을 보이고 한 번 승인받는다.
+6. **실행.** `review_batch.py apply`는 root lock 아래 같은 계획을 다시 계산해 수량·SHA가 같을 때만 Doctor·DB backup 뒤 결정을 기록하고 파일을 처리함으로 옮긴다(inode를 유지하는 이름 변경). 파일을 격리·입고·삭제하지는 않는다. 다음 Folderling 실행이 [실제 파일 처리함](review.md#실제-파일-처리함) 경로로 처리한다. 처리함 `delete`의 격리는 사람 결정으로 분류되어 다음 격리 정리에서 바로 영구 삭제 대상이 된다.
+
+```bash
+PYTHONPATH=backend .venv/bin/python backend/review_batch.py plan --batch <비공개 경로>/review_batch.json --output <비공개 경로>/review_plan.json
+# 계획의 수량·목록을 사용자에게 보이고 승인받은 뒤에만 실행한다
+PYTHONPATH=backend .venv/bin/python backend/review_batch.py apply --plan <비공개 경로>/review_plan.json --confirm-count <N> --confirm-plan-sha256 <SHA>
+```
+
+중간 실패 시 이미 기록한 결정과 옮긴 파일은 그대로 두고, 남은 항목으로 배치를 다시 만들어 계획한다(닫힌 관계는 계획이 거부한다).
 
 ## 오탐 처리
 

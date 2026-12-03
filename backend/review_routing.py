@@ -78,26 +78,31 @@ def _same_assessed_files(conn, assessed, current):
     return True
 
 
-def get_review_route(conn, review_row):
+def assessed_review_route(conn, review_row):
+    """The route a valid AI assessment gives this review, or None if none does."""
     assessment = _assessment(review_row)
     if not isinstance(assessment, dict):
-        return 'human'
+        return None
     try:
         route = assessment['disposition']
         if assessment['version'] != 1 or assessment['actor'] != 'ai' or route not in _ROUTES:
-            return 'human'
+            return None
         if any(not isinstance(assessment[k], str) or not assessment[k].strip() for k in ('classification', 'reason', 'evidence_path', 'run_id')) or not _SHA.fullmatch(assessment['evidence_sha256']):
-            return 'human'
+            return None
         if not _valid_evidence(assessment['evidence_path'], assessment['evidence_sha256']):
-            return 'human'
+            return None
         snapshot = _snapshot(conn, review_row, allow_inactive=route == 'resolved')
         if not _same_assessed_files(conn, assessment['files'], snapshot) or assessment['raw_sha256_by_file_id'] != {k: v['raw_sha256'] for k, v in snapshot.items()}:
-            return 'human'
+            return None
         if route == 'resolved' and review_row['state'] in ('pending', 'deferred'):
-            return 'human'
+            return None
         return route
     except (KeyError, TypeError, ValueError, OSError):
-        return 'human'
+        return None
+
+
+def get_review_route(conn, review_row):
+    return assessed_review_route(conn, review_row) or 'human'
 
 
 def record_ai_review_assessment(conn, review_id, *, expected_raw_sha256: Mapping[str, str], disposition: str, classification: str, reason: str, evidence_path: str, evidence_sha256: str, run_id: str) -> dict:

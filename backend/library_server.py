@@ -632,10 +632,19 @@ def _dashboard_counts(state_db: Path) -> dict:
             )
         }
         catalog_titles = conn.execute("SELECT COUNT(*) FROM catalog_titles").fetchone()[0]
-        from review_routing import get_review_route
-        pending_reviews = sum(get_review_route(conn, row) == "human" for row in conn.execute(
+        from review_routing import assessed_review_route
+        # An open relation nobody settled waits for the AI (stage 2); only one
+        # the AI itself sent to a person is a human check.
+        ai_pending_reviews = human_check_reviews = 0
+        for row in conn.execute(
             "SELECT * FROM review_items WHERE state IN ('pending', 'deferred')"
-        ).fetchall())
+        ).fetchall():
+            route = assessed_review_route(conn, row)
+            if route is None:
+                ai_pending_reviews += 1
+            elif route == "human":
+                human_check_reviews += 1
+        pending_reviews = ai_pending_reviews + human_check_reviews
         # Schema 20 quarantine items waiting for a person live outside
         # review_items; count them so the dashboard does not read zero.
         quarantine_human_review = 0
@@ -662,6 +671,8 @@ def _dashboard_counts(state_db: Path) -> dict:
         "active_by_source": active_by_source,
         "catalog_titles": catalog_titles,
         "pending_reviews": pending_reviews,
+        "ai_pending_reviews": ai_pending_reviews,
+        "human_check_reviews": human_check_reviews,
         "quarantine_human_review": quarantine_human_review,
         "no_ok_titles": no_ok_titles,
     }
@@ -674,6 +685,8 @@ def dashboard_snapshot(config: LibraryServerConfig, runner: JobRunner) -> dict:
     active_by_source = counts["active_by_source"]
     catalog_titles = counts["catalog_titles"]
     pending_reviews = counts["pending_reviews"]
+    ai_pending_reviews = counts["ai_pending_reviews"]
+    human_check_reviews = counts["human_check_reviews"]
     quarantine_human_review = counts["quarantine_human_review"]
     no_ok_titles = counts["no_ok_titles"]
     # The dashboard is informational.  Keep its status check DB-only and
@@ -705,11 +718,19 @@ def dashboard_snapshot(config: LibraryServerConfig, runner: JobRunner) -> dict:
             "href": "/services/folderling",
             "severity": "action",
         })
-    if pending_reviews:
+    if ai_pending_reviews:
         next_actions.append({
             "code": "review_queue",
-            "label": f"사람 검토 {pending_reviews:,}건",
-            "detail": "열린 사람 검토 관계를 확인합니다.",
+            "label": f"AI 검토 대기 {ai_pending_reviews:,}건",
+            "detail": "입고 보류·warning·서재 관계입니다. AI에게 2단계 정리를 요청하면 판정 목록을 한 번 승인받아 처리합니다.",
+            "href": "/review/queue",
+            "severity": "action",
+        })
+    if human_check_reviews:
+        next_actions.append({
+            "code": "review_human_check",
+            "label": f"검토 사람 확인 {human_check_reviews:,}건",
+            "detail": "AI가 판정할 수 없어 사람에게 넘긴 관계입니다.",
             "href": "/review/queue",
             "severity": "warning",
         })
@@ -756,6 +777,8 @@ def dashboard_snapshot(config: LibraryServerConfig, runner: JobRunner) -> dict:
             "catalog_titles": catalog_titles,
             "titles_without_ok_metadata": no_ok_titles,
             "pending_reviews": pending_reviews,
+            "ai_pending_reviews": ai_pending_reviews,
+            "human_check_reviews": human_check_reviews,
             "quarantine_human_review": quarantine_human_review,
         },
         "filesystem": {

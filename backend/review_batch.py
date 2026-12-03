@@ -1,0 +1,281 @@
+"""Stage 2: carry out an approved AI batch on open review relations.
+
+The AI reads open (held) review relations and writes a batch of steps.  This
+command turns the batch into a plan bound to the current raw SHA of both
+files of every relation, and after the user confirms the plan's count and SHA
+it performs exactly what a person would do by hand:
+
+* ``decide``: record a final relation verdict (``dedup_decisions.py decide``),
+  e.g. ``distinct_work`` so a held temp book is ingested by the next run;
+* ``discard``: move the file into ``txt_temp/review_actions/delete/``;
+* ``accept``: move a temp/queue file into ``txt_temp/review_actions/house/``.
+
+The moves are claimed and executed by the next Folderling run through the
+managed review-action path (backup, manifest, journal, Doctor).  This command
+never quarantines, ingests or unlinks a book itself.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import decision_store
+import review_actions
+from mutation_io import (
+    ensure_directory_nofollow,
+    inspect_regular_file,
+    mutation_lock_for_roots,
+    rename_exclusive,
+)
+from project_paths import HOUSE_DIR, STATE_DB, TEMP_DIR
+from state_schema import FINAL_VERDICTS
+
+
+BATCH_KIND = "open_review_batch"
+PLAN_KIND = "open_review_plan"
+STEP_ACTIONS = ("decide", "discard", "accept")
+VARIANT_KINDS = ("base", "revision", "adult", "translation", "other")
+
+
+class ReviewBatchError(RuntimeError):
+    pass
+
+
+def _current_raw_sha(conn, file_row):
+    row = conn.execute(
+        "SELECT raw_sha256 FROM fingerprints WHERE fingerprint_id = ?",
+        (file_row["current_fingerprint_id"],),
+    ).fetchone()
+    return row["raw_sha256"] if row else None
+
+
+def _check_step(conn, temp_dir, entry):
+    review_id = entry.get("review_id")
+    action = entry.get("action")
+    label = f"review {review_id}"
+    if action not in STEP_ACTIONS:
+        raise ReviewBatchError(f"{label}: unknown action {action!r}")
+    if not str(entry.get("reason") or "").strip():
+        raise ReviewBatchError(f"{label}: reason is required")
+    review = conn.execute(
+        "SELECT * FROM review_items WHERE review_id = ?", (review_id,)
+    ).fetchone()
+    if review is None:
+        raise ReviewBatchError(f"{label}: no such review")
+    if review["state"] not in ("pending", "deferred"):
+        raise ReviewBatchError(f"{label}: review is already {review['state']}")
+    pair = (review["candidate_file_id"], review["reference_file_id"])
+    expected = entry.get("raw_sha256") or {}
+    if set(expected) != set(pair):
+        raise ReviewBatchError(f"{label}: raw_sha256 must name exactly the two review files")
+    files = {}
+    for file_id in pair:
+        row = conn.execute("SELECT * FROM files WHERE file_id = ?", (file_id,)).fetchone()
+        if row is None or not row["active"]:
+            raise ReviewBatchError(f"{label}: {file_id} is not an active file")
+        if _current_raw_sha(conn, row) != expected[file_id]:
+            raise ReviewBatchError(f"{label}: {file_id} changed since the AI read it")
+        files[file_id] = row
+
+    step = {
+        "review_id": review_id,
+        "action": action,
+        "raw_sha256": {file_id: expected[file_id] for file_id in sorted(pair)},
+        "reason": str(entry["reason"]).strip(),
+    }
+    if action == "decide":
+        verdict = entry.get("verdict")
+        variant_kind = entry.get("variant_kind") or "other"
+        if verdict not in FINAL_VERDICTS:
+            raise ReviewBatchError(f"{label}: unknown verdict {verdict!r}")
+        if variant_kind not in VARIANT_KINDS:
+            raise ReviewBatchError(f"{label}: unknown variant_kind {variant_kind!r}")
+        try:
+            decision_store.preview_decision(
+                conn,
+                review_id=review_id,
+                candidate_file_id=pair[0],
+                reference_file_id=pair[1],
+                verdict=verdict,
+            )
+        except (KeyError, ValueError, RuntimeError) as exc:
+            raise ReviewBatchError(f"{label}: {exc}") from exc
+        step.update(
+            candidate_file_id=pair[0],
+            reference_file_id=pair[1],
+            verdict=verdict,
+            variant_kind=variant_kind,
+        )
+        return step
+
+    file_id = entry.get("file_id")
+    if file_id not in files:
+        raise ReviewBatchError(f"{label}: file_id must be one of the review files")
+    row = files[file_id]
+    if action == "discard":
+        representative = conn.execute(
+            "SELECT 1 FROM representatives WHERE file_id = ?", (file_id,)
+        ).fetchone()
+        if row["protected"] or representative:
+            raise ReviewBatchError(f"{label}: {file_id} is protected or a representative")
+    elif row["source"] not in ("temp", "queue"):
+        raise ReviewBatchError(f"{label}: only a temp or queue file can be accepted")
+    path = Path(row["canonical_path"])
+    try:
+        evidence = inspect_regular_file(path)
+    except OSError as exc:
+        raise ReviewBatchError(f"{label}: cannot read {path}: {exc}") from exc
+    if evidence.sha256 != expected[file_id]:
+        raise ReviewBatchError(f"{label}: {path.name} bytes differ from the recorded SHA")
+    inbox = review_actions.action_directories(temp_dir)[
+        "delete" if action == "discard" else "house"
+    ]
+    destination = inbox / path.name
+    if destination.exists() or destination.is_symlink():
+        raise ReviewBatchError(f"{label}: {destination} is already taken")
+    step.update(
+        file_id=file_id,
+        path=str(path),
+        destination=str(destination),
+        identity=[evidence.dev, evidence.ino, evidence.size, evidence.mtime_ns],
+    )
+    return step
+
+
+def _plan_sha(steps):
+    payload = json.dumps(steps, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def build_plan(conn, temp_dir, batch):
+    """Validate an AI batch against the current DB and files (read-only)."""
+    if not isinstance(batch, dict) or batch.get("kind") not in (BATCH_KIND, PLAN_KIND):
+        raise ReviewBatchError(f"expected a {BATCH_KIND} document")
+    entries = batch.get("entries")
+    if not isinstance(entries, list) or not entries:
+        raise ReviewBatchError("the batch has no entries")
+    steps = [_check_step(conn, temp_dir, entry) for entry in entries]
+    moved = [step["file_id"] for step in steps if "file_id" in step]
+    if len(moved) != len(set(moved)):
+        raise ReviewBatchError("a file is moved by more than one step")
+    targets = [step["destination"] for step in steps if "destination" in step]
+    if len(targets) != len(set(targets)):
+        raise ReviewBatchError("two steps move files to the same inbox name")
+    decided = [step["review_id"] for step in steps if step["action"] == "decide"]
+    if len(decided) != len(set(decided)):
+        raise ReviewBatchError("a review is decided more than once")
+    counts = {action: sum(step["action"] == action for step in steps) for action in STEP_ACTIONS}
+    plan_sha = _plan_sha(steps)
+    return {
+        "kind": PLAN_KIND,
+        "entries": steps,
+        "counts": counts,
+        "action_count": len(steps),
+        "plan_sha256": plan_sha,
+        "confirm": f"--confirm-count {len(steps)} --confirm-plan-sha256 {plan_sha}",
+    }
+
+
+def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sha):
+    """Re-plan under the roots lock, then record decisions and fill the inboxes."""
+    if confirm_count != plan.get("action_count") or confirm_sha != plan.get("plan_sha256"):
+        raise ReviewBatchError("confirmation does not match the plan")
+    with mutation_lock_for_roots(house_dir, temp_dir, "review-batch"):
+        conn = decision_store.connect_state_db(state_db)
+        try:
+            current = build_plan(conn, temp_dir, plan)
+            if (current["action_count"], current["plan_sha256"]) != (confirm_count, confirm_sha):
+                raise ReviewBatchError("the plan changed since it was approved; plan again")
+            backup = decision_store.managed_cli_preflight(conn, "review-batch")
+            decisions = []
+            for step in current["entries"]:
+                if step["action"] != "decide":
+                    continue
+                decisions.append(decision_store.apply_decision(
+                    conn,
+                    review_id=step["review_id"],
+                    candidate_file_id=step["candidate_file_id"],
+                    reference_file_id=step["reference_file_id"],
+                    verdict=step["verdict"],
+                    variant_kind=step["variant_kind"],
+                    note=f"AI review batch (user approved): {step['reason']}",
+                ))
+        finally:
+            conn.close()
+        moved = []
+        for step in current["entries"]:
+            if step["action"] == "decide":
+                continue
+            source, destination = Path(step["path"]), Path(step["destination"])
+            ensure_directory_nofollow(destination.parent)
+            evidence = inspect_regular_file(source)
+            if [evidence.dev, evidence.ino, evidence.size, evidence.mtime_ns] != step["identity"]:
+                raise ReviewBatchError(f"review {step['review_id']}: {source.name} changed before the move")
+            # A rename keeps the inode, which is how the next Folderling run
+            # claims the file as the tracked one (a copy would be refused).
+            rename_exclusive(source, destination)
+            moved.append({"review_id": step["review_id"], "action": step["action"],
+                          "destination": str(destination)})
+    return {
+        "backup": str(backup),
+        "decision_ids": decisions,
+        "moved": moved,
+        "next": "Run Folderling once to process the review inboxes." if moved else None,
+    }
+
+
+def _read_json(path):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def _write_json(payload, output):
+    text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+    if output:
+        Path(output).write_text(text + "\n", encoding="utf-8")
+    else:
+        print(text)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--db", default=str(STATE_DB))
+    parser.add_argument("--house", default=str(HOUSE_DIR))
+    parser.add_argument("--temp", default=str(TEMP_DIR))
+    sub = parser.add_subparsers(dest="command", required=True)
+    plan = sub.add_parser("plan", help="validate an AI batch (read-only)")
+    plan.add_argument("--batch", required=True)
+    plan.add_argument("--output")
+    apply = sub.add_parser("apply", help="record decisions and fill the review inboxes")
+    apply.add_argument("--plan", required=True)
+    apply.add_argument("--confirm-count", required=True, type=int)
+    apply.add_argument("--confirm-plan-sha256", required=True)
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "plan":
+            conn = decision_store.connect_state_db_readonly(args.db)
+            try:
+                _write_json(build_plan(conn, args.temp, _read_json(args.batch)), args.output)
+            finally:
+                conn.close()
+        else:
+            _write_json(apply_plan(
+                args.db, args.house, args.temp, _read_json(args.plan),
+                confirm_count=args.confirm_count, confirm_sha=args.confirm_plan_sha256,
+            ), None)
+    except (ReviewBatchError, OSError, ValueError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

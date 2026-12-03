@@ -1,0 +1,171 @@
+import json
+import os
+
+import pytest
+
+import decision_store
+import review_actions
+import review_batch
+from dedup_mutations import _ensure_intake_fingerprint, _file_state
+
+
+def _fixture(tmp_path):
+    house, temp = tmp_path / "house", tmp_path / "temp"
+    (house / "ㄱ").mkdir(parents=True)
+    temp.mkdir()
+    db = tmp_path / ".state" / "state.sqlite3"
+    conn = decision_store.initialize_state_db(db)
+    ids = {}
+    for key, path, source in (
+        ("house", house / "ㄱ" / "가상 작품 1-100 완.txt", "house"),
+        ("held", temp / "가상 작품 1-100.txt", "temp"),
+        ("other", house / "ㄱ" / "가상 작품 외전.txt", "house"),
+    ):
+        path.write_text(f"{key} 본문 " * 50, encoding="utf-8")
+        with decision_store.transaction(conn):
+            row = decision_store.reconcile_file_metadata(conn, path, source=source)
+        _ensure_intake_fingerprint(conn, _file_state(conn, row["file_id"]))
+        ids[key] = row["file_id"]
+    held_review = decision_store.add_review_item(
+        conn, candidate_file_id=ids["held"], reference_file_id=ids["house"],
+        classification="ordered_body_review",
+    )
+    house_review = decision_store.add_review_item(
+        conn, candidate_file_id=ids["other"], reference_file_id=ids["house"],
+        classification="metadata_only",
+    )
+    conn.close()
+    return db, house, temp, ids, held_review, house_review
+
+
+def _sha(db, *file_ids):
+    conn = decision_store.connect_state_db_readonly(db)
+    try:
+        return {
+            file_id: conn.execute(
+                "SELECT fp.raw_sha256 FROM files f JOIN fingerprints fp "
+                "ON fp.fingerprint_id = f.current_fingerprint_id WHERE f.file_id = ?",
+                (file_id,),
+            ).fetchone()[0]
+            for file_id in file_ids
+        }
+    finally:
+        conn.close()
+
+
+def _batch(db, ids, held_review, house_review):
+    return {
+        "kind": "open_review_batch",
+        "entries": [
+            {
+                "review_id": held_review, "action": "discard", "file_id": ids["held"],
+                "raw_sha256": _sha(db, ids["held"], ids["house"]),
+                "reason": "the house copy holds every chapter of the held copy",
+            },
+            {
+                "review_id": house_review, "action": "decide", "verdict": "distinct_work",
+                "raw_sha256": _sha(db, ids["other"], ids["house"]),
+                "reason": "a side story, not the main work",
+            },
+        ],
+    }
+
+
+def _plan(db, temp, batch):
+    conn = decision_store.connect_state_db_readonly(db)
+    try:
+        return review_batch.build_plan(conn, temp, batch)
+    finally:
+        conn.close()
+
+
+def test_approved_batch_decides_and_fills_the_review_inbox(tmp_path):
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    plan = _plan(db, temp, _batch(db, ids, held_review, house_review))
+    assert plan["counts"] == {"decide": 1, "discard": 1, "accept": 0}
+    held_path = temp / "가상 작품 1-100.txt"
+    inode = os.stat(held_path).st_ino
+
+    with pytest.raises(review_batch.ReviewBatchError, match="confirmation"):
+        review_batch.apply_plan(db, house, temp, plan, confirm_count=2, confirm_sha="0" * 64)
+    assert held_path.exists()
+
+    result = review_batch.apply_plan(
+        db, house, temp, plan,
+        confirm_count=plan["action_count"], confirm_sha=plan["plan_sha256"],
+    )
+
+    inbox = review_actions.action_directories(temp)["delete"] / held_path.name
+    assert not held_path.exists()
+    # The move is a rename, so the next Folderling run claims the tracked file.
+    assert os.stat(inbox).st_ino == inode
+    assert result["moved"] == [{"review_id": held_review, "action": "discard",
+                                "destination": str(inbox)}]
+    conn = decision_store.connect_state_db_readonly(db)
+    try:
+        state = conn.execute(
+            "SELECT state FROM review_items WHERE review_id = ?", (house_review,)
+        ).fetchone()[0]
+        assert state == "decided"
+        assert conn.execute(
+            "SELECT verdict FROM decisions WHERE decision_id = ?", (result["decision_ids"][0],)
+        ).fetchone()[0] == "distinct_work"
+    finally:
+        conn.close()
+
+
+def test_batch_refuses_a_file_that_changed_after_the_ai_read_it(tmp_path):
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    batch = _batch(db, ids, held_review, house_review)
+    plan = _plan(db, temp, batch)
+
+    # Bytes changed on disk after the plan: apply re-plans and refuses.
+    held_path = temp / "가상 작품 1-100.txt"
+    held_path.write_text("다른 본문", encoding="utf-8")
+    with pytest.raises(review_batch.ReviewBatchError, match="differ"):
+        review_batch.apply_plan(
+            db, house, temp, plan,
+            confirm_count=plan["action_count"], confirm_sha=plan["plan_sha256"],
+        )
+    assert held_path.exists()
+    assert not review_actions.action_directories(temp)["delete"].exists()
+
+    # A SHA the AI did not read is refused at plan time.
+    decide = batch["entries"][1]
+    decide["raw_sha256"][ids["other"]] = "0" * 64
+    with pytest.raises(review_batch.ReviewBatchError, match="changed since the AI read it"):
+        _plan(db, temp, {"kind": "open_review_batch", "entries": [decide]})
+
+
+def test_batch_never_discards_a_representative_or_accepts_a_house_file(tmp_path):
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    conn = decision_store.connect_state_db(db)
+    try:
+        with decision_store.transaction(conn):
+            conn.execute("UPDATE files SET protected = 1 WHERE file_id = ?", (ids["house"],))
+    finally:
+        conn.close()
+    sha = _sha(db, ids["held"], ids["house"])
+    for entry, message in (
+        ({"action": "discard", "file_id": ids["house"]}, "protected"),
+        ({"action": "accept", "file_id": ids["house"]}, "temp or queue"),
+    ):
+        batch = {"kind": "open_review_batch", "entries": [
+            {"review_id": held_review, "raw_sha256": sha, "reason": "test", **entry}]}
+        with pytest.raises(review_batch.ReviewBatchError, match=message):
+            _plan(db, temp, batch)
+
+
+def test_cli_plan_is_read_only(tmp_path, capsys):
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    batch_path = tmp_path / "batch.json"
+    batch_path.write_text(json.dumps(_batch(db, ids, held_review, house_review)), encoding="utf-8")
+    before = db.read_bytes()
+    assert review_batch.main([
+        "--db", str(db), "--house", str(house), "--temp", str(temp),
+        "plan", "--batch", str(batch_path),
+    ]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["action_count"] == 2
+    assert db.read_bytes() == before
+    assert (temp / "가상 작품 1-100.txt").exists()

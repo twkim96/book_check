@@ -267,6 +267,8 @@ export interface DashboardData {
     catalog_titles: number;
     titles_without_ok_metadata: number;
     pending_reviews: number;
+    ai_pending_reviews: number;
+    human_check_reviews: number;
     quarantine_human_review?: number;
   };
   filesystem: {

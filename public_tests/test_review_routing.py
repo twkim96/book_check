@@ -308,3 +308,25 @@ def test_closed_relation_keeps_active_queue_file_in_ai_backlog(tmp_path):
     assert followup['items'][0]['route'] == 'unclassified'
     assert followup['items'][0]['path'] == str(path)
     assert followup['audience_counts']['human'] == 1
+
+
+def test_dashboard_separates_ai_pending_from_ai_sent_to_a_person(tmp_path):
+    import library_server
+
+    conn, db, house, temp, ids, review, run = fixture(tmp_path)
+    second = decision_store.add_review_item(conn, candidate_file_id=ids[2], reference_file_id=ids[1], classification='test')
+    row = conn.execute('SELECT * FROM review_items WHERE review_id=?', (review,)).fetchone()
+    # Nobody has settled it yet: it waits for the AI, not for a person.
+    assert review_routing.assessed_review_route(conn, row) is None
+    assert review_routing.get_review_route(conn, row) == 'human'
+    with mutation_io.mutation_lock_for_roots(house, temp, 'test-routing'):
+        with decision_store.transaction(conn):
+            record(conn, review, run, 'human')
+    row = conn.execute('SELECT * FROM review_items WHERE review_id=?', (review,)).fetchone()
+    assert review_routing.assessed_review_route(conn, row) == 'human'
+    conn.close()
+
+    counts = library_server._dashboard_counts(db)
+    assert (counts['ai_pending_reviews'], counts['human_check_reviews']) == (1, 1)
+    assert counts['pending_reviews'] == 2
+    assert second
