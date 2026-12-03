@@ -3,6 +3,7 @@ import { NavLink, useSearchParams } from "react-router-dom";
 
 import { api } from "./api";
 import { fileBasename, formatBytes, formatNumber } from "./format";
+import { useModalDismiss } from "./modalDismiss";
 import { TERMINAL_JOB_STATES, jobOutcome, jobOutcomeMessage, useJobOutcome } from "./jobOutcome";
 import { FileRelocateManager, FolderQuarantineManager, ManagedFolderAdoptManager, ManagedFolderManager, ManagedFolderRelocateManager, PurgeManager, QuarantineManager, QuickTitleCorrectionManager, RelationshipManager, RestoreManager } from "./ManagementModals";
 import { APP_VERSION } from "./version";
@@ -143,13 +144,9 @@ function Header({ title, description }: { title: string; description: string }) 
 }
 
 function Modal({ children, close, wide = false }: { children: ReactNode; close: () => void; wide?: boolean }) {
-  useEffect(() => {
-    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") close(); };
-    window.addEventListener("keydown", escape);
-    return () => window.removeEventListener("keydown", escape);
-  }, [close]);
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
-    <section className={`modal explorer-modal${wide ? " explorer-modal-wide" : ""}`}>{children}</section>
+  const backdrop = useModalDismiss(close);
+  return <div className="modal-backdrop" {...backdrop}>
+    <section className={`modal explorer-modal${wide ? " explorer-modal-wide" : ""}`} role="dialog" aria-modal="true">{children}</section>
   </div>;
 }
 

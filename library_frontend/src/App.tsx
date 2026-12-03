@@ -4,6 +4,7 @@ import { NavLink, Navigate, Route, Routes, useParams, useSearchParams } from "re
 import { ApiError, api, postJson } from "./api";
 import { fileBasename, formatBytes, formatNumber } from "./format";
 import { ACTIVE_JOB_STATES, TERMINAL_JOB_STATES, jobOutcome, jobOutcomeMessage, useJobOutcome } from "./jobOutcome";
+import { useModalDismiss } from "./modalDismiss";
 import { CatalogExplorer, CatalogTabs, type CatalogTab } from "./Explorer";
 import { folderlingProgress, folderlingSteps } from "./folderlingProgress";
 import { groupFolderlingTimelineEvents } from "./folderlingTimeline";
@@ -694,7 +695,24 @@ function TitleReview() {
     }
   };
 
-  const resetPage = () => {
+  // Typed new names live only on this page; never drop them without asking.
+  const unsavedDraftCount = Object.entries(drafts).filter(([fileId, draft]) =>
+    draft.value.trim() && !pendingJob?.file_ids.includes(fileId)
+  ).length;
+  const confirmDiscardDrafts = () => !unsavedDraftCount || window.confirm(
+    `이 페이지에 입력한 새 파일명 ${unsavedDraftCount}개가 사라집니다. 계속할까요?`
+  );
+  useEffect(() => {
+    if (!unsavedDraftCount) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [unsavedDraftCount > 0]);
+
+  /** Apply a list change that discards this page's drafts, after confirmation. */
+  const resetPage = (change: () => void) => {
+    if (!confirmDiscardDrafts()) return;
+    change();
     setCursor(null);
     setCursorHistory([]);
     setDrafts({});
@@ -714,23 +732,23 @@ function TitleReview() {
       />
       {jobNotice && <div className="inline-notice"><span>{jobNotice.message}</span><NavLink to={`/jobs/${jobNotice.job_id}`}>작업 이력 열기</NavLink></div>}
       <section className="toolbar">
-        <form onSubmit={(event) => { event.preventDefault(); setSubmittedSearch(search); resetPage(); }} className="search-form">
+        <form onSubmit={(event) => { event.preventDefault(); resetPage(() => setSubmittedSearch(search)); }} className="search-form">
           <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="파일명, core_title 검색" />
           <button className="button secondary">검색</button>
         </form>
-        <select value={status} onChange={(event) => { setStatus(event.target.value); resetPage(); }}>
+        <select value={status} onChange={(event) => { const next = event.target.value; resetPage(() => setStatus(next)); }}>
           <option value="all">모든 미확인 상태</option>
           <option value="all_house">메타데이터 있음 포함 · 활성 house 전체</option>
           <option value="all_not_found">세 플랫폼 모두 없음</option>
           <option value="error">오류 포함</option>
           <option value="missing">미수집 포함</option>
         </select>
-        <select value={sort} onChange={(event) => { setSort(event.target.value); resetPage(); }}>
+        <select value={sort} onChange={(event) => { const next = event.target.value; resetPage(() => setSort(next)); }}>
           <option value="name">파일명순</option>
           <option value="core">core_title순</option>
           <option value="path">경로순</option>
         </select>
-        <button className="button ghost" onClick={() => { setDirection(direction === "asc" ? "desc" : "asc"); resetPage(); }}>
+        <button className="button ghost" onClick={() => resetPage(() => setDirection(direction === "asc" ? "desc" : "asc"))}>
           {direction === "asc" ? "오름차순" : "내림차순"}
         </button>
       </section>
@@ -739,7 +757,7 @@ function TitleReview() {
         <section className="table-panel">
           <div className="table-summary">
             <span>{status === "all_house" ? "활성 house 파일" : "검토 파일"} <strong>{formatNumber(listing.total)}</strong>개</span>
-            <span>현재 페이지에서 입력한 항목만 변경됩니다.</span>
+            <span>현재 페이지에서 입력한 항목만 변경됩니다. 페이지·조건을 바꾸면 입력 전에 확인합니다.</span>
           </div>
           <div className="table-scroll">
             <table>
@@ -762,12 +780,14 @@ function TitleReview() {
           </div>
           <div className="pagination">
             <button className="button secondary" disabled={!cursorHistory.length} onClick={() => {
+              if (!confirmDiscardDrafts()) return;
               const history = [...cursorHistory];
               setCursor(history.pop() ?? null);
               setCursorHistory(history);
               setDrafts({});
             }}>이전</button>
             <button className="button secondary" disabled={!listing.next_cursor} onClick={() => {
+              if (!confirmDiscardDrafts()) return;
               setCursorHistory((history) => [...history, cursor]);
               setCursor(listing.next_cursor);
               setDrafts({});
@@ -875,6 +895,8 @@ function PlanDialog({ plan, busy, error, onClose, onApply }: { plan: TitlePlan; 
   const coreChanged = plan.items.filter((item) => item.core_changed);
   const existingTarget = coreChanged.filter((item) => item.metadata_strategy === "reuse_existing_target");
   const [metadataAcknowledged, setMetadataAcknowledged] = useState(coreChanged.length === 0);
+  // Final confirmation: Escape cancels unless the request is in flight; the backdrop never does.
+  useModalDismiss(onClose, { busy });
   return (
     <div className="modal-backdrop" role="presentation">
       <section className="modal" role="dialog" aria-modal="true" aria-labelledby="plan-title">
@@ -1111,14 +1133,11 @@ function VolumePreviewDialog({ value, onClose, onStarted, onTitleStarted }: { va
   const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState("");
   const [correctionFileId, setCorrectionFileId] = useState<string>();
+  // The preview builds itself on open; only the user's own edits are kept from a stray backdrop click.
+  const edited = confirmed || folderName !== value.target_folder_name || selected.size !== value.items.length
+    || allowDuplicateCoordinates || allowRiskySideStory;
+  const backdrop = useModalDismiss(onClose, { busy, keepOnBackdrop: edited });
 
-  useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !busy && !correctionFileId) onClose();
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [busy, correctionFileId, onClose]);
 
   const refresh = async () => {
     setBusy(true);
@@ -1171,9 +1190,7 @@ function VolumePreviewDialog({ value, onClose, onStarted, onTitleStarted }: { va
     }
   };
 
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
-    if (event.target === event.currentTarget && !busy) onClose();
-  }}>
+  return <div className="modal-backdrop" role="presentation" {...backdrop}>
     <section className="modal volume-modal" role="dialog" aria-modal="true" aria-labelledby="volume-plan-title">
       <header className="volume-modal-topbar">
         <div className="volume-modal-heading">
