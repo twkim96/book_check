@@ -601,6 +601,70 @@ def test_a_sole_representative_goes_for_another_variant_of_the_same_work(tmp_pat
     assert _state(db, ids["other"])["active"] == 0
 
 
+def test_several_volumes_go_for_one_complete_copy_in_one_batch(tmp_path):
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    second = house / "ㄱ" / "가상 작품 2권.txt"
+    second.write_text("second 본문 " * 50, encoding="utf-8")
+    conn = decision_store.connect_state_db(db)
+    try:
+        with decision_store.transaction(conn):
+            row = decision_store.reconcile_file_metadata(conn, second, source="house")
+        _ensure_intake_fingerprint(conn, _file_state(conn, row["file_id"]))
+        ids["second"] = row["file_id"]
+        second_review = decision_store.add_review_item(
+            conn, candidate_file_id=ids["second"], reference_file_id=ids["house"], classification="sweep_candidate")
+    finally:
+        conn.close()
+    variants = _manage(db, [ids["other"], ids["second"], ids["house"]])
+    batch = {"kind": "open_review_batch", "entries": [
+        {"review_id": review, "action": "discard", "file_id": ids[key],
+         "raw_sha256": _sha(db, ids[key], ids["house"]), "reason": "the complete copy holds this volume"}
+        for review, key in ((house_review, "other"), (second_review, "second"))]}
+    plan = _apply(db, house, temp, batch)
+    assert [item["handover"] for item in plan["purge"]] == ["sole_member", "sole_member"]
+    assert _state(db, ids["house"])["rep"] == variants[ids["house"]]
+    assert _state(db, ids["other"])["active"] == 0 and _state(db, ids["second"])["active"] == 0
+
+
+def _keep_apart(db, ids, review, *, actor, before_cutoff=False):
+    """An active keep-both decision on the pair, then the relation opened again."""
+    conn = decision_store.connect_state_db(db)
+    try:
+        decision = decision_store.apply_decision(conn, review_id=review, candidate_file_id=ids["other"],
+                                                 reference_file_id=ids["house"], verdict="same_work_distinct_variant")
+        with decision_store.transaction(conn):
+            conn.execute("UPDATE decisions SET evidence_json = ? WHERE decision_id = ?",
+                         (json.dumps({"actor": actor}), decision))
+            if before_cutoff:
+                conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)",
+                             (quarantine_pipeline.CUTOFF_SETTING, json.dumps({"decision_id": decision})))
+        again = decision_store.add_review_item(conn, candidate_file_id=ids["other"],
+                                               reference_file_id=ids["house"], classification="sweep_candidate")
+        return decision, again
+    finally:
+        conn.close()
+
+
+def test_a_discard_overturns_an_earlier_keep_both_decision_only_by_naming_it(tmp_path):
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    decision, again = _keep_apart(db, ids, house_review, actor="user_approval")
+    batch = _discard_other(db, ids, again, "other", "house")
+    with pytest.raises(review_batch.ReviewBatchError, match=r"active decisions \[%d\]" % decision):
+        _plan(db, temp, batch)
+    batch["entries"][0]["supersedes"] = [decision]
+    plan = _apply(db, house, temp, batch)
+    assert plan["purge"][0]["supersedes"] == [decision]
+    assert _state(db, ids["other"])["active"] == 0
+
+    # A person's keep-both from the restore flow stands, even before the cutoff.
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path / "b")
+    decision, again = _keep_apart(db, ids, house_review, actor="local_user", before_cutoff=True)
+    batch = _discard_other(db, ids, again, "other", "house")
+    batch["entries"][0]["supersedes"] = [decision]
+    with pytest.raises(review_batch.ReviewBatchError, match="person's decision"):
+        _plan(db, temp, batch)
+
+
 def test_a_representative_is_never_discarded_across_works_or_against_a_person(tmp_path):
     db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
     _manage(db, [ids["other"]])

@@ -141,21 +141,40 @@ def _merge_step(conn, label, entry, pair, expected, temp_dir, house_dir):
     }
 
 
-def _human_decision_between(conn, a, b):
-    """A post-patch person's decision on these two files or their variants."""
+KEEP_APART_VERDICTS = ("same_work_distinct_variant", "distinct_work")
+
+
+def _decisions_between(conn, a, b):
+    """Active decisions that keep these two files (or their variants) apart.
+
+    Returns ``(human, other)`` decision IDs. A person's decision is a
+    post-patch one outside a pipeline approval, or any one a person made in
+    the restore flow (``actor: local_user``), whenever it was made.
+    """
     import quarantine_pipeline
 
     cutoff = quarantine_pipeline.pipeline_cutoff(conn)
     variants = [row[0] for row in conn.execute(
         "SELECT variant_id FROM files WHERE file_id IN (?, ?) AND variant_id IS NOT NULL", (a, b))]
     rows = conn.execute(
-        "SELECT * FROM decisions WHERE active = 1 AND ("
+        "SELECT * FROM decisions WHERE active = 1 AND verdict IN (?, ?) AND ("
         "(left_file_id = ? AND right_file_id = ?) OR (left_file_id = ? AND right_file_id = ?)"
         + (" OR (left_variant_id = ? AND right_variant_id = ?) OR (left_variant_id = ? AND right_variant_id = ?)"
            if len(variants) == 2 else "") + ")",
-        (a, b, b, a, *((variants[0], variants[1], variants[1], variants[0]) if len(variants) == 2 else ())),
+        (*KEEP_APART_VERDICTS, a, b, b, a,
+         *((variants[0], variants[1], variants[1], variants[0]) if len(variants) == 2 else ())),
     ).fetchall()
-    return [row["decision_id"] for row in rows if quarantine_pipeline.is_human_decision(row, cutoff)]
+    human, other = [], []
+    for row in rows:
+        try:
+            actor = (json.loads(row["evidence_json"] or "{}") or {}).get("actor")
+        except (TypeError, ValueError, AttributeError):
+            actor = None
+        if actor == "local_user" or quarantine_pipeline.is_human_decision(row, cutoff):
+            human.append(row["decision_id"])
+        else:
+            other.append(row["decision_id"])
+    return sorted(human), sorted(other)
 
 
 def _representative_handover(conn, label, discard, keep):
@@ -177,9 +196,6 @@ def _representative_handover(conn, label, discard, keep):
         raise ReviewBatchError(f"{label}: {discard['file_id']} is protected but not a representative")
     if discard["source"] != "house" or discard["assignment_state"] != "managed":
         raise ReviewBatchError(f"{label}: the representative is not a managed house file")
-    human = _human_decision_between(conn, discard["file_id"], keep["file_id"])
-    if human:
-        raise ReviewBatchError(f"{label}: a person's decision {human} keeps these files apart")
     variant_id = representative["variant_id"]
     if keep["source"] != "house":
         raise ReviewBatchError(f"{label}: the kept file is not in the house yet")
@@ -287,7 +303,18 @@ def _check_step(conn, temp_dir, entry, house_dir=None):
         raise ReviewBatchError(f"{label}: file_id must be one of the review files")
     row = files[file_id]
     handover = None
+    supersedes = None
     if action == "discard":
+        # An earlier decision to keep the two apart is overturned only by a
+        # batch that names it (the plan shows it); a person's is never.
+        human, other = _decisions_between(conn, *pair)
+        if human:
+            raise ReviewBatchError(f"{label}: a person's decision {human} keeps these files apart")
+        if sorted(entry.get("supersedes") or []) != other:
+            raise ReviewBatchError(
+                f"{label}: active decisions {other} keep these files apart; name them in supersedes "
+                "to overturn them" if other else f"{label}: supersedes names no active decision")
+        supersedes = other
         representative = conn.execute(
             "SELECT 1 FROM representatives WHERE file_id = ?", (file_id,)
         ).fetchone()
@@ -327,6 +354,8 @@ def _check_step(conn, temp_dir, entry, house_dir=None):
                     keep_file_id=keep_id, keep_path=keep["canonical_path"])
         if handover is not None:
             step["handover"] = handover
+        if supersedes:
+            step["supersedes"] = supersedes
         return step
     inbox = review_actions.action_directories(temp_dir)["house"]
     destination = inbox / path.name
@@ -393,17 +422,21 @@ def build_plan(conn, temp_dir, batch, *, house_dir=None):
                 f"review {step['review_id']}: the kept file is discarded or merged by another step"
             )
     handovers = [step for step in steps if step.get("handover")]
-    keeps = [step["keep_file_id"] for step in handovers]
+    keeps = [step["keep_file_id"] for step in handovers if step["handover"]["kind"] != "sole_member"]
     if len(keeps) != len(set(keeps)):
         raise ReviewBatchError("one kept file takes over more than one representative; split the batch")
-    touched = [step["handover"]["variant_id"] for step in handovers] + [
-        step["handover"]["keep_variant_id"] for step in handovers if "keep_variant_id" in step["handover"]]
-    if len(touched) != len(set(touched)):
+    # Each handover changes the discarded file's variant; a sole-member
+    # discard leaves the kept file's variant as it is, so several volumes may
+    # go for one complete copy, but never for a variant another step changes.
+    changed = [step["handover"]["variant_id"] for step in handovers]
+    kept_variants = {step["handover"]["keep_variant_id"] for step in handovers if "keep_variant_id" in step["handover"]}
+    if len(changed) != len(set(changed)) or kept_variants & set(changed):
         raise ReviewBatchError("two representative handovers touch the same variant; split the batch")
     purge = [{"review_id": step["review_id"], "file_id": step["file_id"],
               "name": Path(step["path"]).name, "size": step["size"],
               "keep_file_id": step["keep_file_id"], "keep_name": Path(step["keep_path"]).name,
-              **({"handover": step["handover"]["kind"]} if step.get("handover") else {})}
+              **({"handover": step["handover"]["kind"]} if step.get("handover") else {}),
+              **({"supersedes": step["supersedes"]} if step.get("supersedes") else {})}
              for step in steps if step["action"] == "discard"]
     counts = {action: sum(step["action"] == action for step in steps) for action in STEP_ACTIONS}
     plan_sha = _plan_sha(steps)

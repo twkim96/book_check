@@ -485,7 +485,8 @@ def draft_batch(items_doc, decisions_doc):
     Each decision: ``review_id``, ``action`` and ``reason``; ``discard`` or
     ``accept`` name a side (``left``/``right``) instead of a file ID;
     ``decide`` takes ``verdict`` (and ``variant_kind``); ``merge`` takes
-    ``build`` and ``join_review``. ``review_batch.py plan --items`` then
+    ``build`` and ``join_review``. A discard that overturns earlier
+    keep-apart decisions names them in ``supersedes``. ``review_batch.py plan --items`` then
     fills in the SHAs gathered.
     """
     items = {item["review_id"]: item for item in items_doc["items"]}
@@ -502,6 +503,8 @@ def draft_batch(items_doc, decisions_doc):
             if side not in ("left", "right"):
                 raise ValueError(f"review {rid}: {action} names a side, left or right")
             entry["file_id"] = items[rid][side]["file_id"]
+            if action == "discard" and decision.get("supersedes"):
+                entry["supersedes"] = list(decision["supersedes"])
         elif action == "decide":
             if not decision.get("verdict"):
                 raise ValueError(f"review {rid}: decide needs a verdict")
