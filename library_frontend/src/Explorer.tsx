@@ -301,7 +301,7 @@ function FileCatalog() {
     setDetailId(undefined);
     setCompare(undefined);
     load();
-  }, (message) => { setPendingJobId(undefined); setError(message); });
+  }, (message) => { setPendingJobId(undefined); setJobNotice(undefined); setError(message); });
   const update = (values: Record<string, string>) => { const next = new URLSearchParams(params); next.set("tab", "files"); Object.entries(values).forEach(([key, value]) => value ? next.set(key, value) : next.delete(key)); if (!("cursor" in values)) next.delete("cursor"); setParams(next); };
   const toggle = (id: string) => setSelected((current) => current.includes(id) ? current.filter((value) => value !== id) : current.length < 2 ? [...current, id] : [current[1], id]);
   const handleJobStarted = (job: JobRecord) => { setJobNotice(job); setPendingJobId(job.job_id); };

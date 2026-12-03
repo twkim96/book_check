@@ -70,6 +70,9 @@ class JobStore:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.events_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        # Parsed records keyed by file name and validated by stat: list views
+        # poll often and most job files (some several MB) never change again.
+        self._parsed: dict[str, tuple[tuple[int, int, int], dict]] = {}
 
     def _path(self, job_id: str) -> Path:
         if not job_id or any(char not in "0123456789abcdef-" for char in job_id):
@@ -189,12 +192,25 @@ class JobStore:
         return values[-max(1, min(int(limit), 2000)):]
 
     def _all_records(self) -> list[dict]:
+        """Every record, newest first.  Each is a shallow copy of a parse that
+        is reused while the file's inode, size and mtime are unchanged (writes
+        replace the file).  Callers must not mutate nested values in place."""
         records = []
+        seen = set()
         for path in self.jobs_dir.glob("*.json"):
             try:
-                records.append(json.loads(path.read_text(encoding="utf-8")))
+                stat = path.stat()
+                key = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                cached = self._parsed.get(path.name)
+                if cached is None or cached[0] != key:
+                    cached = (key, json.loads(path.read_text(encoding="utf-8")))
+                    self._parsed[path.name] = cached
             except (OSError, json.JSONDecodeError):
                 continue
+            seen.add(path.name)
+            records.append(dict(cached[1]))
+        for name in self._parsed.keys() - seen:
+            del self._parsed[name]
         records.sort(key=lambda item: item.get("created_at") or "", reverse=True)
         return records
 

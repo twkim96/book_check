@@ -80,8 +80,8 @@ export function VolumeReview() {
     setCursor(null);
     setCursorHistory([]);
   };
-  const { track } = useLatestRequest();
-  const load = (preservePosition = false) => {
+  const { track, pending } = useLatestRequest();
+  const load = () => {
     const params = new URLSearchParams({
       search: submittedSearch,
       classification,
@@ -91,7 +91,6 @@ export function VolumeReview() {
     });
     if (cursor) params.set("cursor", cursor);
     setError("");
-    if (!preservePosition) setListing(undefined);
     track(api<VolumeListing>(`/api/review/volumes?${params}`), setListing, setError);
   };
   useEffect(load, [submittedSearch, classification, sort, direction, cursor]);
@@ -111,8 +110,8 @@ export function VolumeReview() {
         ? `${pendingJob?.kind === "title" ? "제목 교정이" : "분권 묶기가"} 완료되었습니다. 현재 위치에서 계속 작업할 수 있습니다.`
         : jobOutcomeMessage(record, actionLabel)
     });
-    load(true);
-  }, (message) => { setPendingJob(undefined); setError(message); });
+    load();
+  }, (message) => { setPendingJob(undefined); setJobNotice(undefined); setError(message); });
 
   const handleJobStarted = (job: JobRecord) => {
     setActiveCase(undefined);
@@ -166,7 +165,7 @@ export function VolumeReview() {
             </button>
           ))}
         </section>
-        <section className="table-panel">
+        <section className="table-panel" aria-busy={pending}>
           <div className="table-summary">
             <span>분권 그룹 <strong>{formatNumber(listing.total)}</strong>개</span>
             <span>후보 분석은 DB와 파일을 변경하지 않습니다.</span>

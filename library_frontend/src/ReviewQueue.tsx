@@ -12,7 +12,8 @@ import type {
 
 export function ReviewQueue() {
   const [params, setParams] = useSearchParams();
-  const [listing, setListing] = useState<ReviewQueueListing>();
+  const [loaded, setLoaded] = useState<{ listing: ReviewQueueListing; offset: number }>();
+  const listing = loaded?.listing;
   const [error, setError] = useState("");
   const [draft, setDraft] = useState(params.get("search") ?? "");
   const search = params.get("search") ?? "";
@@ -24,16 +25,19 @@ export function ReviewQueue() {
   const load = () => {
     const query = new URLSearchParams({ search, category, physical, audience, limit: "100" });
     if (cursor) query.set("cursor", cursor);
-    track(api<ReviewQueueListing>(`/api/review/queue?${query}`), (value) => { setListing(value); setError(""); }, setError);
+    const requested = Math.max(0, Number.parseInt(cursor || "0", 10) || 0);
+    track(api<ReviewQueueListing>(`/api/review/queue?${query}`), (value) => { setLoaded({ listing: value, offset: requested }); setError(""); }, setError);
   };
   useEffect(load, [search, category, physical, audience, cursor]);
   const update = (next: Record<string, string>) => {
     const value = new URLSearchParams(params);
     Object.entries(next).forEach(([key, item]) => item ? value.set(key, item) : value.delete(key));
     if (!("cursor" in next)) value.delete("cursor");
+    // Same query again (e.g. 다음 after that page failed): retry it.
+    if (value.toString() === params.toString()) { load(); return; }
     setParams(value);
   };
-  const offset = Number(cursor || 0);
+  const offset = loaded?.offset ?? 0;
   return <>
     <PageHeader eyebrow="REVIEW EVIDENCE" title="검토 큐·격리 현황" description="검토 관계와 격리 이력을 확인합니다." action={<span className="readonly-pill">READ ONLY</span>} />
     {error && <div className="inline-error">{error}</div>}

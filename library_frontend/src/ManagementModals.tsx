@@ -1,18 +1,25 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 
 import { api, postJson } from "./api";
 import { formatBytes } from "./format";
 import { useModalDismiss } from "./modalDismiss";
 import type { FileDestinationCandidate, FileDestinationListing, FileRelocatePlan, FolderQuarantinePlan, JobRecord, ManagedFolderAdoptPlan, ManagedFolderPlan, ManagedFolderRelocatePlan, PurgePlan, QuarantinePlan, RelationshipPlan, RestorePlan, TitleCase, TitlePlan, TitlePreview, WorkSearchItem, WorkSearchListing } from "./types";
 
-/** busy blocks Escape and backdrop close; hasPlan blocks backdrop close only. */
+const ModalBusy = createContext(false);
+
+/**
+ * busy blocks every way to close (Escape, backdrop, the 닫기 button); a plan
+ * or any edit inside the modal blocks the backdrop only.
+ */
 export function Modal({ close, children, danger = false, busy = false, hasPlan = false }: { close: () => void; children: ReactNode; danger?: boolean; busy?: boolean; hasPlan?: boolean }) {
-  const backdrop = useModalDismiss(close, { busy, keepOnBackdrop: hasPlan });
-  return <div className="modal-backdrop" {...backdrop}><section className={`modal management-modal${danger ? " management-modal-danger" : ""}`} role="dialog" aria-modal="true">{children}</section></div>;
+  const [edited, setEdited] = useState(false);
+  const backdrop = useModalDismiss(close, { busy, keepOnBackdrop: hasPlan || edited });
+  return <ModalBusy.Provider value={busy}><div className="modal-backdrop" {...backdrop}><section className={`modal management-modal${danger ? " management-modal-danger" : ""}`} role="dialog" aria-modal="true" onChange={() => setEdited(true)}>{children}</section></div></ModalBusy.Provider>;
 }
 
 export function Top({ eyebrow, title, close }: { eyebrow: string; title: string; close: () => void }) {
-  return <div className="management-modal-top"><div><span className="eyebrow">{eyebrow}</span><h2>{title}</h2></div><button className="button secondary" onClick={close}>닫기</button></div>;
+  const busy = useContext(ModalBusy);
+  return <div className="management-modal-top"><div><span className="eyebrow">{eyebrow}</span><h2>{title}</h2></div><button className="button secondary" disabled={busy} onClick={close}>닫기</button></div>;
 }
 
 function blockerLabel(value: string): string {

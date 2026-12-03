@@ -4,6 +4,7 @@ import { api, postJson } from "./api";
 import { fileBasename, formatDateTime, formatNumber, formatTime } from "./format";
 import { ACTIVE_JOB_STATES, TERMINAL_JOB_STATES } from "./jobOutcome";
 import { jobStateLabel } from "./labels";
+import { useLatestRequest } from "./latestRequest";
 import { folderlingProgress, folderlingSteps } from "./folderlingProgress";
 import { groupFolderlingTimelineEvents } from "./folderlingTimeline";
 import { PageHeader, jobLabel, JobList, Loading, ErrorPanel } from "./ui";
@@ -312,7 +313,7 @@ function SheetJobOutput({ events, result }: { events: JobEvent[]; result: Record
       <article className="panel"><span>도서 목록</span><strong>{formatNumber(Number(result?.works_rows ?? 0))}</strong><small>작품 행</small></article>
       <article className="panel"><span>수집 오류</span><strong>{formatNumber(Number(result?.error_rows ?? 0))}</strong><small>error 행</small></article>
       <article className="panel"><span>방향</span><strong>단방향</strong><small>SQLite는 읽기 전용</small></article>
-      <article className="panel"><span>경과</span><strong>{formatDuration(resultEvent?.elapsed_seconds)}</strong><small>{eventText(result?.synced_at) || "동기화 시각 대기"}</small></article>
+      <article className="panel"><span>경과</span><strong>{formatDuration(resultEvent?.elapsed_seconds)}</strong><small>{result?.synced_at ? formatDateTime(eventText(result.synced_at)) : "동기화 시각 대기"}</small></article>
     </section>
     <section className="panel sheet-timeline-panel">
       <div className="panel-title"><div><span className="eyebrow">SHEET TIMELINE</span><h2>안전 교체 단계</h2></div><span>기존 Spreadsheet 링크 유지</span></div>
@@ -336,25 +337,35 @@ export function JobDetail() {
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const { track, pending } = useLatestRequest();
+  const pendingRef = useRef(false);
+  pendingRef.current = pending;
   const load = () => {
-    Promise.all([
+    track(Promise.all([
       api<JobRecord>(`/api/jobs/${jobId}`),
       api<{ job_id: string; text: string }>(`/api/jobs/${jobId}/log`),
       api<{ job_id: string; items: JobEvent[] }>(`/api/jobs/${jobId}/events`)
-    ]).then(([record, logResult, eventResult]) => {
+    ]), ([record, logResult, eventResult]) => {
       setJob(record);
       setLog(logResult.text);
       setEvents(eventResult.items);
       setError("");
-    }).catch((reason) => setError(reason.message));
+    }, setError);
   };
   useEffect(() => {
+    // Another job: drop the previous one's view; a late reply for it is ignored.
+    setJob(undefined);
+    setLog("");
+    setEvents([]);
+    setError("");
     load();
   }, [jobId]);
   useEffect(() => {
     if (!job || TERMINAL_JOB_STATES.includes(job.state)) return;
-    const id = window.setInterval(() => { if (!document.hidden) load(); }, 1500);
-    const refreshWhenVisible = () => { if (!document.hidden) load(); };
+    // A poll is skipped while the previous one (up to 2 MiB of log) is still loading.
+    const poll = () => { if (!document.hidden && !pendingRef.current) load(); };
+    const id = window.setInterval(poll, 1500);
+    const refreshWhenVisible = poll;
     document.addEventListener("visibilitychange", refreshWhenVisible);
     return () => {
       window.clearInterval(id);

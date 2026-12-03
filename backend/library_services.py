@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -22,6 +23,7 @@ PLATFORM_PREVIEW_CACHE_SECONDS = 15.0
 # background refresh runs, so the services page does not wait seconds for
 # display-only counts.  Starting a platform job always recomputes.
 PLATFORM_PREVIEW_STALE_SECONDS = 300.0
+LOGGER = logging.getLogger(__name__)
 _PLATFORM_PROGRESS_THROTTLE_PHASES = frozenset({
     "progress",
     "auth_progress",
@@ -233,12 +235,17 @@ class LibraryServiceRegistry:
         self.project_root = Path(project_root).resolve()
         self.runner = runner
         self.definitions = {item.service_id: item for item in SERVICE_DEFINITIONS}
+        # The state lock is held only briefly; the compute lock serializes
+        # synchronous computes so an invalidation never waits for one.
         self._platform_preview_lock = threading.RLock()
+        self._platform_preview_compute_lock = threading.Lock()
         self._platform_preview_cache: dict[str, tuple[int, dict]] | None = None
         self._platform_preview_deadline = 0.0
         self._platform_preview_computed_at = 0.0
         self._platform_preview_generation = 0
         self._platform_preview_refreshing = False
+        self._platform_preview_retry_at = 0.0
+        self._platform_preview_jobs_mark: str | None = None
         self.handlers: dict[str, Callable] = {
             "folderling": self._run_folderling,
             "scanner": self._run_scanner,
@@ -462,30 +469,50 @@ class LibraryServiceRegistry:
         }
 
     def _store_platform_previews(self, previews, computed_at: float) -> None:
+        # Caller holds the state lock.  Staleness counts from when the compute
+        # started reading; the fresh window counts from when it was stored.
         self._platform_preview_cache = previews
         self._platform_preview_computed_at = computed_at
-        self._platform_preview_deadline = computed_at + PLATFORM_PREVIEW_CACHE_SECONDS
+        self._platform_preview_deadline = time.monotonic() + PLATFORM_PREVIEW_CACHE_SECONDS
+
+    def _cached_platform_previews(self):
+        # Caller holds the state lock.  None means the caller must compute.
+        cached = self._platform_preview_cache
+        if cached is None:
+            return None
+        now = time.monotonic()
+        if now < self._platform_preview_deadline:
+            return cached
+        if now - self._platform_preview_computed_at < PLATFORM_PREVIEW_STALE_SECONDS:
+            if now >= self._platform_preview_retry_at:
+                self._refresh_platform_previews_in_background()
+            return cached
+        return None
 
     def _platform_previews(self) -> dict[str, tuple[int, dict]]:
-        now = time.monotonic()
         with self._platform_preview_lock:
-            cached = self._platform_preview_cache
-            if cached is not None and now < self._platform_preview_deadline:
+            cached = self._cached_platform_previews()
+            if cached is not None:
                 return cached
-            if (
-                cached is not None
-                and now - self._platform_preview_computed_at < PLATFORM_PREVIEW_STALE_SECONDS
-            ):
-                self._refresh_platform_previews_in_background()
-                return cached
+        with self._platform_preview_compute_lock:
+            with self._platform_preview_lock:
+                cached = self._cached_platform_previews()
+                if cached is not None:
+                    return cached
+                generation = self._platform_preview_generation
             started = time.monotonic()
             previews = self._compute_platform_previews()
-            self._store_platform_previews(previews, started)
-            self._platform_preview_generation += 1
+            with self._platform_preview_lock:
+                # An invalidation during the compute means a job ended while
+                # it read: answer this caller, but do not cache the result.
+                if generation == self._platform_preview_generation:
+                    self._store_platform_previews(previews, started)
+                    # A background refresh begun earlier holds older rows.
+                    self._platform_preview_generation += 1
             return previews
 
     def _refresh_platform_previews_in_background(self) -> None:
-        # Caller holds the lock.  One refresh at a time; a result computed
+        # Caller holds the state lock.  One refresh at a time; a result computed
         # before an invalidation is dropped because it may predate a job.
         if self._platform_preview_refreshing:
             return
@@ -494,23 +521,47 @@ class LibraryServiceRegistry:
 
         def refresh() -> None:
             started = time.monotonic()
+            previews = None
             try:
                 previews = self._compute_platform_previews()
             except Exception:
-                previews = None
-            with self._platform_preview_lock:
-                self._platform_preview_refreshing = False
-                if previews is not None and generation == self._platform_preview_generation:
-                    self._store_platform_previews(previews, started)
+                LOGGER.exception("platform preview refresh failed")
+            finally:
+                with self._platform_preview_lock:
+                    self._platform_preview_refreshing = False
+                    if previews is None:
+                        # Keep showing the recent value; retry after a pause.
+                        self._platform_preview_retry_at = (
+                            time.monotonic() + PLATFORM_PREVIEW_CACHE_SECONDS
+                        )
+                    elif generation == self._platform_preview_generation:
+                        self._store_platform_previews(previews, started)
 
-        threading.Thread(target=refresh, name="platform-preview-refresh", daemon=True).start()
+        try:
+            threading.Thread(target=refresh, name="platform-preview-refresh", daemon=True).start()
+        except BaseException:
+            self._platform_preview_refreshing = False
+            raise
 
     def _invalidate_platform_previews(self) -> None:
         with self._platform_preview_lock:
             self._platform_preview_cache = None
             self._platform_preview_deadline = 0.0
             self._platform_preview_computed_at = 0.0
+            self._platform_preview_retry_at = 0.0
             self._platform_preview_generation += 1
+
+    def _note_finished_jobs(self, jobs) -> None:
+        """Drop cached previews once any job has finished since they were read.
+
+        Platform jobs invalidate themselves; Folderling, title correction and
+        management jobs change the titles the counts come from."""
+        mark = max((str(record.get("finished_at") or "") for record in jobs), default="")
+        with self._platform_preview_lock:
+            previous = self._platform_preview_jobs_mark
+            self._platform_preview_jobs_mark = mark
+        if previous is not None and mark != previous:
+            self._invalidate_platform_previews()
 
     def _platform_preview(self, service_id: str) -> tuple[int, dict]:
         return self._platform_previews()[service_id]
@@ -533,6 +584,7 @@ class LibraryServiceRegistry:
         }
         if self.state_db.is_file() and self._production_layout():
             try:
+                self._note_finished_jobs(jobs)
                 context["platform_previews"] = self._platform_previews()
             except Exception as exc:
                 context["platform_error"] = str(exc)

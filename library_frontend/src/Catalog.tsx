@@ -2,6 +2,7 @@ import { Fragment, useEffect, useState, type FormEvent } from "react";
 import { NavLink, useSearchParams } from "react-router-dom";
 import { api } from "./api";
 import { formatDateTime, formatNumber } from "./format";
+import { ACTIVE_JOB_STATES, TERMINAL_JOB_STATES, jobOutcome, jobOutcomeMessage, useJobOutcome } from "./jobOutcome";
 import { useLatestRequest } from "./latestRequest";
 import { CatalogExplorer, CatalogTabs, type CatalogTab } from "./Explorer";
 import { GeneralBookDetails } from "./GeneralBookMetadata";
@@ -53,6 +54,15 @@ function WorksCatalog() {
     track(api<CatalogListing>(`/api/catalog?${query}`), (value) => { setListing(value); setError(""); }, setError);
   };
   useEffect(load, [search, status, cursor]);
+  useJobOutcome(jobNotice && ACTIVE_JOB_STATES.includes(jobNotice.state) ? jobNotice.job_id : undefined, (record) => {
+    if (jobOutcome(record) === "not_applied") { setJobNotice(undefined); setError(jobOutcomeMessage(record, "작품 관계")); return; }
+    setJobNotice(record);
+    load();
+  }, (message) => { setJobNotice(undefined); setError(message); });
+  const jobNoticeText = !jobNotice ? ""
+    : !TERMINAL_JOB_STATES.includes(jobNotice.state) ? `${acceptedJobMessage(jobNotice, "작품 관계")} 완료되면 목록을 갱신합니다.`
+    : jobOutcome(jobNotice) === "applied" ? "작품 관계 작업이 완료되어 목록을 갱신했습니다."
+    : jobOutcomeMessage(jobNotice, "작품 관계");
   const update = (next: Record<string, string>) => {
     const value = new URLSearchParams(params);
     Object.entries(next).forEach(([key, item]) => item ? value.set(key, item) : value.delete(key));
@@ -68,7 +78,7 @@ function WorksCatalog() {
     <PageHeader eyebrow="WORK CATALOG" title="보유 작품 카탈로그" description="현재 house 파일·core title·플랫폼 수집 상태를 찾고, DB work가 있는 작품은 병합·분리·별칭·입고 경로를 관리합니다." />
     <CatalogTabs active="works" />
     {error && <div className="inline-error">{error}</div>}
-    {jobNotice && <div className="inline-notice"><span>{acceptedJobMessage(jobNotice, "작품 관계")} 현재 화면에서 계속 확인할 수 있습니다.</span><NavLink to={`/jobs/${jobNotice.job_id}`}>작업 이력 열기</NavLink></div>}
+    {jobNotice && <div className="inline-notice"><span>{jobNoticeText}</span><NavLink to={`/jobs/${jobNotice.job_id}`}>작업 이력 열기</NavLink></div>}
     <div className="toolbar catalog-toolbar">
       <form className="search-form" onSubmit={submit}><input value={draft} onChange={(event) => setDraft(event.target.value)} placeholder="원본 제목·core title·작가 검색" /><button className="button secondary">검색</button></form>
       <select value={status} onChange={(event) => update({ status: event.target.value })}>

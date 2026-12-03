@@ -31,7 +31,7 @@ export function ServiceRunButton({ service, source, onGeneralBookFinished }: {
   useJobOutcome(service.id === "general-book-metadata" ? jobId : undefined, (job) => {
     setJobNotice(job);
     finishedCallback.current?.();
-  });
+  }, (message) => { setJobNotice(undefined); setError(message); });
   const run = async () => {
     setBusy(true);
     setError("");

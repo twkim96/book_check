@@ -610,6 +610,85 @@ def test_platform_service_preview_serves_recent_stale_counts_while_refreshing(tm
     assert registry._platform_previews() is first
 
 
+def test_platform_preview_invalidation_does_not_wait_for_a_running_compute(tmp_path, monkeypatch):
+    app, _ = _server_fixture(tmp_path)
+    registry = app.extensions["library_service_registry"]
+    entered, release = threading.Event(), threading.Event()
+    stale = {"platform-update": (1, {})}
+
+    def compute():
+        entered.set()
+        assert release.wait(5)
+        return stale
+
+    monkeypatch.setattr(registry, "_compute_platform_previews", compute)
+    answers = []
+    reader = threading.Thread(target=lambda: answers.append(registry._platform_previews()))
+    reader.start()
+    assert entered.wait(5)
+    # A job finishing now must not block behind the multi-second compute.
+    invalidator = threading.Thread(target=registry._invalidate_platform_previews)
+    invalidator.start()
+    invalidator.join(1)
+    assert not invalidator.is_alive()
+    release.set()
+    reader.join(5)
+    assert answers == [stale]
+    # The compute overlapped the invalidation, so it is not cached.
+    assert registry._platform_preview_cache is None
+
+
+def test_platform_preview_refresh_failure_pauses_before_retrying(tmp_path, monkeypatch):
+    import library_services
+
+    app, _ = _server_fixture(tmp_path)
+    registry = app.extensions["library_service_registry"]
+    clock = [1000.0]
+    monkeypatch.setattr(library_services.time, "monotonic", lambda: clock[0])
+    first = {"platform-update": (1, {})}
+    calls = []
+
+    def compute():
+        calls.append("compute")
+        if len(calls) > 1:
+            raise RuntimeError("database is locked")
+        return first
+
+    monkeypatch.setattr(registry, "_compute_platform_previews", compute)
+    assert registry._platform_previews() is first
+    clock[0] += library_services.PLATFORM_PREVIEW_CACHE_SECONDS + 1
+
+    def settle():
+        for _ in range(200):
+            with registry._platform_preview_lock:
+                if not registry._platform_preview_refreshing:
+                    return
+            time.sleep(0.01)
+
+    assert registry._platform_previews() is first
+    settle()
+    assert registry._platform_previews() is first
+    settle()
+    assert calls == ["compute", "compute"]
+    clock[0] += library_services.PLATFORM_PREVIEW_CACHE_SECONDS + 1
+    assert registry._platform_previews() is first
+    settle()
+    assert calls == ["compute", "compute", "compute"]
+
+
+def test_platform_preview_is_dropped_when_any_job_finishes(tmp_path, monkeypatch):
+    app, _ = _server_fixture(tmp_path)
+    registry = app.extensions["library_service_registry"]
+    monkeypatch.setattr(registry, "_compute_platform_previews", lambda: {"platform-update": (1, {})})
+    registry._note_finished_jobs([{"finished_at": "2026-12-03T01:00:00+00:00"}])
+    registry._platform_previews()
+    registry._note_finished_jobs([{"finished_at": "2026-12-03T01:00:00+00:00"}, {"finished_at": None}])
+    assert registry._platform_preview_cache is not None
+    # e.g. a Folderling run ended: its new titles change the platform counts.
+    registry._note_finished_jobs([{"finished_at": "2026-12-03T01:05:00+00:00"}])
+    assert registry._platform_preview_cache is None
+
+
 def test_platform_update_preview_includes_durable_metadata_completion_pairs(tmp_path):
     app, _ = _server_fixture(tmp_path)
     registry = app.extensions["library_service_registry"]
@@ -2948,3 +3027,23 @@ def test_platform_update_with_lookup_errors_is_not_plain_success(tmp_path, monke
     )
     assert result["_job_state"] == "needs_review"
     assert "잔여 3건" in result["_job_message"]
+
+
+def test_job_store_list_reuses_parses_but_sees_rewrites_and_removals(tmp_path):
+    store = JobStore(tmp_path / "runtime")
+    first = store.create("unit", {"n": 1})
+    second = store.create("unit", {"n": 2})
+    listed = {record["job_id"]: record for record in store.list(limit=10)}
+    assert listed.keys() == {first["job_id"], second["job_id"]}
+    # A caller changing its copy does not leak into the next listing.
+    listed[first["job_id"]]["state"] = "tampered"
+    assert {r["job_id"]: r["state"] for r in store.list(limit=10)}[first["job_id"]] == "queued"
+
+    store.update(first["job_id"], state="succeeded", message="done")
+    current = {r["job_id"]: r for r in store.list(limit=10)}
+    assert current[first["job_id"]]["state"] == "succeeded"
+    assert current[first["job_id"]]["message"] == "done"
+
+    (store.jobs_dir / f"{second['job_id']}.json").unlink()
+    assert [r["job_id"] for r in store.list(limit=10)] == [first["job_id"]]
+    assert set(store._parsed) == {f"{first['job_id']}.json"}

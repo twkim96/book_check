@@ -45,9 +45,9 @@ export function TitleReview() {
   const [planning, setPlanning] = useState(false);
   const [pendingJob, setPendingJob] = useState<PendingTitleJob>();
   const [jobNotice, setJobNotice] = useState<{ job_id: string; message: string }>();
-  const { track } = useLatestRequest();
+  const { track, pending } = useLatestRequest();
 
-  const load = (preservePosition = false) => {
+  const load = () => {
     const params = new URLSearchParams({
       search: submittedSearch,
       status,
@@ -57,7 +57,6 @@ export function TitleReview() {
     });
     if (cursor) params.set("cursor", cursor);
     setError("");
-    if (!preservePosition) setListing(undefined);
     track(api<TitleListing>(`/api/review/titles?${params}`), setListing, setError);
   };
   useEffect(() => { load(); }, [submittedSearch, status, sort, direction, cursor]);
@@ -80,8 +79,8 @@ export function TitleReview() {
         ? "제목 교정이 완료되었습니다. 현재 위치에서 계속 작업할 수 있습니다."
         : jobOutcomeMessage(record, "제목 교정")
     });
-    load(true);
-  }, (message) => { setPendingJob(undefined); setError(message); });
+    load();
+  }, (message) => { setPendingJob(undefined); setJobNotice(undefined); setError(message); });
 
   const selectedChanges = useMemo(() => {
     if (!listing) return [];
@@ -147,11 +146,27 @@ export function TitleReview() {
   const confirmDiscardDrafts = () => !unsavedDraftCount || window.confirm(
     `이 페이지에 입력한 새 파일명 ${unsavedDraftCount}개가 사라집니다. 계속할까요?`
   );
+  const confirmDiscardRef = useRef(confirmDiscardDrafts);
+  confirmDiscardRef.current = confirmDiscardDrafts;
   useEffect(() => {
     if (!unsavedDraftCount) return;
     const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); };
+    // BrowserRouter has no navigation blocker: ask before an in-app link
+    // (sidebar, job history) leaves this page. Browser back is not covered.
+    const leave = (event: MouseEvent) => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const link = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[href]") : null;
+      if (!link || link.target === "_blank") return;
+      const url = new URL(link.href);
+      if (url.origin !== window.location.origin || url.pathname === window.location.pathname) return;
+      if (!confirmDiscardRef.current()) { event.preventDefault(); event.stopPropagation(); }
+    };
     window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
+    document.addEventListener("click", leave, true);
+    return () => {
+      window.removeEventListener("beforeunload", warn);
+      document.removeEventListener("click", leave, true);
+    };
   }, [unsavedDraftCount > 0]);
 
   /** Apply a list change that discards this page's drafts, after confirmation. */
@@ -199,7 +214,7 @@ export function TitleReview() {
       </section>
       {error && <div className="inline-error">{error}</div>}
       {!listing ? <Loading /> : (
-        <section className="table-panel">
+        <section className="table-panel" aria-busy={pending}>
           <div className="table-summary">
             <span>{status === "all_house" ? "활성 house 파일" : "검토 파일"} <strong>{formatNumber(listing.total)}</strong>개</span>
             <span>현재 페이지에서 입력한 항목만 변경됩니다. 페이지·조건을 바꾸면 입력 전에 확인합니다.</span>
