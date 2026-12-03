@@ -67,7 +67,7 @@ PYTHONPATH=backend .venv/bin/python $E packet   --items $D/items.json --coverage
 | --- | --- |
 | `discard_candidate` | `discard` 쪽의 고유 구간 발췌를 읽고, 교정·후기·서식 차이뿐이면 버림 판정 |
 | `merge_candidate` | 양쪽에 덩어리가 있다. 아래 합본 절차 |
-| `guarded` | 버릴 수 있는 쪽이 보호·대표다. 지금 배치로는 처분하지 못한다(대표 교체·관리 판본 경로 필요). 열어 둔다 |
+| `guarded` | 버릴 수 있는 쪽이 보호·대표다. 읽고 버림이 맞으면 `discard`로 적는다. `plan`이 대표 인계 방식을 정하거나 거부한다(아래 "대표 인계") |
 | `keep_not_in_house` | 남길 쪽이 입고 대기다. 먼저 `accept`하고 입고된 뒤 다음 배치에서 버린다 |
 | `keep_would_be_lossy` | 남길 쪽이 깨진 파일이다. 원문을 읽고 정상 쪽을 남기도록 다시 판단한다 |
 | `low_overlap` | 겹침이 거의 없다. 발췌로 다른 작품인지 확인하고 `decide distinct_work` |
@@ -95,7 +95,19 @@ PYTHONPATH=backend .venv/bin/python $E draft-batch --items $D/items.json --decis
 PYTHONPATH=backend .venv/bin/python $B plan --batch $PWD/$D/review_batch.json --items $PWD/$D/items.json --output $PWD/$D/review_plan.json
 ```
 
-`plan`은 거부할 것을 거부한다(보호·대표 버림, 서재에 없는 보관본, 한 관계의 두 파일 모두 버림 등). 거부 메시지대로 그 항목을 빼고 다시 계획한다. 계획의 `counts`·`purge`(버릴 파일과 남길 서재 사본)·`purge_bytes`·`confirm`을 사용자에게 보인다.
+`plan`은 거부할 것을 거부한다(인계할 수 없는 보호·대표 버림, 서재에 없는 보관본, 한 관계의 두 파일 모두 버림 등). 거부 메시지대로 그 항목을 빼고 다시 계획한다. 계획의 `counts`·`purge`(버릴 파일과 남길 서재 사본)·`purge_bytes`·`confirm`을 사용자에게 보인다.
+
+#### 대표 인계 (보호·대표 파일 버림)
+
+버릴 파일이 관리 판본의 대표면 `plan`이 남길 파일을 보고 셋 중 하나를 고른다. 고른 방식은 계획의 `purge[].handover`에 나오므로 승인이 그것까지 덮는다.
+
+| `handover` | 남길 파일 | 실행 |
+| --- | --- | --- |
+| `handover` | 판본에 묶이지 않은 서재 파일(보호 아님) | 남길 파일을 그 판본의 관리 멤버로 붙인 뒤, 격리가 대표·보호를 남길 파일로 옮긴다 |
+| `transfer` | 같은 판본의 멤버 | 격리가 대표·보호를 남길 파일로 옮긴다 |
+| `sole_member` | 같은 작품의 다른 활성 판본의 대표 | 버릴 파일이 자기 판본의 유일한 활성 파일일 때만. 그 판본은 파일 없이 남는다 |
+
+거부하는 것: 대표가 아닌 보호 파일, 관리 서재 파일이 아닌 대표, 다른 작품, 대표가 아닌 관리 멤버를 남길 파일로 삼기, 버릴 대표의 판본에 다른 파일이 남음, 두 파일(또는 두 판본) 사이의 패치 이후 사람 판정. 한 배치에서 한 남길 파일이 두 대표를 받거나 두 인계가 같은 판본을 건드리면 거부하므로, 분권 작품(권마다 판본)은 배치를 나눈다. 패치 이전 `same_work_distinct_variant` 판정은 막지 않으며, 버린 뒤 비활성 파일을 가리킨 채 남는다.
 
 ### 3. 승인 뒤 실행
 
@@ -113,7 +125,7 @@ PYTHONPATH=backend .venv/bin/python $B apply --plan $PWD/$D/review_plan.json --c
 PYTHONPATH=backend .venv/bin/python $E merge-trial --items $D/items.json --triage $D/triage.json --output $D/merge_trial.json
 ```
 
-`merge-trial`은 쌍마다 양방향으로 `merge-suggest`를 돌려, 합본이 두 원본을 모두 포함하는지(누락 0, 교정 15% 이하) 본다. 분류는 `mergeable`(진행), `mergeable_guarded`(보호·대표 원본이 있어 합본으로 정리 불가: 열어 두거나 대표 교체 검토), `not_covered`(다른 판본·개작: 열어 둠), `error`(디코딩 실패 등)다. `best_base`는 넣는 양이 적은 기준본이다.
+`merge-trial`은 쌍마다 양방향으로 `merge-suggest`를 돌려, 합본이 두 원본을 모두 포함하는지(누락 0, 교정 15% 이하) 본다. 분류는 `mergeable`(진행), `mergeable_guarded`(보호·대표 원본이 있어 합본으로 정리 불가: 작은 쪽이 다른 쪽에 포함되면 대표 인계 `discard`, 아니면 열어 둠), `not_covered`(다른 판본·개작: 열어 둠), `error`(디코딩 실패 등)다. `best_base`는 넣는 양이 적은 기준본이다.
 
 `mergeable` 쌍마다:
 
@@ -139,7 +151,7 @@ PYTHONPATH=backend .venv/bin/python $E merge-joins --build $M/build_<rid>/<merge
 | 짧은 후기·감상 글뿐 | 후기는 버려도 된다. 합본 대신 작은 쪽을 `discard` |
 | 다른 작품의 본문(두 작품이 번갈아 섞임) | 합본은 틀렸다. `decide distinct_work` |
 | 작가 수정판에서 잘린 장면이고 같은 장면의 다른 판이 겹침 | 넣으면 장면이 두 번 나온다. 사람 판단(`human_needed`) |
-| 작은 보호·대표본에 큰 사본을 통째로 붙이는 모양 | 합본보다 대표를 큰 쪽으로 바꾸는 것이 맞을 수 있다. 사람에게 묻는다 |
+| 작은 보호·대표본에 큰 사본을 통째로 붙이는 모양 | 합본보다 대표를 큰 쪽으로 넘기는 것이 맞다. 작은 쪽 고유 구간이 교정뿐이면 대표 인계 `discard` |
 | 기준본 끝 뒤의 뒷부분 장·외전·에필로그이고 이음매가 맞음 | 합본한다 |
 
 합본할 쌍은 `merge_join_review`를 쓴다(형식은 [3단계 설계 5장](../design/stage3-sweep.md#5-합본-절차-merge)).

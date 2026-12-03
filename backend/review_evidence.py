@@ -26,6 +26,7 @@ an existing private (0700) directory, such as ``.local_docs/review/<run>/``.
 from __future__ import annotations
 
 import argparse
+import codecs
 import hashlib
 import json
 import os
@@ -113,9 +114,19 @@ def gather(conn, *, include_assessed=False):
 
 
 def _lossy_decode(raw):
-    """Reading aid only: the encoding that replaces the fewest bytes."""
+    """Reading aid only: the encoding that replaces the fewest bytes.
+
+    A UTF-16 file with a stray trailing byte fails strict decoding; read as
+    UTF-8 or CP949 it would be all replacement characters, so its BOM's
+    codec is tried too.
+    """
+    encodings = ["utf-8", "cp949"]
+    if raw.startswith(codecs.BOM_UTF16_LE):
+        encodings.append("utf-16-le")
+    elif raw.startswith(codecs.BOM_UTF16_BE):
+        encodings.append("utf-16-be")
     best = min(
-        (raw.decode(encoding, errors="replace") for encoding in ("utf-8", "cp949")),
+        (raw.decode(encoding, errors="replace") for encoding in encodings),
         key=lambda text: text.count("\ufffd"),
     )
     return best.lstrip("\ufeff")

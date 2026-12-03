@@ -1,3 +1,4 @@
+import codecs
 import json
 import os
 
@@ -89,6 +90,15 @@ def test_coverage_counts_one_side_blocks_and_where_a_lossy_file_is_damaged(tmp_p
     assert row["left_only"]["blocks"] == 1 and row["left_only"]["block_chars"] >= review_evidence.BLOCK_CHARS
     assert row["right_only"]["blocks"] == 0
     assert row["lossy_decode"] == ["right"] and row["damage"]["right"]["replacement_chars"] >= 1
+
+
+def test_a_utf16_file_with_a_stray_byte_is_read_as_utf16(tmp_path):
+    body = "같은 본문의 첫 문장이 여기에 있다. 두 번째 문장도 그대로 이어진다. " * 30
+    path = tmp_path / "u.txt"
+    path.write_bytes(codecs.BOM_UTF16_LE + body.encode("utf-16-le") + b"\x00")
+    lossy = set()
+    text, _sha = review_evidence.normalized_text(path, lossy)
+    assert lossy == {str(path)} and text.count("\ufffd") <= 1 and "두번째문장도그대로" in text
 
 
 def test_draft_batch_maps_sides_to_file_ids_and_refuses_unclear_decisions():

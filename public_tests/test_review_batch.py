@@ -538,3 +538,86 @@ def test_an_interrupted_purge_leaves_an_approved_quarantine_for_the_next_cleanup
     # Already approved: the next quarantine cleanup purges it without an AI read.
     [item] = quarantine_review.queue_report(db)["items"]
     assert item["category"] == "approved_cleared"
+
+
+def _manage(db, work_files):
+    """Make each file the sole managed representative of its own variant of one work."""
+    conn = decision_store.connect_state_db(db)
+    try:
+        with decision_store.transaction(conn):
+            work = conn.execute("INSERT INTO works(display_title) VALUES ('가상 작품')").lastrowid
+            variants = {}
+            for file_id in work_files:
+                variant = conn.execute("INSERT INTO variants(work_bucket_id) VALUES (?)", (work,)).lastrowid
+                conn.execute("UPDATE files SET variant_id = ?, assignment_state = 'managed', "
+                             "assignment_origin = 'human_decision', protected = 1 WHERE file_id = ?",
+                             (variant, file_id))
+                conn.execute("INSERT INTO representatives(variant_id, file_id) VALUES (?, ?)", (variant, file_id))
+                variants[file_id] = variant
+        assert decision_store.doctor_issues(conn) == []
+        return variants
+    finally:
+        conn.close()
+
+
+def _discard_other(db, ids, house_review, discard, keep):
+    return {"kind": "open_review_batch", "entries": [{
+        "review_id": house_review, "action": "discard", "file_id": ids[discard],
+        "raw_sha256": _sha(db, ids["other"], ids["house"]), "reason": "the kept copy holds it all"}]}
+
+
+def _state(db, file_id):
+    conn = decision_store.connect_state_db_readonly(db)
+    try:
+        row = conn.execute(
+            "SELECT f.active, f.protected, f.variant_id, f.assignment_state, "
+            "(SELECT variant_id FROM representatives r WHERE r.file_id = f.file_id) AS rep "
+            "FROM files f WHERE file_id = ?", (file_id,)).fetchone()
+        assert decision_store.doctor_issues(conn) == []
+        return dict(row)
+    finally:
+        conn.close()
+
+
+def test_a_representative_hands_its_role_to_the_unassigned_copy_it_is_discarded_for(tmp_path):
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    variants = _manage(db, [ids["other"]])
+    plan = _apply(db, house, temp, _discard_other(db, ids, house_review, "other", "house"))
+    assert plan["entries"][0]["handover"] == {"kind": "handover", "variant_id": variants[ids["other"]]}
+    assert plan["purge"][0]["handover"] == "handover"
+    kept = _state(db, ids["house"])
+    assert (kept["rep"], kept["protected"], kept["assignment_state"]) == (variants[ids["other"]], 1, "managed")
+    assert _state(db, ids["other"])["active"] == 0
+    assert not (house / "ㄱ" / "가상 작품 외전.txt").exists()
+
+
+def test_a_sole_representative_goes_for_another_variant_of_the_same_work(tmp_path):
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    variants = _manage(db, [ids["other"], ids["house"]])
+    plan = _apply(db, house, temp, _discard_other(db, ids, house_review, "other", "house"))
+    assert plan["entries"][0]["handover"]["kind"] == "sole_member"
+    kept = _state(db, ids["house"])
+    assert (kept["rep"], kept["protected"]) == (variants[ids["house"]], 1)
+    assert _state(db, ids["other"])["active"] == 0
+
+
+def test_a_representative_is_never_discarded_across_works_or_against_a_person(tmp_path):
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    _manage(db, [ids["other"]])
+    _manage(db, [ids["house"]])     # a second, different work
+    with pytest.raises(review_batch.ReviewBatchError, match="different managed works"):
+        _plan(db, temp, _discard_other(db, ids, house_review, "other", "house"))
+
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path / "b")
+    _manage(db, [ids["other"], ids["house"]])
+    conn = decision_store.connect_state_db(db)
+    try:
+        # A person kept them apart after the patch (no pipeline approval).
+        decision_store.apply_decision(conn, review_id=house_review, candidate_file_id=ids["other"],
+                                      reference_file_id=ids["house"], verdict="same_work_distinct_variant")
+        again = decision_store.add_review_item(conn, candidate_file_id=ids["other"],
+                                               reference_file_id=ids["house"], classification="sweep_candidate")
+    finally:
+        conn.close()
+    with pytest.raises(review_batch.ReviewBatchError, match="person's decision"):
+        _plan(db, temp, _discard_other(db, ids, again, "other", "house"))
