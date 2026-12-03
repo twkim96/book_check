@@ -52,7 +52,7 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py merge-apply --p
 5. **판정 기록.** 판정마다 양쪽 file ID, 현재 raw SHA, 읽은 구간, 근거 파일 SHA를 남긴다(`assess`). 같은 SHA의 유효한 판정은 다음 정리에서 다시 읽지 않는다(`queue`의 `assessed`).
 6. **실행 목록과 승인.** 영구 삭제·교체·복원·합본 보류·사람 검토 목록과 수량·용량을 사용자에게 제시하고(`plan`), 사용자가 수량과 plan SHA를 한 번 확인하면 그 범위만 실행한다(`apply`).
 7. **실행.** 영구 삭제는 [웹 관리의 선택 삭제](review.md#웹-관리-선택-대상과-계획-확인), 교체는 [보관본 교체](review.md#검토한-같은-작품의-보관본-교체), 복원은 [관리형 복원](review.md#복원), 합본은 [합본 반영](review.md#검증한-합본의-서재-반영)을 따른다. 배치 복원은 승인한 keep SHA를 원본 소비 직전까지 검증한다. 끊어진 심볼릭 링크도 원래 경로의 점유로 처리한다.
-8. **완료 확인.** 파일·journal, Doctor, 미완료 작업, 프로젝트·house·확장 index를 확인하고 대상 수, 바로 정리한 수, AI가 읽은 쌍 수, 오탐 수, 보류 수를 따로 보고한다. `replacement_resume_pending`이면 배치가 열려 있다. 차단 원인을 해소한 뒤 같은 배치의 계획을 다시 만들고 승인한다. sweep에 포함된 교체도 재개되기 전까지 배치와 watermark를 그대로 둔다.
+8. **완료 확인.** 파일·journal, Doctor, 미완료 작업, 프로젝트·house·확장 index를 확인하고 대상 수, 바로 정리한 수, AI가 읽은 쌍 수, 오탐 수, 보류 수를 따로 보고한다. `replacement_resume_pending`이면 배치가 열려 있다. 차단 원인을 해소한 뒤 같은 배치의 계획을 다시 만들고 승인한다. sweep에 포함된 교체도 재개되기 전까지 배치와 watermark를 그대로 두며 결과의 `watermarks`는 빈 목록이다.
 
 ### DB에서 확인할 위치
 

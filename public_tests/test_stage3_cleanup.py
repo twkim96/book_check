@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 
 import pytest
 
@@ -291,6 +292,9 @@ def test_finished_sweep_sets_watermarks_and_recall_reads_only_new_ingests(librar
         conn.close()
     assert marks["full_sweep"]["detection_policy_version"] == report["policy"]["detection_policy_id"]
     assert marks["full_sweep"]["last_batch_id"] == batch_id
+    with closing(decision_store.connect_state_db_readonly(library["state_db"])) as conn:
+        stored = conn.execute("SELECT result_json FROM review_batches WHERE batch_id = ?", (batch_id,)).fetchone()[0]
+    assert json.loads(stored)["watermarks"] == summary["watermarks"]
 
     recall = stage3_sweep.sweep_report(library["state_db"], library["cache"], recall=True)
     assert recall["kind"] == "stage2_recall_inventory" and recall["pairs"] == []
@@ -469,7 +473,6 @@ def test_outer_quarantine_never_removes_the_keep_of_a_nested_operation(library, 
 
 def test_sweep_can_resume_a_nested_replacement_after_temporary_drift(tmp_path, monkeypatch):
     import os
-    from contextlib import closing
     from pathlib import Path
 
     import content_map
@@ -512,6 +515,7 @@ def test_sweep_can_resume_a_nested_replacement_after_temporary_drift(tmp_path, m
         patch.setattr(library_management, "user_quarantine", stop_before_displacing)
         _, interrupted = apply_current_plan()
         assert interrupted["status"] == "failed"
+        assert interrupted["watermarks"] == []
         assert "interrupted replacement" in interrupted["error"]
 
     keep = Path(paths["keep"])
@@ -522,6 +526,8 @@ def test_sweep_can_resume_a_nested_replacement_after_temporary_drift(tmp_path, m
     assert not blocked["operations"]["resume_replace"]
     assert summary["status"] == "needs_review"
     assert summary["watermarks"] == []
+    with closing(decision_store.connect_state_db_readonly(state_db)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM recall_watermarks").fetchone()[0] == 0
     assert f"replacement_resume_pending:{ops['body']}" in summary["problems"]
 
     keep.write_bytes(original)

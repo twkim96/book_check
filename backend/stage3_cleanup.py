@@ -833,6 +833,7 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
     summary = {
         "kind": "stage3_sweep_result", "batch_id": batch_id, "status": status, "problems": problems,
         "error": error, "plan_sha256": submitted["plan_sha256"], "planned": submitted["counts"],
+        "watermarks": [],
         "done": {"relations": len(done["relations"]), "quarantined": len(done["quarantined"]),
                  "cancelled_relations": len(done["cancelled"]), "volumes": len(done["volumes"]),
                  **{f"operations_{k}": len(v) for k, v in (done.get("operations") or {}).items()}},
@@ -869,12 +870,12 @@ def apply(state_db, plan_path, *, house_dir, temp_dir, index_path, confirm_count
                         "full_sweep", "incremental_recall"]
                 if not pending:
                     with decision_store.transaction(conn):
-                        quarantine_pipeline.finish_batch(conn, batch_id, result=summary)
                         for name in scopes:
                             quarantine_pipeline.advance_watermark(
                                 conn, name, detection_policy_version=mark["detection_policy_id"],
                                 batch_id=batch_id, covered_ingest_operation_id=mark.get("covered_ingest_operation_id"))
-                summary["watermarks"] = scopes
+                        summary["watermarks"] = scopes
+                        quarantine_pipeline.finish_batch(conn, batch_id, result=summary)
             finally:
                 conn.close()
     return summary
