@@ -21,6 +21,49 @@ AI용 도구는 웹 API가 아니라 `backend/` 의 CLI로 둔다(2026-12-04 결
 - **승인.** 계획(`plan`)까지는 AI가 진행한다. 수량·목록·영구 삭제 용량·계획 SHA를 사용자에게 보이고, 한 번의 배치 승인을 받은 뒤에만 `apply`한다. 항목별 승인을 요구하지 않는다. AI 혼자 처분을 실행하지 않는다.
 - **판정은 사람 대신이 아니다.** 아래 분류(`triage`)와 시험(`merge-trial`)은 읽을 순서를 정하는 제안이다. 버림·합본 판정은 AI가 근거를 읽고 이유를 적어야 한다.
 
+## 에이전트 작업 순서: 묻지 않고 차례대로 (2026-12-04 사용자 지시)
+
+이 문서로 2단계를 이어받는 에이전트(Codex·Claude Code)는 아래 순서를 **묻지 않고** 끝까지 진행한다. 사용자에게 묻는 것은 정해진 멈춤 지점 두 곳뿐이다. "계속할까요", "다음은 무엇을 할까요", 항목별 확인, 이미 이 문서가 정한 선택을 묻지 않는다.
+
+### 멈춤 지점 (여기서만 묻는다)
+
+1. **배치 승인.** 파일·DB를 바꾸는 `apply`(`$B apply`·`$Q apply`·`$Q merge-apply`) 직전. 준비된 계획을 한 메시지에 모아 보이고 승인을 기다린다. 승인 없이 실행하지 않는다(위 공통 규칙). 승인 뒤에는 실행·검증·기록·다음 계획까지 다시 묻지 않고 이어 간다.
+2. **사람만 정할 수 있는 판단.** 아래 "열어 두는 쌍"의 `human_needed`(어느 번역을 남길지, 잘린 장면의 판 선택 등). 이것은 따로 묻지 않고 보고의 "사람 판단 필요" 목록에 모아 둔다. 그 쌍 때문에 나머지 작업을 멈추지 않는다.
+
+push·서버 재시작·사람 판정 뒤집기·`.local_docs/` 밖으로 도서 정보 쓰기는 하지 않는다. 이것들은 묻지도 않는다(사용자가 따로 시킬 때만).
+
+### 순서
+
+0. **시작 점검.** `git status`(기존 수정 보존), [TODO](../TODO.md)의 2·3단계 항목, `/api/jobs` 유휴, 가장 최근 `.local_docs/review/stage2-*/`의 `holds.json`(아래). 입력이 그대로면 이전 산출물을 다시 쓴다. 열린 관계 수가 달라졌으면 새 작업 폴더에서 1부터 한다.
+1. **근거.** `gather` → `coverage` → `triage` → `packet`(아래 "1. 근거 모으기"). TXT 합본 후보가 있으면 `merge-trial`도 백그라운드로 돌려 둔다(수십 분 걸린다).
+2. **판정.** 분류를 이 순서로 읽는다: `discard_candidate` → `guarded` → `read_needed`·`keep_would_be_lossy` → `low_overlap`·`partial_overlap` → `keep_not_in_house` → `merge_candidate`(`merge-trial` 결과로) → `epub` → `read_error`. 쌍마다 결과 하나를 낸다: `discard`·`decide`·`merge`·`accept`, 또는 열어 둠. 판정 기준은 [AI 직접 검토 운영](ai-review.md#판정-지침-가치-있는-내용과-버려도-되는-차이-2026-12-01)과 아래 표다. 애매하면 묻지 말고 지우지 않는 쪽(`decide`나 열어 둠)을 고른다.
+3. **배치 나누기.** 결정 파일을 다음처럼 나눈다.
+   - 배치 A: 일반 판정(`decide`·`discard`·`accept`·`merge`).
+   - 배치 C: 이전의 둘 다 유지 판정을 뒤집는 버림(`supersedes`). 뒤집는 판정의 메모와 날짜를 보고에 따로 적는다.
+   - 다음 배치: 앞 배치가 적용돼야 계획할 수 있는 것(같은 남길 사본의 두 번째 `handover`, 전권 사본이 판본에 들어간 뒤의 나머지 권, `accept`한 파일의 상대 버림). 결정 파일만 만들어 두고 앞 배치 적용 뒤 바로 계획한다.
+4. **계획.** `draft-batch` → `plan`. `plan`이 항목을 거부하면 묻지 말고 그 항목을 빼서 `holds.json`에 거부 메시지와 함께 적고 다시 계획한다. 거부가 도구의 빈틈이면(정당한 판정인데 경로가 없음) 아래 "기능 보강"으로 간다.
+5. **보고하고 멈춤(멈춤 지점 1).** 배치마다 수량(`counts`), 영구 삭제 용량, 인계 방식 수, 뒤집는 판정, `--confirm-count`·`--confirm-plan-sha256`, 열어 둔 쌍의 요약을 한 메시지로 보이고 "A와 C를 모두 승인하는지" 같은 한 질문으로 끝낸다.
+6. **승인 뒤 실행.** 배치마다 직전에 `/api/jobs` 유휴 확인 → `apply`(승인한 배치 순서대로, 출력은 작업 폴더의 새 파일) → 검증: Doctor 0건, 남길 사본의 SHA가 계획의 `raw_sha256`과 같음, 인계한 남길 사본이 보호 대표, 관계가 `superseded`·`decided`. 하나라도 어긋나면 다음 배치를 실행하지 않고 원인을 진단해 보고한다.
+7. **기록과 커밋.** [TODO](../TODO.md)의 해당 항목에 수량만 적는다(도서명·경로 없이). main에 바로 커밋하고 push하지 않는다.
+8. **다음.** 3의 "다음 배치"를 바로 계획해 5로 간다. 남은 열린 관계가 있으면 다음 분류로 2부터 이어 간다. 판정할 것이 열어 둔 쌍만 남으면 최종 보고를 하고 끝낸다.
+
+### 열어 두는 쌍과 `holds.json`
+
+다음은 판정하지 않고 열어 둔다. 작업 폴더의 `holds.json`에 `{"review_id", "reason", "needs"}`로 적어 다음 에이전트가 다시 읽지 않게 한다(`needs`: `human_needed`·`tool_missing`·`revision_over_cap`·`person_decision`·`reread_after_change`).
+
+| 경우 | `needs` |
+| --- | --- |
+| 복원 흐름 또는 패치 이후의 사람 판정이 있는 쌍(`plan`이 `person's decision`으로 거부) | `person_decision` |
+| 이전 판정 메모가 회차 배열·재편 차이를 말함(문장 포함률은 순서를 못 본다) | `human_needed` |
+| 어느 번역·어느 판을 남길지 골라야 함, 잘린 장면의 다른 판이 겹침 | `human_needed` |
+| 보호본끼리 서로 다른 장면이 있어 합본이 필요함, 다른 작품이 파일 안에 섞여 분리가 필요함, EPUB 본문 비교가 필요함, strict 디코딩 실패로 합본 불가 | `tool_missing` |
+
+개정 차이가 교정 상한(15%)을 넘는 같은 작품의 두 판은 열어 두지 않고 `decide same_work_distinct_variant`(`variant_kind: revision`)로 둘 다 유지해 닫는다. `merge-trial`의 `not_covered`도 읽어서 같은 작품이면 이것으로, 다른 작품이면 `distinct_work`로 닫는다. 지우지 않는 판정이므로 묻지 않는다.
+
+### 기능 보강 (도구가 막을 때)
+
+정당한 판정을 도구가 막으면 일회성 스크립트로 우회하지 않고 해당 모듈(`review_batch.py`·`review_evidence.py`·`quarantine_review.py`)을 고친다. 반영 전 코드에서 실패하는 회귀를 `public_tests/`에 더하고, 관련 테스트와 전체 `pytest public_tests`를 통과시킨 뒤 이 문서와 TODO를 같은 커밋에서 고친다. Doctor·identity·SHA·대표/판본·사람 판정 보호를 약하게 만드는 변경은 하지 않는다. 그런 변경이 필요해 보이면 그 쌍을 `tool_missing`으로 열어 두고 보고한다.
+
 ## 기준 수치
 
 | 수치 | 값 | 쓰는 곳 | 뜻 |
@@ -73,7 +116,7 @@ PYTHONPATH=backend .venv/bin/python $E packet   --items $D/items.json --coverage
 | `low_overlap` | 겹침이 거의 없다. 발췌로 다른 작품인지 확인하고 `decide distinct_work` |
 | `partial_overlap` | 양쪽에 덩어리가 있지만 절반도 겹치지 않는다. 모음집·두 작품 묶음인지 읽는다. 합본하지 않는다 |
 | `format_differs` | 확장자가 다른 같은 책은 모두 남긴다(2026-12-01 결정). 처분하지 않는다 |
-| `epub` | EPUB끼리는 합본이 안 된다. 읽고 판정하거나 열어 둔다 |
+| `epub` | EPUB끼리는 합본이 안 된다. 읽고 판정하거나 `tool_missing`으로 열어 둔다 |
 | `read_needed` | 한쪽에만 덩어리가 있거나 교정이 포함 기준을 넘는다. 원문을 읽는다 |
 | `read_error`·`stale` | 읽기 실패 또는 gather 뒤 파일이 바뀜. `stale`은 다시 gather |
 
@@ -99,7 +142,7 @@ PYTHONPATH=backend .venv/bin/python $B plan --batch $PWD/$D/review_batch.json --
 
 #### 이전의 둘 다 유지 판정 (`supersedes`)
 
-버릴 파일과 남길 파일(또는 두 판본) 사이에 활성 `same_work_distinct_variant`·`distinct_work` 판정이 있으면 `plan`이 그 decision ID를 보이며 거부한다. 뒤집으려면 결정 JSON의 그 항목에 `"supersedes": [<decision_id>, ...]`를 적는다. 계획의 `purge[].supersedes`에 나오므로 승인이 그것까지 덮는다. 뒤집는 판정의 메모(`decisions.note`)와 근거를 읽고, 사용자에게 뒤집는 쌍을 따로 묻는다(다른 버림과 한 승인에 묻어 두지 않는다). 사람의 판정은 뒤집지 못한다: 패치 이후 사람 판정, 그리고 언제든 복원 흐름에서 사람이 남긴 판정(`evidence.actor = local_user`). 뒤집힌 판정은 활성으로 남아 버린(비활성) 파일을 가리킨다.
+버릴 파일과 남길 파일(또는 두 판본) 사이에 활성 `same_work_distinct_variant`·`distinct_work` 판정이 있으면 `plan`이 그 decision ID를 보이며 거부한다. 뒤집으려면 결정 JSON의 그 항목에 `"supersedes": [<decision_id>, ...]`를 적는다. 계획의 `purge[].supersedes`에 나오므로 승인이 그것까지 덮는다. 뒤집는 판정의 메모(`decisions.note`)와 근거를 읽고, 뒤집는 버림은 배치 C로 따로 계획해 보고에서 따로 보인다(다른 버림과 한 계획에 묻어 두지 않는다). 사람의 판정은 뒤집지 못한다: 패치 이후 사람 판정, 그리고 언제든 복원 흐름에서 사람이 남긴 판정(`evidence.actor = local_user`). 뒤집힌 판정은 활성으로 남아 버린(비활성) 파일을 가리킨다.
 
 #### 대표 인계 (보호·대표 파일 버림)
 
@@ -129,7 +172,7 @@ PYTHONPATH=backend .venv/bin/python $B apply --plan $PWD/$D/review_plan.json --c
 PYTHONPATH=backend .venv/bin/python $E merge-trial --items $D/items.json --triage $D/triage.json --output $D/merge_trial.json
 ```
 
-`merge-trial`은 쌍마다 양방향으로 `merge-suggest`를 돌려, 합본이 두 원본을 모두 포함하는지(누락 0, 교정 15% 이하) 본다. 분류는 `mergeable`(진행), `mergeable_guarded`(보호·대표 원본이 있어 합본으로 정리 불가: 작은 쪽이 다른 쪽에 포함되면 대표 인계 `discard`, 아니면 열어 둠), `not_covered`(다른 판본·개작: 열어 둠), `error`(디코딩 실패 등)다. `best_base`는 넣는 양이 적은 기준본이다.
+`merge-trial`은 쌍마다 양방향으로 `merge-suggest`를 돌려, 합본이 두 원본을 모두 포함하는지(누락 0, 교정 15% 이하) 본다. 분류는 `mergeable`(진행), `mergeable_guarded`(보호·대표 원본이 있어 합본으로 정리 불가: 작은 쪽이 다른 쪽에 포함되면 대표 인계 `discard`, 아니면 열어 둠), `not_covered`(다른 판본·개작: 읽고 `decide`로 닫음, 위 "열어 두는 쌍"), `error`(디코딩 실패 등)다. `best_base`는 넣는 양이 적은 기준본이다.
 
 `mergeable` 쌍마다:
 
