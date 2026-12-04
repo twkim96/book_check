@@ -101,7 +101,7 @@ PYTHONPATH=backend .venv/bin/python $E triage   --items $D/items.json --coverage
 PYTHONPATH=backend .venv/bin/python $E packet   --items $D/items.json --coverage $D/coverage.json --triage $D/triage.json --output $D/packet.txt
 ```
 
-- `gather`: AI 평가가 없는 열린 관계와 양쪽 파일 상태·raw SHA. 이 SHA가 AI가 읽은 바이트다.
+- `gather`: AI 평가가 없는 열린 관계와 양쪽 파일 상태·raw SHA. 이 SHA가 AI가 읽은 바이트다. 예전 AI 평가(`preserve`·`ai_followup`)가 있는데 아직 열린 관계는 빠지므로, 열린 관계를 모두 닫으려면 `--include-assessed`로 한 번 더 모은다(2026-12-04 운영에서 22건이 이렇게 남아 있었다).
 - `coverage`: 양방향 문장 포함률, 한쪽에만 있는 구간의 수·덩어리(`blocks`·`block_chars`)·흩어진 차이(`scattered_chars`)·가장 긴 구간 발췌. strict 디코딩이 안 되는 TXT는 `lossy_decode`와 깨진 글자 위치(`damage`, 파일을 10등분한 분포)를 낸다. 파일을 모두 읽으므로 수백 쌍이면 수 분 걸린다.
 - `triage`: 쌍마다 분류 하나를 붙인다. 파일을 읽지 않는다.
 - `packet`: 사람이 읽듯 훑는 한 덩어리 텍스트. `--class discard_candidate`처럼 분류를 골라 줄일 수 있다.
