@@ -36,7 +36,7 @@
 - 판본 유지 기준과 경계 사례: [AI 판정 지침](../operations/ai-review.md#경계-사례-2026-12-01-네온-리뷰-보완)에 명시했다.
 - 보류 후속: 실행되지 않은 판정은 다음 sweep이 `approved_pending`으로 다시 읽지 않고 다음 batch에 넘기고, `merge_needed`·`foreign_insert`·`human_needed`는 `pending_followup`으로 남는다.
 - 합본 원본의 버려도 되는 구간: 합류 검토의 `disposable_spans`로 지정한다(5장).
-- 남은 것: 합본 안의 단권이 managed 판본·대표·보호면 `one_copy_ok`가 `discard_managed_member`로 막힌다(분권 경로에서 먼저 정리해야 함). `foreign_insert`의 혼입 구간이 관계의 다른 파일에 이미 있으면 합본 manifest의 `removals`로 잘라 낸다(5장). 서재 어디에도 없는 혼입 글을 따로 입고하는 분리 명령은 없다(보류 목록에 남음). 판정 근거가 없는 계보 이동 격리는 `lineage_needs_verdict`로 막혀 AI 판정이 필요하다. 작품 관리(`work_management`)의 사람 보호는 sweep 차단 조건으로 따로 다루지 않는다.
+- 남은 것: 합본 안의 단권이 managed 판본·대표·보호면 `one_copy_ok`가 `discard_managed_member`로 막힌다(분권 경로에서 먼저 정리해야 함). `foreign_insert`의 혼입 구간이 관계의 다른 파일에 이미 있으면 합본 manifest의 `removals`로 잘라 낸다(5장). 서재 어디에도 없는 혼입 글은 2단계 배치의 `extract`가 원문 그대로 새 파일로 처리함에 써서 다음 실행이 입고한다. 판정 근거가 없는 계보 이동 격리는 `lineage_needs_verdict`로 막혀 AI 판정이 필요하다. 작품 관리(`work_management`)의 사람 보호는 sweep 차단 조건으로 따로 다루지 않는다.
 
 ## 1. 버전 정립
 

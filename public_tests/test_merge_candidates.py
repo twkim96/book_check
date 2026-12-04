@@ -584,3 +584,16 @@ def test_a_removal_the_holder_does_not_hold_is_refused(tmp_path):
     with pytest.raises(QuarantineReviewError, match="does not hold"):
         merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", _removal_manifest(
             fx, "base", len(a), len(a + foreign), "holder")), fx["private"])
+
+
+@pytest.mark.parametrize("stem, name", [
+    ("작품 1-9", "작품 1-9 [복구합본].txt"),
+    ("작품 1-9 [복구합본]", "작품 1-9 [복구합본 2].txt"),
+    ("작품 1-9 [복구합본 2]", "작품 1-9 [복구합본 3].txt"),
+])
+def test_a_merge_of_a_merged_copy_numbers_its_name_instead_of_repeating_the_suffix(tmp_path, stem, name):
+    a, b, c, e = (_scene(n, 300) for n in ("공통", "추가", "기준", "끝"))
+    fx = _house(tmp_path, {"base": (stem + ".txt", a + c + e), "donor": ("작품 다른본.txt", a + b + e)})
+    report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", _manifest(
+        fx, "base", [(len(a), "donor", [[len(a), len(a + b)]])])), fx["private"])
+    assert os.path.basename(report["destination"]) == name

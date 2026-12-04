@@ -730,10 +730,21 @@ def _write_new(path, data: bytes):
         os.fsync(stream.fileno())
 
 
+MERGED_SUFFIX = re.compile(r"^(?P<stem>.*) \[복구합본(?: (?P<number>\d+))?\]$")
+
+
+def _merged_name(stem):
+    """``<stem> [복구합본].txt``; a base that is already a merge gets the next number."""
+    found = MERGED_SUFFIX.match(stem)
+    if found:
+        return f"{found['stem']} [복구합본 {int(found['number'] or 1) + 1}].txt"
+    return f"{stem} [복구합본].txt"
+
+
 def _destination(base_row, house_dir=None):
     """Beside a house base; for a held base, where intake would place it."""
     base_path = Path(base_row["canonical_path"])
-    name = base_path.stem + " [복구합본].txt"
+    name = _merged_name(base_path.stem)
     if base_row["source"] == "house" and base_row["active"]:
         return base_path.with_name(name)
     if house_dir is None:

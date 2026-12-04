@@ -14,6 +14,11 @@ it performs exactly what a person would do by hand:
   re-checks that the deleted bytes and the kept house copy are the approved
   SHAs);
 * ``accept``: move a temp/queue file into ``txt_temp/review_actions/house/``;
+* ``extract``: copy whole lines of one relation file (text of another work
+  that is in no other library file) into a new UTF-8 file in
+  ``txt_temp/review_actions/house/``, which the next Folderling run takes in
+  as a new house file; the source file is not changed (dispose of it in a
+  later batch, once the extract is in the house);
 * ``merge``: adopt a verified source-span merge of the relation's two TXT
   files (``quarantine_review.py merge-build`` and a join review): the AI's
   ``merge_needed`` opinion is recorded and the merge adopted through the
@@ -49,7 +54,8 @@ from state_schema import FINAL_VERDICTS
 BATCH_KIND = "open_review_batch"
 PLAN_KIND = "open_review_plan"
 TOOL_VERSION = "review-batch-2"
-STEP_ACTIONS = ("decide", "discard", "accept", "merge")
+STEP_ACTIONS = ("decide", "discard", "accept", "merge", "extract")
+EXTRACT_MIN_CHARS = 500
 DISCARD_QUARANTINE_SUBDIR = "user_discard_quarantine"
 DISCARD_REASON_PREFIX = "user_approval:review_batch:"
 VARIANT_KINDS = ("base", "revision", "adult", "translation", "other")
@@ -151,6 +157,70 @@ def _merge_step(conn, label, entry, pair, expected, temp_dir, house_dir):
     }
 
 
+def _extract_step(conn, label, entry, pair, expected, temp_dir):
+    """A new file of whole lines of one relation file (see ``extract``)."""
+    import merge_candidates
+    from quarantine_review import QuarantineReviewError
+
+    # A batch entry names file_id/start/end/name; a plan step (re-planned at
+    # apply) carries them as extract_* (a step's file_id means a moved file).
+    file_id = entry.get("file_id", entry.get("extract_file_id"))
+    start, end = entry.get("start"), entry.get("end")
+    if start is None and end is None and isinstance(entry.get("extract_range"), list):
+        start, end = entry["extract_range"]
+    name = entry.get("name") or (Path(entry["extract_destination"]).name if entry.get("extract_destination") else None)
+    if file_id not in pair:
+        raise ReviewBatchError(f"{label}: file_id must be one of the review files")
+    if type(start) is not int or type(end) is not int or not 0 <= start < end:
+        raise ReviewBatchError(f"{label}: an extract names [start, end) character offsets")
+    if not isinstance(name, str) or Path(name).name != name or not name.lower().endswith(".txt") \
+            or name.startswith(".") or not name[:-4].strip():
+        raise ReviewBatchError(f"{label}: an extract names a plain .txt file name")
+    try:
+        row, text, encoding, _held = merge_candidates._source(conn, file_id, expected[file_id])
+    except (QuarantineReviewError, OSError) as exc:
+        raise ReviewBatchError(f"{label}: {exc}") from exc
+    if end > len(text) or not (merge_candidates._at_line_start(text, start)
+                               and merge_candidates._at_line_start(text, end)):
+        raise ReviewBatchError(f"{label}: an extract is whole lines of the file")
+    piece = text[start:end].lstrip(merge_candidates.BOM) if start == 0 else text[start:end]
+    if len(merge_candidates._normalized(piece)) < EXTRACT_MIN_CHARS:
+        raise ReviewBatchError(f"{label}: an extract is at least {EXTRACT_MIN_CHARS} normalized chars")
+    data = piece.encode("utf-8")
+    destination = review_actions.action_directories(temp_dir)["house"] / name
+    if destination.exists() or destination.is_symlink():
+        raise ReviewBatchError(f"{label}: {destination} is already taken")
+    lines = [line for line in piece.splitlines() if line.strip()]
+    return {
+        "extract_file_id": file_id, "extract_path": row["canonical_path"], "extract_range": [start, end], "extract_encoding": encoding,
+        "extract_sha256": hashlib.sha256(data).hexdigest(), "extract_bytes": len(data),
+        "extract_chars": len(piece), "extract_replacement_chars": piece.count(merge_candidates.REPLACEMENT),
+        "extract_head": [line.strip()[:80] for line in lines[:3]],
+        "extract_tail": [line.strip()[:80] for line in lines[-2:]],
+        "extract_destination": str(destination),
+    }
+
+
+def _write_extract(step):
+    """Write an approved extract, if the source still yields exactly it."""
+    import merge_candidates
+
+    text, _encoding = merge_candidates._read_exact(
+        step["extract_path"], step["extract_encoding"], step["raw_sha256"][step["extract_file_id"]],
+        step["extract_file_id"])
+    start, end = step["extract_range"]
+    piece = text[start:end].lstrip(merge_candidates.BOM) if start == 0 else text[start:end]
+    data = piece.encode("utf-8")
+    if hashlib.sha256(data).hexdigest() != step["extract_sha256"]:
+        raise ReviewBatchError(f"review {step['review_id']}: the extract differs from the approved one")
+    destination = Path(step["extract_destination"])
+    ensure_directory_nofollow(destination.parent)
+    merge_candidates._write_new(destination, data)
+    if inspect_regular_file(destination).sha256 != step["extract_sha256"]:
+        raise ReviewBatchError(f"review {step['review_id']}: the written extract differs")
+    return {"review_id": step["review_id"], "destination": str(destination), "sha256": step["extract_sha256"]}
+
+
 def _check_step(conn, temp_dir, entry, house_dir=None):
     review_id = entry.get("review_id")
     action = entry.get("action")
@@ -199,6 +269,9 @@ def _check_step(conn, temp_dir, entry, house_dir=None):
             step["supersedes"] = other
     if action == "merge":
         step.update(_merge_step(conn, label, entry, pair, expected, temp_dir, house_dir))
+        return step
+    if action == "extract":
+        step.update(_extract_step(conn, label, entry, pair, expected, temp_dir))
         return step
     if action == "decide":
         verdict = entry.get("verdict")
@@ -338,6 +411,14 @@ def build_plan(conn, temp_dir, batch, *, house_dir=None):
         file_id for step in steps for file_id in step.get("merge_quarantine", ())}
     if held & (disposed | set(moved)):
         raise ReviewBatchError("a file that holds a merge's removed text is disposed or moved; split the batch")
+    # An extract copies text out of a file that no other step of this batch
+    # touches (dispose of the source in a later batch, once the copy is in).
+    extracted = {step["extract_file_id"] for step in steps if step["action"] == "extract"}
+    touched = set(moved) | decided_files | set(restores) | set(merged) | held | {
+        step["keep_file_id"] for step in steps if step["action"] == "discard"}
+    if extracted & touched:
+        raise ReviewBatchError("a file an extract copies from is changed by another step; split the batch")
+    targets += [step["extract_destination"] for step in steps if step["action"] == "extract"]
     destinations = targets + [target["destination"] for target in restores.values()] + [
         step["merge_destination"] for step in steps if step["action"] == "merge"
     ]
@@ -453,6 +534,7 @@ def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sh
         purged = _purge_discards(state_db, house_dir, temp_dir, discards, quarantined)
         adopted = [_adopt_merge(state_db, house_dir, temp_dir, index_path, step)
                    for step in merges]
+        extracted = [_write_extract(step) for step in current["entries"] if step["action"] == "extract"]
         moved = []
         for step in current["entries"]:
             if step["action"] != "accept":
@@ -475,8 +557,9 @@ def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sh
         "released_bytes": sum(item["size"] for item in purged),
         "merged": adopted,
         "moved": moved,
-        "next": "Run Folderling once to take in the accepted and restored files."
-        if moved or restored else None,
+        "extracted": extracted,
+        "next": "Run Folderling once to take in the accepted, restored and extracted files."
+        if moved or restored or extracted else None,
     }
 
 

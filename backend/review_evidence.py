@@ -590,6 +590,14 @@ def draft_batch(items_doc, decisions_doc):
             if not decision.get("build") or not decision.get("join_review"):
                 raise ValueError(f"review {rid}: merge names its build report and join review")
             entry["build"], entry["join_review"] = decision["build"], decision["join_review"]
+        elif action == "extract":
+            side = decision.get("extract")
+            if side not in ("left", "right"):
+                raise ValueError(f"review {rid}: extract names a side, left or right")
+            if any(decision.get(key) is None for key in ("start", "end", "name")):
+                raise ValueError(f"review {rid}: extract names start, end and name")
+            entry.update(file_id=items[rid][side]["file_id"], start=decision["start"], end=decision["end"],
+                         name=decision["name"])
         else:
             raise ValueError(f"review {rid}: unknown action {action!r}")
         if action in ("discard", "merge") and decision.get("supersedes"):

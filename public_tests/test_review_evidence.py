@@ -107,7 +107,13 @@ def test_draft_batch_maps_sides_to_file_ids_and_refuses_unclear_decisions():
         {"review_id": 1, "action": "discard", "discard": "right", "reason": "교정 차이뿐"}]})
     assert batch == {"kind": "open_review_batch", "entries": [
         {"review_id": 1, "action": "discard", "reason": "교정 차이뿐", "file_id": "id-b.txt"}]}
-    for bad in ({"review_id": 1, "action": "discard", "discard": "b", "reason": "x"},
+    batch = review_evidence.draft_batch(items, {"decisions": [
+        {"review_id": 1, "action": "extract", "extract": "left", "start": 10, "end": 90, "name": "x.txt",
+         "reason": "다른 작품"}]})
+    assert batch["entries"] == [{"review_id": 1, "action": "extract", "reason": "다른 작품", "file_id": "id-a.txt",
+                                 "start": 10, "end": 90, "name": "x.txt"}]
+    for bad in ({"review_id": 1, "action": "extract", "extract": "left", "start": 1, "reason": "x"},
+                {"review_id": 1, "action": "discard", "discard": "b", "reason": "x"},
                 {"review_id": 1, "action": "discard", "discard": "left", "reason": ""},
                 {"review_id": 2, "action": "decide", "verdict": "distinct_work", "reason": "x"},
                 {"review_id": 1, "action": "decide", "reason": "x"}):

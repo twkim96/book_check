@@ -84,7 +84,7 @@ def _plan(db, temp, batch, house_dir=None):
 def test_approved_batch_decides_and_permanently_deletes_the_discard(tmp_path):
     db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
     plan = _plan(db, temp, _batch(db, ids, held_review, house_review))
-    assert plan["counts"] == {"decide": 1, "discard": 1, "accept": 0, "merge": 0}
+    assert plan["counts"] == {"decide": 1, "discard": 1, "accept": 0, "merge": 0, "extract": 0}
     held_path = temp / "가상 작품 1-100.txt"
     # The plan names the permanent deletion and the copy that survives it.
     assert [(item["file_id"], item["keep_file_id"]) for item in plan["purge"]] == [(ids["held"], ids["house"])]
@@ -515,6 +515,79 @@ def test_a_merge_step_cuts_a_foreign_passage_its_holder_keeps_and_leaves_the_hol
         assert decision_store.doctor_issues(conn) == []
     finally:
         conn.close()
+
+
+def _house_pair(tmp_path, texts, encoding="utf-8"):
+    house, temp = tmp_path / "house", tmp_path / "temp"
+    (house / "ㄱ").mkdir(parents=True)
+    temp.mkdir()
+    db = tmp_path / ".state" / "state.sqlite3"
+    conn = decision_store.initialize_state_db(db)
+    ids, paths = {}, {}
+    for key, (name, text) in texts.items():
+        paths[key] = house / "ㄱ" / name
+        paths[key].write_bytes(text.encode(encoding))
+        with decision_store.transaction(conn):
+            row = decision_store.reconcile_file_metadata(conn, paths[key], source="house")
+        _ensure_intake_fingerprint(conn, _file_state(conn, row["file_id"]))
+        ids[key] = row["file_id"]
+    keys = list(texts)
+    review = decision_store.add_review_item(conn, candidate_file_id=ids[keys[0]], reference_file_id=ids[keys[1]],
+                                            classification="ordered_body_review")
+    conn.close()
+    return db, house, temp, ids, paths, review
+
+
+def test_an_extract_copies_another_works_lines_into_the_house_inbox_and_leaves_the_source(tmp_path):
+    import review_actions
+
+    a, e = _scene("본편", 300), _scene("본편 뒤", 300)
+    foreign = "".join(f"{n}: 다른 작품의 게시글 {n * 13 % 101}번째 줄.\r\n" for n in range(200))
+    texts = {"mixed": ("가상 작품 1-9.txt", a + foreign + e), "clean": ("가상 작품 1-9 다른본.txt", a + e)}
+    db, house, temp, ids, paths, review = _house_pair(tmp_path, texts, encoding="cp949")
+    shas = _sha(db, ids["mixed"], ids["clean"])
+    entry = {"review_id": review, "action": "extract", "file_id": ids["mixed"], "start": len(a),
+             "end": len(a + foreign), "name": "다른 작품 게시글 [분리].txt", "raw_sha256": shas,
+             "reason": "서재에 없는 다른 작품의 게시글"}
+    plan = _plan(db, temp, {"kind": "open_review_batch", "entries": [entry]}, house_dir=house)
+    [step] = plan["entries"]
+    assert step["extract_encoding"] == "cp949" and step["extract_chars"] == len(foreign)
+    assert step["extract_head"][0] == "0: 다른 작품의 게시글 0번째 줄."
+    result = review_batch.apply_plan(str(db), str(house), str(temp), plan, confirm_count=plan["action_count"],
+                                     confirm_sha=plan["plan_sha256"], index_path=str(tmp_path / "index.json"))
+    destination = review_actions.action_directories(temp)["house"] / "다른 작품 게시글 [분리].txt"
+    assert result["extracted"] == [{"review_id": review, "destination": str(destination),
+                                    "sha256": step["extract_sha256"]}]
+    assert destination.read_bytes() == foreign.encode("utf-8")
+    assert paths["mixed"].read_bytes() == texts["mixed"][1].encode("cp949")
+    conn = decision_store.connect_state_db(db)
+    try:
+        assert conn.execute("SELECT state FROM review_items WHERE review_id = ?", (review,)).fetchone()[0] == "pending"
+        # The next Folderling run takes the extract in as a new file.
+        [claim] = review_actions.claim_external_action_moves(conn, temp)
+        assert claim["disposition"] == "house" and claim["file_id"] not in ids.values()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"start": 5}, "whole lines"),
+    ({"name": "../x.txt"}, "plain .txt"),
+    ({"end": "short"}, "at least"),
+])
+def test_an_extract_is_whole_lines_of_enough_text_under_a_plain_name(tmp_path, change, message):
+    a, e = _scene("본편", 300), _scene("본편 뒤", 300)
+    foreign = "".join(f"{n}: 다른 작품의 게시글 {n * 13 % 101}번째 줄.\n" for n in range(200))
+    texts = {"mixed": ("가상 작품 1-9.txt", a + foreign + e), "clean": ("가상 작품 1-9 다른본.txt", a + e)}
+    db, house, temp, ids, paths, review = _house_pair(tmp_path, texts)
+    entry = {"review_id": review, "action": "extract", "file_id": ids["mixed"], "start": len(a),
+             "end": len(a + foreign), "name": "분리.txt", "raw_sha256": _sha(db, ids["mixed"], ids["clean"]),
+             "reason": "x"}
+    if change.get("end") == "short":
+        change = {"end": len(a) + len(foreign.splitlines(keepends=True)[0])}
+    entry.update(change)
+    with pytest.raises(review_batch.ReviewBatchError, match=message):
+        _plan(db, temp, {"kind": "open_review_batch", "entries": [entry]}, house_dir=house)
 
 
 def test_a_merge_step_must_use_exactly_the_relation_files(tmp_path):
