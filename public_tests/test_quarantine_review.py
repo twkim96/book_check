@@ -415,3 +415,14 @@ def test_packet_recomputes_recorded_gaps_after_keep_refingerprint(tmp_path):
     without_compute = quarantine_review.packet(state_db, ops["body"])
     assert without_compute["reading"]["gap_excerpts"] == []
     assert "recorded_gaps_skipped" in without_compute["reading"]
+
+
+def test_computed_evidence_skips_a_copy_fingerprinted_with_escaped_broken_bytes(tmp_path):
+    # A fingerprint of a lightly damaged text records ``lossless:<codec>``;
+    # the in-memory recomputation cannot read it and must not stop the queue.
+    damaged, keep = tmp_path / "d.txt", tmp_path / "k.txt"
+    damaged.write_bytes(_body("본문").encode("cp949") + b"\xff\n")
+    keep.write_text(_body("본문"), encoding="utf-8")
+    assert quarantine_review._compute_copy_evidence(
+        {"path": str(damaged), "encoding": "lossless:cp949", "hashed": True},
+        {"path": str(keep), "encoding": "utf-8", "hashed": True}) is None

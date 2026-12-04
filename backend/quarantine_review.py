@@ -533,7 +533,10 @@ def _compute_copy_evidence(discard, keep):
         left = read_normalized_line_sequence(discard["path"], discard.get("encoding") or "utf-8")
         right = read_normalized_line_sequence(keep["path"], keep.get("encoding") or "utf-8")
         computed = assess_copy_pair(left, right)
-    except (NormalizationDeferred, TextAnalysisError, OSError, UnicodeDecodeError, ValueError):
+    except (NormalizationDeferred, TextAnalysisError, OSError, UnicodeDecodeError, ValueError, LookupError):
+        # LookupError: a fingerprint label no codec reads (``lossless:<codec>``
+        # for a text with escaped broken bytes); the item keeps its recorded
+        # evidence instead of stopping the whole queue.
         return None
     # read_normalized_line_sequence pins identity across its own read; tie
     # that read to the identity whose bytes were hashed by the queue check.
