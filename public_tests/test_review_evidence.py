@@ -92,6 +92,23 @@ def test_coverage_counts_one_side_blocks_and_where_a_lossy_file_is_damaged(tmp_p
     assert row["lossy_decode"] == ["right"] and row["damage"]["right"]["replacement_chars"] >= 1
 
 
+def test_a_scene_of_short_lines_is_one_side_text_not_dropped_from_the_evidence(tmp_path):
+    # Pro C3: 200 distinct short lines (each under the sentence floor) were
+    # dropped from the comparison, so 1,890 unique chars showed as 0.
+    shared = "".join(f"공통 문장 {n}번은 양쪽에 모두 있는 본문이다. " for n in range(60))
+    short = "".join(f"\"대답{n}.\" 네. " for n in range(200))
+    left, right = tmp_path / "l.txt", tmp_path / "r.txt"
+    left.write_text(shared + short + shared[:40], encoding="utf-8")
+    right.write_text(shared + "네. " + shared[:40], encoding="utf-8")
+    row = review_evidence.compare_pair(left, right)
+    only = row["left_only"]
+    assert only["blocks"] == 1 and only["block_chars"] >= review_evidence.BLOCK_CHARS
+    assert only["short_chars"] == only["chars"] and row["left_in_right"] < 0.85
+    items = {"items": [{"review_id": 1, "classification": "c", "left": _info("l.txt"), "right": _info("r.txt")}]}
+    row.update({"review_id": 1, "classification": "c", "sha_matches_gather": True})
+    assert review_evidence.triage(items, {"pairs": [row]})["pairs"][0].get("discard") != "left"
+
+
 def test_a_utf16_file_with_a_stray_byte_is_read_as_utf16(tmp_path):
     body = "같은 본문의 첫 문장이 여기에 있다. 두 번째 문장도 그대로 이어진다. " * 30
     path = tmp_path / "u.txt"

@@ -39,14 +39,13 @@ from pathlib import Path
 import decision_store
 from ai_review_tools import _decode
 from mutation_io import (
-    assert_private_directory_fd,
     inspect_epub_spine_text,
-    opened_directory_nofollow,
+    write_private_new,
 )
 from project_paths import STATE_DB
 from review_routing import assessed_review_route
 
-EVIDENCE_VERSION = "review-evidence-v1"
+EVIDENCE_VERSION = "review-evidence-v2"
 _SENTENCE_END = re.compile(r"[.!?。…\"“”'‘’]+")
 MIN_SENTENCE_CHARS = 12
 EXCERPT_CHARS = 90
@@ -160,7 +159,16 @@ def normalized_text(path, lossy=None):
 
 
 def sentences(text):
-    return [part for part in _SENTENCE_END.split(text) if len(part) >= MIN_SENTENCE_CHARS]
+    """Every non-empty part between sentence ends (short ones included).
+
+    Parts under ``MIN_SENTENCE_CHARS`` are too common to prove a match, but
+    they are still text: dropping them hid a scene of short lines (Pro C3).
+    """
+    return [part for part in _SENTENCE_END.split(text) if part]
+
+
+def _is_short(part):
+    return len(part) < MIN_SENTENCE_CHARS
 
 
 def _covered(source, target_set):
@@ -169,11 +177,15 @@ def _covered(source, target_set):
 
 
 def _only_runs(source, target_set, limit):
-    """The longest runs of consecutive sentences missing from the other side."""
+    """The longest runs of consecutive sentences missing from the other side.
+
+    A short part found on the other side proves nothing (``"네"`` is
+    everywhere), so it neither ends a run nor counts as missing.
+    """
     runs, current, start = [], [], 0
     for index, sentence in enumerate(source):
         if sentence in target_set:
-            if current:
+            if current and not _is_short(sentence):
                 runs.append((start, current))
                 current = []
         else:
@@ -189,6 +201,7 @@ def _only_runs(source, target_set, limit):
         "blocks": sum(size >= BLOCK_CHARS for size in sizes),
         "block_chars": sum(size for size in sizes if size >= BLOCK_CHARS),
         "scattered_chars": sum(size for size in sizes if size < BLOCK_CHARS),
+        "short_chars": sum(len(part) for _start, run in runs for part in run if _is_short(part)),
         "longest": [
             {"position": round(start / max(len(source), 1), 2),
              "chars": sum(map(len, run)), "excerpt": "".join(run)[:EXCERPT_CHARS]}
@@ -624,24 +637,11 @@ def _load_json(path):
 
 
 def write_private_text(text, output):
-    path = Path(output)
-    with opened_directory_nofollow(path.parent) as directory:
-        assert_private_directory_fd(directory)
-        fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                     0o600, dir_fd=directory)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(text)
+    write_private_new(text, output)
 
 
 def write_private(payload, output):
-    path = Path(output)
-    with opened_directory_nofollow(path.parent) as directory:
-        assert_private_directory_fd(directory)
-        fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                     0o600, dir_fd=directory)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(payload, stream, ensure_ascii=False, indent=1)
-            stream.write("\n")
+    write_private_new(json.dumps(payload, ensure_ascii=False, indent=1) + "\n", output)
 
 
 def build_parser():

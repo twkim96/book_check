@@ -157,6 +157,51 @@ def _least_damaged(raw):
     return min(decoded, key=lambda item: item[1].count(REPLACEMENT))
 
 
+# A line read with replacement characters is text in another encoding, not
+# a few broken bytes, when this share of it is replaced and another encoding
+# reads it strictly as mostly Hangul (Pro C10).
+RECOVERABLE_REPLACED_SHARE = 0.2
+RECOVERABLE_HANGUL_SHARE = 0.5
+RECOVERABLE_MIN_CHARS = 10
+
+
+def recoverable_damage(path, encoding):
+    """Text a lossy (``+replace``) read lost that another encoding reads.
+
+    ``_least_damaged`` picks one encoding for the whole file; a file that
+    mixes encodings (a CP949 ending in a UTF-8 file) loses the other part to
+    replacement characters before coverage compares anything, so the merge
+    would seem to hold everything. Returns ``{"lines", "chars", "first_line"}``
+    of such lines (``chars`` 0: none).
+    """
+    found = {"lines": 0, "chars": 0, "first_line": None}
+    if not encoding or not encoding.endswith(LOSSY_SUFFIX):
+        return found
+    used = encoding[:-len(LOSSY_SUFFIX)]
+    if used.startswith("utf-16"):
+        return found
+    others = [name for name in ("utf-8", "cp949") if not used.startswith(name)]
+    raw = quarantine_review._read_raw(path, MAX_SOURCE_BYTES)
+    for number, line in enumerate(raw.split(b"\n"), start=1):
+        decoded = line.decode(used, errors="replace")
+        replaced = decoded.count(REPLACEMENT)
+        body = "".join(decoded.split())
+        if not replaced or replaced < len(body) * RECOVERABLE_REPLACED_SHARE:
+            continue
+        for other in others:
+            try:
+                text = "".join(line.decode(other, errors="strict").split())
+            except UnicodeDecodeError:
+                continue
+            hangul = sum("\uac00" <= char <= "\ud7a3" for char in text)
+            if len(text) >= RECOVERABLE_MIN_CHARS and hangul >= len(text) * RECOVERABLE_HANGUL_SHARE:
+                found["lines"] += 1
+                found["chars"] += len(text)
+                found["first_line"] = found["first_line"] or number
+                break
+    return found
+
+
 def _source(conn, file_id, raw_sha256, *, allow_held=False):
     """(row, text, encoding, held_operation_id) for one original.
 
@@ -416,10 +461,18 @@ def _held_lines(manifest, base_text):
     """1-based line numbers of the base that removals cut (text held elsewhere)."""
     lines = set()
     for removal in manifest.get("removals") or ():
-        first = len(base_text[:removal["start"]].splitlines()) + 1
+        first = _line_number(base_text, removal["start"])
         last = len(base_text[:removal["end"]].splitlines())
         lines.update(range(first, last + 1))
     return lines
+
+
+def _line_number(text, offset):
+    """1-based line of a line-start offset (a leading BOM is not a line, Pro C13)."""
+    prefix = text[:offset]
+    if prefix == BOM:
+        prefix = ""
+    return len(prefix.splitlines()) + 1
 
 
 def _holders(manifest):
@@ -798,6 +851,11 @@ def _reprove(conn, proof, disposable, *, file_id, quarantine_path, keep_file_id,
     problem = _coverage_problem(coverage)
     if problem:
         problems.append(f"merge_{problem}")
+    try:
+        if recoverable_damage(quarantine_path, source["encoding"])["chars"]:
+            problems.append("merge_recoverable_damaged_text")
+    except (QuarantineReviewError, OSError):
+        problems.append("merge_proof_unreadable")
     return sorted(set(problems)), coverage, text, keep_text
 
 
@@ -1155,7 +1213,7 @@ def _merged_into(conn, file_id, merged_file_id):
     return held[0] if held else None
 
 
-def build_plan(state_db, build_path, review_path, *, temp_dir, house_dir=None):
+def build_plan(state_db, build_path, review_path, *, temp_dir, house_dir=None, supersedes=()):
     """Read-only adoption list for one verified candidate.
 
     Containment of every original is recomputed here from the current bytes
@@ -1219,14 +1277,27 @@ def build_plan(state_db, build_path, review_path, *, temp_dir, house_dir=None):
                 _source(conn, file_id, sha)       # still an active house file with these bytes
             except QuarantineReviewError:
                 problems.append(f"holder_changed:{file_id}")
+        # The same keep-apart check as a review batch (files or their
+        # variants, a person's at any time in the restore flow): a person's
+        # is never overturned, and another's only by a batch that names it
+        # in ``supersedes`` (Pro C5).
+        supersedes = sorted({int(decision_id) for decision_id in supersedes})
+        between = set()
+        for index, left in enumerate(source_ids):
+            for right in source_ids[index + 1:]:
+                human_ids, other_ids = representative_handover.decisions_between(conn, left, right)
+                if human_ids:
+                    problems.append("human_relation_between_sources")
+                between.update(other_ids)
+        if sorted(between - set(supersedes)):
+            problems.append("decision_between_sources:" + ",".join(map(str, sorted(between - set(supersedes)))))
+        if sorted(set(supersedes) - between):
+            problems.append("supersedes_not_between_sources:" + ",".join(map(str, sorted(set(supersedes) - between))))
         human = set()
         for decision in conn.execute(
             "SELECT decision_id, left_file_id, right_file_id, evidence_json FROM decisions WHERE active = 1"
         ):
-            if quarantine_pipeline.is_human_decision(decision, cutoff):
-                if decision["left_file_id"] in texts and decision["right_file_id"] in texts:
-                    # A person said these are different works or editions.
-                    problems.append("human_relation_between_sources")
+            if representative_handover.is_person_decision(decision, cutoff):
                 for fid in (decision["left_file_id"], decision["right_file_id"]):
                     if fid in rows:
                         human.add(fid)
@@ -1253,6 +1324,9 @@ def build_plan(state_db, build_path, review_path, *, temp_dir, house_dir=None):
         problem = _coverage_problem(coverage[file_id])
         if problem:
             reasons.append(problem)
+        if encodings.get(file_id, "").endswith(LOSSY_SUFFIX) and \
+                recoverable_damage(row["canonical_path"], encodings[file_id])["chars"]:
+            reasons.append("recoverable_damaged_text")
         if file_id in human:
             reasons.append("human_relation")
         if file_id not in held and undisposed_keeps.get(file_id, set()) - held_ops:
@@ -1277,6 +1351,7 @@ def build_plan(state_db, build_path, review_path, *, temp_dir, house_dir=None):
         "candidate_path": str(candidate_path), "destination": str(destination),
         "staging": str(Path(temp_dir).resolve() / STAGING_DIR / f"{report['candidate_sha256'][:16]}.txt"),
         "assessment_ids": sorted(assessment_ids),
+        "supersedes": supersedes,
         "adopted_file_id": adopted["file_id"] if adopted else None,
         "coverage": coverage, "done": done, "quarantine": quarantine, "kept": kept,
         "blocked_reasons": sorted(set(problems)),
@@ -1284,9 +1359,12 @@ def build_plan(state_db, build_path, review_path, *, temp_dir, house_dir=None):
         "replacement_chars": report.get("candidate_replacement_chars", 0),
     }
     plan["action_count"] = (0 if adopted else 1) + len(quarantine)
+    plan["approval_identity"] = approval_identity(plan)
+    # The join review and build report are approved evidence too (Pro C12).
     plan["plan_sha256"] = _canonical({k: plan[k] for k in (
         "manifest_sha256", "candidate_sha256", "destination", "assessment_ids", "adopted_file_id",
-        "done", "quarantine", "kept", "blocked_reasons")})
+        "done", "quarantine", "kept", "blocked_reasons", "build_report_sha256", "review_sha256",
+        "supersedes")})
     plan["apply_available"] = not plan["blocked_reasons"] and plan["action_count"] > 0
     return plan
 
@@ -1342,14 +1420,23 @@ VERDICT_PROBLEMS = ("latest_verdict_not_merge_needed:", "merge_verdict_on_other_
                     "merge_verdict_from_old_policy:")
 
 
-def adoption_identity(plan):
-    """What a merge plan adopts, without the opinions that authorize it.
+def approval_identity(plan):
+    """What a merge plan adopts, without the opinions that authorize it and
+    without its progress.
 
-    A stage-2 review batch approves this identity before it records the
-    merge_needed opinions; the adoption then re-plans and must match it.
+    A stage-2 review batch approves this before it records the merge_needed
+    opinions; the adoption re-plans and must match it, and so must a resumed
+    adoption (``merge-plan`` shows it): the originals it disposes are the
+    ones still to quarantine plus the ones already done (Pro B5, C12).
     """
-    return _canonical({k: plan[k] for k in (
-        "manifest_sha256", "candidate_sha256", "destination", "adopted_file_id", "done", "quarantine", "kept")})
+    return _canonical({
+        "manifest_sha256": plan["manifest_sha256"], "candidate_sha256": plan["candidate_sha256"],
+        "destination": plan["destination"], "build_report_sha256": plan["build_report_sha256"],
+        "review_sha256": plan["review_sha256"],
+        "disposed": sorted({item["file_id"] for item in plan["quarantine"]}
+                           | {item["file_id"] for item in plan["done"]}),
+        "kept": sorted(item["file_id"] for item in plan["kept"]),
+    })
 
 
 def apply(state_db, plan_path, build_path, review_path, *, house_dir, temp_dir, index_path,
@@ -1367,7 +1454,8 @@ def apply(state_db, plan_path, build_path, review_path, *, house_dir, temp_dir, 
     if confirm_count != submitted["action_count"] or confirm_plan_sha256 != submitted["plan_sha256"]:
         raise QuarantineReviewError("confirmation count or plan SHA does not match the plan")
     return adopt(state_db, build_path, review_path, house_dir=house_dir, temp_dir=temp_dir,
-                 index_path=index_path, plan_sha256=confirm_plan_sha256)
+                 index_path=index_path, plan_sha256=confirm_plan_sha256,
+                 supersedes=submitted.get("supersedes") or ())
 
 
 def _settled_doctor_issues(conn):
@@ -1400,7 +1488,7 @@ def _settled_doctor_issues(conn):
     return issues
 
 
-def adopt(state_db, build_path, review_path, *, house_dir, temp_dir, index_path, plan_sha256):
+def adopt(state_db, build_path, review_path, *, house_dir, temp_dir, index_path, plan_sha256, supersedes=()):
     """Adopt the merge whose current plan has ``plan_sha256`` (see ``apply``)."""
     import dedup_mutations
     from library_management import _backup_path, _prepare_current_fingerprint
@@ -1409,7 +1497,8 @@ def adopt(state_db, build_path, review_path, *, house_dir, temp_dir, index_path,
     report = _load(build_path)
     encodings = {fid: info["encoding"] for fid, info in report["sources"].items()}
     with mutation_lock_for_roots(house_dir, temp_dir, "merge-adoption"):
-        plan = build_plan(state_db, build_path, review_path, temp_dir=temp_dir, house_dir=house_dir)
+        plan = build_plan(state_db, build_path, review_path, temp_dir=temp_dir, house_dir=house_dir,
+                          supersedes=supersedes)
         if plan["plan_sha256"] != plan_sha256 or not plan["apply_available"]:
             raise QuarantineReviewError("merge plan changed or is blocked; build a new plan")
         # Before any original moves: purge proves them again from this record.

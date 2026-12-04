@@ -412,11 +412,62 @@ def test_an_interrupted_adoption_resumes_with_the_remaining_quarantines(pair, tm
     resumed = merge_candidates.build_plan(pair["state_db"], report["report_path"], review, temp_dir=pair["temp"])
     assert resumed["apply_available"] and resumed["adopted_file_id"]
     assert len(resumed["done"]) == 1 and len(resumed["quarantine"]) == 1 and resumed["action_count"] == 1
+    # What was approved, without the progress: a resumed adoption is the same approval (Pro B5).
+    assert resumed["approval_identity"] == plan["approval_identity"]
     result = merge_candidates.apply(pair["state_db"], _write(pair["private"] / "plan2.json", resumed),
                                     report["report_path"], review, index_path=tmp_path / "i.json",
                                     confirm_count=1, confirm_plan_sha256=resumed["plan_sha256"], **roots)
     assert result["status"] == "succeeded" and result["rebuilt_from_manifest"]
     assert not pair["base_path"].exists() and not pair["donor_path"].exists()
+
+
+def _keep_apart(fx, *, actor, before_cutoff=False):
+    conn = decision_store.connect_state_db(fx["state_db"])
+    try:
+        review = decision_store.add_review_item(conn, candidate_file_id=fx["donor_id"],
+                                                reference_file_id=fx["base_id"], classification="sweep_candidate")
+        decision = decision_store.apply_decision(conn, review_id=review, candidate_file_id=fx["donor_id"],
+                                                 reference_file_id=fx["base_id"], verdict="same_work_distinct_variant")
+        with decision_store.transaction(conn):
+            conn.execute("UPDATE decisions SET evidence_json = ? WHERE decision_id = ?",
+                         (json.dumps({"actor": actor}), decision))
+            if before_cutoff:
+                conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)",
+                             (quarantine_pipeline.CUTOFF_SETTING, json.dumps({"decision_id": decision})))
+        return decision
+    finally:
+        conn.close()
+
+
+def test_a_standalone_merge_keeps_a_persons_decision_even_from_before_the_cutoff(pair):
+    # Pro C5: the batch refuses this; the standalone path used to adopt it.
+    _keep_apart(pair, actor="local_user", before_cutoff=True)
+    _build, _review, plan = _plan_merge(pair)
+    assert "human_relation_between_sources" in plan["blocked_reasons"] and not plan["apply_available"]
+
+
+def test_a_standalone_merge_overturns_another_decision_only_by_naming_it(pair):
+    decision = _keep_apart(pair, actor="user_approval")
+    build, review, plan = _plan_merge(pair)
+    assert plan["blocked_reasons"] == [f"decision_between_sources:{decision}"]
+    named = merge_candidates.build_plan(pair["state_db"], build, review, temp_dir=pair["temp"],
+                                        supersedes=[decision])
+    assert named["apply_available"] and named["supersedes"] == [decision]
+    assert named["plan_sha256"] != plan["plan_sha256"]
+    wrong = merge_candidates.build_plan(pair["state_db"], build, review, temp_dir=pair["temp"],
+                                        supersedes=[decision, decision + 99])
+    assert wrong["blocked_reasons"] == [f"supersedes_not_between_sources:{decision + 99}"]
+
+
+def test_the_approval_covers_the_join_review_it_was_planned_with(pair):
+    # Pro C12: a join review edited after approval changes the plan SHA.
+    build, review, plan = _plan_merge(pair)
+    edited = json.loads(review.read_text(encoding="utf-8"))
+    edited["reason"] += " (고침)"
+    _write(review, edited)
+    again = merge_candidates.build_plan(pair["state_db"], build, review, temp_dir=pair["temp"])
+    assert again["plan_sha256"] != plan["plan_sha256"]
+    assert again["approval_identity"] != plan["approval_identity"]
 
 
 # ---- revision-level differences (2026-12-04 user decision)
@@ -540,6 +591,33 @@ def test_an_original_with_broken_bytes_merges_and_carries_only_its_unique_damage
     assert result["rebuilt_from_manifest"] and result["doctor_issue_count"] == 0
 
 
+def test_an_original_mixing_encodings_is_kept_while_its_replaced_text_reads_in_another(tmp_path):
+    # Pro C10: a CP949 ending in a UTF-8 file became replacement characters,
+    # so the merge seemed to hold the whole original.
+    a, b, c, e = (_scene(n, 300) for n in ("공통", "추가", "기준", "끝"))
+    ending = "그리고 마지막 장에서 두 사람은 오래된 약속을 지키러 바닷가 마을로 떠났다.\n"
+    fx = _house(tmp_path, {"base": ("작품 1-9.txt", a + c + e),
+                           "donor": ("작품 1-9 다른본.txt", (a + b + e).encode("utf-8") + ending.encode("cp949"))})
+    _verdicts(fx, "base", ["donor"])
+    report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", _manifest(
+        fx, "base", [(len(a), "donor", [[len(a), len(a + b)]])])), fx["private"])
+    donor = fx["ids"]["donor"]
+    assert report["sources"][donor]["encoding"] == "utf-8+replace"
+    damage = merge_candidates.recoverable_damage(fx["paths"]["donor"], "utf-8+replace")
+    assert damage["lines"] == 1 and damage["first_line"] == (a + b + e).count("\n") + 1
+    plan = merge_candidates.build_plan(fx["state_db"], report["report_path"], _review(fx, report), temp_dir=fx["temp"])
+    kept = {item["file_id"]: item["reasons"] for item in plan["kept"]}
+    assert "recoverable_damaged_text" in kept[donor]
+    assert [item["file_id"] for item in plan["quarantine"]] == [fx["ids"]["base"]]
+
+
+def test_a_few_broken_bytes_are_not_text_in_another_encoding(tmp_path):
+    a = _scene("공통", 300)
+    path = tmp_path / "broken.txt"
+    path.write_bytes(_broken(a))
+    assert merge_candidates.recoverable_damage(path, "cp949+replace")["chars"] == 0
+
+
 @pytest.mark.parametrize("bom_side", ["donor", "base"])
 def test_a_block_at_the_start_of_a_file_with_a_byte_order_mark_merges_after_it(tmp_path, bom_side):
     a, b, e = (_scene(n, 300) for n in ("공통", "앞장", "끝"))
@@ -574,6 +652,19 @@ def test_a_foreign_passage_held_by_another_file_is_cut_and_only_the_base_is_quar
     plan = merge_candidates.build_plan(fx["state_db"], report["report_path"], _review(fx, report), temp_dir=fx["temp"])
     assert not plan["blocked_reasons"]
     assert [item["file_id"] for item in plan["quarantine"]] == [fx["ids"]["base"]]
+
+
+def test_a_removal_of_the_first_line_after_a_byte_order_mark_is_counted_from_line_one(tmp_path):
+    # Pro C13: the BOM was counted as a line, so the cut first line was "missing".
+    first = "".join(f"다른 작품 서두의 {n}번째 구절이 쉼 없이 이어지는 긴 첫 줄, " for n in range(30)) + "\n"
+    foreign, e = first + _distinct_scene("다른 작품", 300), _scene("본편", 300)
+    utf16 = lambda text: b"\xff\xfe" + text.encode("utf-16-le")
+    fx = _house(tmp_path, {"base": ("작품 1-9.txt", utf16(foreign + e)),
+                           "holder": ("다른 작품 1-5.txt", _scene("앞", 50) + foreign + _scene("뒤", 50))})
+    report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", _removal_manifest(
+        fx, "base", 1, 1 + len(foreign), "holder")), fx["private"])
+    base = report["coverage"][fx["ids"]["base"]]
+    assert base["covered"] is True and base["missing_chars"] == 0
 
 
 def test_a_removal_the_holder_does_not_hold_is_refused(tmp_path):

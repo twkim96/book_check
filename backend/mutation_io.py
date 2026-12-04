@@ -430,6 +430,21 @@ def assert_private_directory_fd(directory_fd: int, *, mode: int = 0o700) -> None
         )
 
 
+def write_private_new(text: str, output) -> None:
+    """Write a new 0600 file in a private (0700, own) directory: never an
+    existing file or a symlink target (O_EXCL | O_NOFOLLOW, pinned parent).
+
+    The one writer for review evidence, plans and results (Pro C11).
+    """
+    path = Path(output)
+    with opened_directory_nofollow(path.parent) as directory:
+        assert_private_directory_fd(directory)
+        fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                     0o600, dir_fd=directory)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+
+
 @contextmanager
 def opened_directory_nofollow(path):
     """Yield a pinned directory descriptor after rejecting every symlink component."""

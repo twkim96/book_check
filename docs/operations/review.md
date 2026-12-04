@@ -63,9 +63,9 @@ house 복원은 관계를 distinct/variant로 닫고 원래 빈 경로로 복원
 
 ### 검증한 합본의 서재 반영
 
-이 절차는 `quarantine_review.py merge-build`·`merge-plan`·`merge-apply`로 구현돼 있다([3단계 설계](../design/stage3-sweep.md#5-합본-절차-merge)). 아래는 그 계약이다.
+이 절차는 `quarantine_review.py merge-build`·`merge-plan`·`merge-apply`로 구현돼 있다. 원본 조건·포함 증명의 예외·대표 인계를 묶은 현재 계약은 [3단계 설계 5장의 현재 계약](../design/stage3-sweep.md#5-합본-절차-merge)이고, 아래는 실행 흐름의 요약이다.
 
-합본 후보와 원문 구간 manifest·합류 검토의 SHA를 고정하고, 현재 file ID로 모든 원본의 SHA를 다시 확인한다. 기준본과 다른 사본 쌍마다 가장 최근 판정이 같은 바이트의 `merge_needed`여야 한다. 검토용 후보는 비공개 감사 경로에 그대로 보존하고, root lock과 DB backup 아래 temp의 `.merge_staging/`에 사본을 준비한다. 그 사본과 원본을 한 actual-run manifest에 넣고 기존 `house_ingest`로 기준본 폴더의 빈 목적지(`<이름> [복구합본].txt`)에 입고한다. 그다음 **합본에 원본의 모든 줄이 순서대로 들어 있다고 증명된 원본은 기준본과 다른 사본 모두** 새 합본을 keep으로 `user_quarantine`한다(`trash_bin/merged_originals`, keep 근거는 입고 operation). 포함 증명이 안 된 원본과 보호·대표·managed 판본·패치 이후 사람 관계가 있는 원본은 서재에 남기고 사유를 계획에 적는다. 영구 삭제는 이 절차가 하지 않는다. 중단되면 같은 `merge-plan`이 이미 입고된 합본과 이미 격리된 원본을 알아보고 남은 단계만 계획한다.
+합본 후보와 원문 구간 manifest·합류 검토의 SHA를 고정하고, 현재 file ID로 모든 원본의 SHA를 다시 확인한다. 기준본과 다른 사본 쌍마다 가장 최근 판정이 같은 바이트의 `merge_needed`여야 한다. 검토용 후보는 비공개 감사 경로에 그대로 보존하고, root lock과 DB backup 아래 temp의 `.merge_staging/`에 사본을 준비한다. 그 사본과 원본을 한 actual-run manifest에 넣고 기존 `house_ingest`로 기준본 폴더의 빈 목적지(`<이름> [복구합본].txt`)에 입고한다. 그다음 **포함이 증명된 원본은 기준본과 다른 사본 모두** 새 합본을 keep으로 `user_quarantine`한다(`trash_bin/merged_originals`, keep 근거는 입고 operation). 증명은 순서대로 들어 있는 줄에 교정·반복 줄·버려도 되는 구간·잘라낸 구간의 예외를 적용한 것이다. 보호·대표·판본 멤버 원본은 대표를 합본에 넘길 수 있을 때 격리된다. 포함 증명이 안 된 원본, 대표를 넘길 수 없는 원본, 다른 인코딩으로 읽히는 글을 대체 문자로 잃은 원본, 사람 관계가 있는 원본은 서재에 남기고 사유를 계획에 적는다. 영구 삭제는 이 절차가 하지 않는다. 중단되면 같은 `merge-plan`이 이미 입고된 합본과 이미 격리된 원본을 알아보고 남은 단계만 계획한다.
 
 완료 검증은 실제 house 합본을 현재 원본 file ID의 구간들로 다시 구성해 바이트·SHA와 대조하고, 기준본 보존·후속 본문·회차 경계·중복 삽입, Doctor·미완료 journal과 프로젝트·house·확장 인덱스를 확인한다. 원래의 미리보기 등 본편과 분리하기로 한 외전은 별도 파일로 입고한다. 원본의 해독 불가 바이트를 보존한 경우 이를 정상 텍스트로 교정했다고 보고하지 않는다. 이 명시 승인 실행은 자동 병합·자동 keep 선택 규칙이나 일반 웹 기능을 추가하지 않는다.
 

@@ -139,7 +139,7 @@ def test_batch_refuses_a_file_that_changed_after_the_ai_read_it(tmp_path):
     # Bytes changed on disk after the plan: apply re-plans and refuses.
     held_path = temp / "가상 작품 1-100.txt"
     held_path.write_text("다른 본문", encoding="utf-8")
-    with pytest.raises(review_batch.ReviewBatchError, match="differ"):
+    with pytest.raises(review_batch.ReviewBatchError, match="changed on disk"):
         review_batch.apply_plan(
             db, house, temp, plan,
             confirm_count=plan["action_count"], confirm_sha=plan["plan_sha256"],
@@ -151,6 +151,23 @@ def test_batch_refuses_a_file_that_changed_after_the_ai_read_it(tmp_path):
     decide = batch["entries"][1]
     decide["raw_sha256"][ids["other"]] = "0" * 64
     with pytest.raises(review_batch.ReviewBatchError, match="changed since the AI read it"):
+        _plan(db, temp, {"kind": "open_review_batch", "entries": [decide]})
+
+
+def test_a_decision_is_refused_for_bytes_changed_in_place_with_the_same_size_and_time(tmp_path):
+    # Pro C6: the fingerprint and Doctor see size/mtime/inode only.
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    decide = _batch(db, ids, held_review, house_review)["entries"][1]
+    path = house / "ㄱ" / "가상 작품 외전.txt"
+    before = os.stat(path)
+    with open(path, "r+b") as handle:
+        body = handle.read()
+        handle.seek(0)
+        handle.write(body.replace("other".encode(), "OTHER".encode(), 1))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = os.stat(path)
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (before.st_ino, before.st_size, before.st_mtime_ns)
+    with pytest.raises(review_batch.ReviewBatchError, match="changed on disk"):
         _plan(db, temp, {"kind": "open_review_batch", "entries": [decide]})
 
 
@@ -186,6 +203,32 @@ def test_cli_plan_is_read_only(tmp_path, capsys):
     assert plan["action_count"] == 2
     assert db.read_bytes() == before
     assert (temp / "가상 작품 1-100.txt").exists()
+
+
+def test_cli_plan_output_is_a_new_private_file_and_stdout_only_the_summary(tmp_path, capsys):
+    # Pro C11: a read-only plan overwrote an existing file or a symlink's target.
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    batch_path = tmp_path / "batch.json"
+    batch_path.write_text(json.dumps(_batch(db, ids, held_review, house_review)), encoding="utf-8")
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    os.chmod(private, 0o700)
+    args = ["--db", str(db), "--house", str(house), "--temp", str(temp), "plan", "--batch", str(batch_path)]
+    assert review_batch.main(args + ["--output", str(private / "plan.json")]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert "entries" not in summary and summary["action_count"] == 2 and summary["purge_count"] == 1
+    assert (os.stat(private / "plan.json").st_mode & 0o777) == 0o600
+    assert json.loads((private / "plan.json").read_text(encoding="utf-8"))["entries"]
+
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me", encoding="utf-8")
+    (private / "link.json").symlink_to(victim)
+    public = tmp_path / "public"
+    public.mkdir(mode=0o755)
+    os.chmod(public, 0o755)
+    for output in (private / "plan.json", private / "link.json", public / "plan.json"):
+        assert review_batch.main(args + ["--output", str(output)]) == 2
+    assert victim.read_text(encoding="utf-8") == "keep me" and not (public / "plan.json").exists()
 
 
 def _apply(db, house, temp, batch):
@@ -331,6 +374,81 @@ def test_a_decided_held_file_returns_to_its_origin_in_the_same_approval(tmp_path
         assert decision_store.doctor_issues(conn) == []
     finally:
         conn.close()
+
+
+def test_a_batch_stopped_after_its_decisions_resumes_with_the_same_approval(tmp_path, monkeypatch):
+    # Pro C8: the decision committed, the restore never ran, and the same
+    # plan was then refused as already decided.
+    db, house, temp, ids, held_review, original = _held_in_warning(tmp_path)
+    plan = _plan(db, temp, {"kind": "open_review_batch", "entries": [{
+        "review_id": held_review, "action": "decide", "verdict": "same_work_distinct_variant",
+        "raw_sha256": _sha(db, ids["held"], ids["house"]), "reason": "keep both editions"}]})
+    real = review_batch._managed_run
+
+    def stop(*args, **kwargs):
+        raise RuntimeError("injected stop")
+
+    monkeypatch.setattr(review_batch, "_managed_run", stop)
+    confirm = {"confirm_count": plan["action_count"], "confirm_sha": plan["plan_sha256"]}
+    with pytest.raises(RuntimeError, match="injected"):
+        review_batch.apply_plan(str(db), str(house), str(temp), plan, **confirm)
+    conn = decision_store.connect_state_db_readonly(db)
+    try:
+        progress = review_batch.batch_progress(conn, plan["plan_sha256"])
+        assert progress["done"] == ["decided"] and len(progress["decision_ids"]) == 1
+    finally:
+        conn.close()
+    assert not original.exists()
+
+    monkeypatch.setattr(review_batch, "_managed_run", real)
+    result = review_batch.apply_plan(str(db), str(house), str(temp), plan, **confirm)
+    assert result["status"] == "succeeded" and result["decision_ids"] == progress["decision_ids"]
+    assert [target["file_id"] for target in result["restored"]] == [ids["held"]]
+    assert original.is_file()
+    conn = decision_store.connect_state_db_readonly(db)
+    try:
+        assert review_batch.batch_progress(conn, plan["plan_sha256"]) is None
+        assert decision_store.doctor_issues(conn) == []
+    finally:
+        conn.close()
+    # Finished: the same plan is an old one now.
+    with pytest.raises(review_batch.ReviewBatchError, match="already decided"):
+        review_batch.apply_plan(str(db), str(house), str(temp), plan, **confirm)
+
+
+def test_a_merge_that_needs_review_stops_the_rest_of_the_batch_and_the_cli_fails(tmp_path, monkeypatch):
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    merge = {"review_id": house_review, "action": "merge", "raw_sha256": {}}
+    accept = {"review_id": held_review, "action": "accept", "path": str(tmp_path / "missing.txt"),
+              "destination": str(tmp_path / "never.txt"), "identity": [0, 0, 0, 0],
+              "file_id": ids["held"], "raw_sha256": {ids["held"]: "0" * 64}}
+    plan = {"kind": review_batch.PLAN_KIND, "entries": [merge, accept], "restores": [],
+            "action_count": 2, "plan_sha256": "f" * 64}
+
+    def decisions(conn, *args):
+        progress = {"plan_sha256": plan["plan_sha256"], "plan": plan, "backup": "b", "decision_ids": [],
+                    "done": ["decided"], "restored": [], "quarantined": {}, "purged": [], "merged": [],
+                    "merged_reviews": [], "extracted": [], "extracted_reviews": [], "moved": [],
+                    "moved_reviews": []}
+        review_batch._save_progress(conn, plan["plan_sha256"], progress)
+        return {**progress, "fresh": True}
+
+    monkeypatch.setattr(review_batch, "_record_decisions", decisions)
+    monkeypatch.setattr(review_batch, "_adopt_merge", lambda *args: {
+        "review_id": house_review, "status": "needs_review", "problems": ["doctor"]})
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    code = review_batch.main(["--db", str(db), "--house", str(house), "--temp", str(temp), "apply",
+                              "--plan", str(plan_path), "--confirm-count", "2",
+                              "--confirm-plan-sha256", plan["plan_sha256"]])
+    assert code == 1
+    conn = decision_store.connect_state_db_readonly(db)
+    try:
+        progress = review_batch.batch_progress(conn, plan["plan_sha256"])
+    finally:
+        conn.close()
+    # The accept never ran (its source does not exist); the merge is recorded as done.
+    assert progress["merged_reviews"] == [house_review] and progress["moved_reviews"] == []
 
 
 def test_a_held_file_with_the_same_content_is_discarded_not_decided(tmp_path):
@@ -570,6 +688,70 @@ def test_an_extract_copies_another_works_lines_into_the_house_inbox_and_leaves_t
         conn.close()
 
 
+def _extract_fixture(tmp_path, clean=None):
+    a, e = _scene("본편", 300), _scene("본편 뒤", 300)
+    foreign = "".join(f"{n}: 다른 작품의 게시글 {n * 13 % 101}번째 줄.\n" for n in range(200))
+    texts = {"mixed": ("가상 작품 1-9.txt", a + foreign + e),
+             "clean": ("가상 작품 1-9 다른본.txt", a + e if clean is None else clean(foreign))}
+    db, house, temp, ids, paths, review = _house_pair(tmp_path, texts)
+    entry = {"review_id": review, "action": "extract", "file_id": ids["mixed"], "start": len(a),
+             "end": len(a + foreign), "name": "분리.txt", "raw_sha256": _sha(db, ids["mixed"], ids["clean"]),
+             "reason": "서재에 없는 다른 작품의 게시글"}
+    return db, house, temp, {"kind": "open_review_batch", "entries": [entry]}
+
+
+def _apply_extract(db, house, temp, plan, tmp_path):
+    return review_batch.apply_plan(str(db), str(house), str(temp), plan, confirm_count=plan["action_count"],
+                                   confirm_sha=plan["plan_sha256"], index_path=str(tmp_path / "index.json"))
+
+
+def test_the_next_claim_takes_an_extract_in_only_with_the_approved_bytes(tmp_path):
+    # Pro C7: an extract changed after the batch was taken in as a new input.
+    import review_actions
+
+    db, house, temp, batch = _extract_fixture(tmp_path)
+    plan = _plan(db, temp, batch, house_dir=house)
+    _apply_extract(db, house, temp, plan, tmp_path)
+    destination = review_actions.action_directories(temp)["house"] / "분리.txt"
+    destination.write_bytes(destination.read_bytes() + "덧붙임\n".encode("utf-8"))
+    conn = decision_store.connect_state_db(db)
+    try:
+        with pytest.raises(RuntimeError, match="changed after the approved batch"):
+            review_actions.claim_external_action_moves(conn, temp)
+    finally:
+        conn.close()
+
+
+def test_an_interrupted_extract_write_leaves_nothing_in_the_inbox(tmp_path, monkeypatch):
+    import merge_candidates
+    import review_actions
+
+    db, house, temp, batch = _extract_fixture(tmp_path)
+    plan = _plan(db, temp, batch, house_dir=house)
+    real = merge_candidates._write_new
+
+    def half(path, data):
+        real(path, data[:len(data) // 2])
+        raise OSError("disk full")
+
+    monkeypatch.setattr(merge_candidates, "_write_new", half)
+    with pytest.raises(OSError, match="disk full"):
+        _apply_extract(db, house, temp, plan, tmp_path)
+    assert list(review_actions.action_directories(temp)["house"].iterdir()) == []
+    monkeypatch.setattr(merge_candidates, "_write_new", real)
+    conn = decision_store.connect_state_db(db)
+    try:
+        assert review_actions.claim_external_action_moves(conn, temp) == []
+    finally:
+        conn.close()
+
+
+def test_an_extract_the_library_already_holds_is_refused_at_plan_time(tmp_path):
+    db, house, temp, batch = _extract_fixture(tmp_path, clean=lambda foreign: foreign)
+    with pytest.raises(review_batch.ReviewBatchError, match="already holds exactly this extract"):
+        _plan(db, temp, batch, house_dir=house)
+
+
 @pytest.mark.parametrize("change, message", [
     ({"start": 5}, "whole lines"),
     ({"name": "../x.txt"}, "plain .txt"),
@@ -737,6 +919,17 @@ def test_a_representative_hands_its_role_to_the_unassigned_copy_it_is_discarded_
     assert (kept["rep"], kept["protected"], kept["assignment_state"]) == (variants[ids["other"]], 1, "managed")
     assert _state(db, ids["other"])["active"] == 0
     assert not (house / "ㄱ" / "가상 작품 외전.txt").exists()
+
+
+def test_a_file_taking_over_a_representative_is_not_also_decided_on(tmp_path):
+    # Pro C9: the decision changed the kept file before the handover read it.
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    _manage(db, [ids["other"]])
+    batch = _discard_other(db, ids, house_review, "other", "house")
+    batch["entries"].append({"review_id": held_review, "action": "decide", "verdict": "distinct_work",
+                             "raw_sha256": _sha(db, ids["held"], ids["house"]), "reason": "다른 작품"})
+    with pytest.raises(review_batch.ReviewBatchError, match="takes over a representative is also decided"):
+        _plan(db, temp, batch)
 
 
 def test_a_sole_representative_goes_for_another_variant_of_the_same_work(tmp_path):

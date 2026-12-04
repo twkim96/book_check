@@ -7,7 +7,7 @@
 AI용 도구는 웹 API가 아니라 `backend/` 의 CLI로 둔다(2026-12-04 결정).
 
 - 서버(PM2)는 재시작해야 새 코드를 쓰고, 재시작은 사용자 승인이 필요하다. CLI는 커밋된 코드를 바로 쓴다.
-- 출력에 책 제목·경로·본문 발췌가 들어간다. CLI는 그것을 비공개 파일(0700 디렉터리의 0600 파일)로만 쓰고 표준 출력에는 수량만 낸다. HTTP 응답·서버 로그로 내보내지 않는다.
+- 출력에 책 제목·경로·본문 발췌가 들어간다. CLI는 `--output`을 비공개 디렉터리(본인 소유 0700)의 새 0600 파일로만 쓴다(이미 있는 파일·symlink는 거부, `mutation_io.write_private_new`). `$B plan`·`$B apply`의 표준 출력은 수량·확인값 요약뿐이고 전체 내용은 `--output` 파일에 있다. `$E`는 `--output`이 필수이고, `$Q`는 `--output`을 빼면 표준 출력에 전체를 낸다(작업 폴더 파일로 쓰는 것이 원칙). HTTP 응답·서버 로그로 내보내지 않는다.
 - 실행 단계는 이미 CLI의 확인값(`--confirm-count`·`--confirm-plan-sha256`)으로 승인을 묶는다. 같은 모양으로 이어진다.
 - 서버가 꺼져 있어도 된다. 다만 운영 DB를 바꾸는 명령 전에는 서버 작업이 없는지 확인한다(아래 공통 규칙).
 
@@ -15,7 +15,7 @@ AI용 도구는 웹 API가 아니라 `backend/` 의 CLI로 둔다(2026-12-04 결
 
 ## 공통 규칙
 
-- **작업 폴더.** 실행마다 `.local_docs/review/<이름-날짜>/`를 `mkdir -m 700`으로 새로 만든다. 모든 출력은 새 파일로만 쓰이고 덮어쓰지 않는다(같은 이름이면 실패한다). `.local_docs/`는 Git에 넣지 않는다.
+- **작업 폴더.** 실행마다 `.local_docs/review/<이름-날짜>/`를 `mkdir -m 700`으로 새로 만든다. `--output`은 새 파일로만 쓰이고 덮어쓰지 않는다(같은 이름·symlink·0700이 아닌 폴더면 실패한다). `.local_docs/`는 Git에 넣지 않는다.
 - **쓰기 범위.** `$E`의 모든 명령과 `$Q merge-suggest`·`merge-build`·`merge-plan`, `$B plan`은 운영 DB를 읽기만 한다. `$Q sweep-hold`·`assess`는 DB만 쓴다. `$B apply`·`$Q merge-apply`·`$Q apply`는 파일과 DB를 관리형 경로(root lock·backup·manifest·journal)로 바꾼다.
 - **바꾸기 전 확인.** 쓰는 명령 전에 `curl -s 127.0.0.1:9012/api/jobs`의 `data[]`에 `running`·`queued`·`pending`·`starting` 작업이 없어야 한다. Doctor는 명령이 스스로 확인한다.
 - **승인.** 계획(`plan`)까지는 AI가 진행한다. 수량·목록·영구 삭제 용량·계획 SHA를 사용자에게 보이고, 한 번의 배치 승인을 받은 뒤에만 `apply`한다. 항목별 승인을 요구하지 않는다. AI 혼자 처분을 실행하지 않는다.
@@ -34,22 +34,27 @@ push·서버 재시작·사람 판정 뒤집기·`.local_docs/` 밖으로 도서
 
 ### 순서
 
-0. **시작 점검.** `git status`(기존 수정 보존), [TODO](../TODO.md)의 2·3단계 항목, `/api/jobs` 유휴, 가장 최근 `.local_docs/review/stage2-*/`의 `holds.json`(아래). 입력이 그대로면 이전 산출물을 다시 쓴다. 열린 관계 수가 달라졌으면 새 작업 폴더에서 1부터 한다.
+0. **시작 점검.** `git status`(기존 수정 보존), [TODO](../TODO.md)의 2·3단계 항목, `/api/jobs` 유휴, 가장 최근 `.local_docs/review/stage2-*/`의 `holds.json`(아래). 이전 산출물은 새 `gather`가 같은 관계를 같은 두 raw SHA로 내고, 그 쌍의 `holds.json` 항목의 `raw_sha256`·`evidence_version`(`review_evidence.EVIDENCE_VERSION`)이 지금과 같을 때만 그 쌍에 다시 쓴다. 관계 수가 같아도 SHA·보호 상태·판정이 바뀌었을 수 있으므로 수만 보고 재사용하지 않는다. 어긋난 쌍은 새 작업 폴더에서 1부터 한다.
 1. **근거.** `gather` → `coverage` → `triage` → `packet`(아래 "1. 근거 모으기"). TXT 합본 후보가 있으면 `merge-trial`도 백그라운드로 돌려 둔다(수십 분 걸린다).
-2. **판정.** 분류를 이 순서로 읽는다: `discard_candidate` → `guarded` → `read_needed`·`keep_would_be_lossy` → `low_overlap`·`partial_overlap` → `keep_not_in_house` → `merge_candidate`(`merge-trial` 결과로) → `epub` → `read_error`. 쌍마다 결과 하나를 낸다: `discard`·`decide`·`merge`·`accept`, 또는 열어 둠. 판정 기준은 [AI 직접 검토 운영](ai-review.md#판정-지침-가치-있는-내용과-버려도-되는-차이-2026-12-01)과 아래 표다. 애매하면 묻지 말고 지우지 않는 쪽(`decide`나 열어 둠)을 고른다.
+2. **판정.** 분류를 이 순서로 읽는다: `discard_candidate` → `guarded` → `read_needed`·`keep_would_be_lossy` → `low_overlap`·`partial_overlap` → `keep_not_in_house` → `merge_candidate`(`merge-trial` 결과로) → `epub` → `read_error`. 쌍마다 결과 하나를 낸다: `discard`·`decide`·`merge`·`accept`·`extract`, 또는 열어 둠. 섞인 다른 작품의 글을 찾으면 아래 "합류 검토 기준"의 분기(`extract`·`removals`)를 따른다. 판정 기준은 [AI 직접 검토 운영](ai-review.md#판정-지침-가치-있는-내용과-버려도-되는-차이-2026-12-01)과 아래 표다. 애매하면 묻지 말고 지우지 않는 쪽(`decide`나 열어 둠)을 고른다.
 3. **배치 나누기.** 결정 파일을 다음처럼 나눈다.
-   - 배치 A: 일반 판정(`decide`·`discard`·`accept`·`merge`).
+   - 배치 A: 일반 판정(`decide`·`discard`·`accept`·`merge`·`extract`).
    - 배치 C: 이전의 둘 다 유지 판정을 뒤집는 버림(`supersedes`). 뒤집는 판정의 메모와 날짜를 보고에 따로 적는다.
    - 다음 배치: 앞 배치가 적용돼야 계획할 수 있는 것(같은 남길 사본의 두 번째 `handover`, 전권 사본이 판본에 들어간 뒤의 나머지 권, `accept`한 파일의 상대 버림). 결정 파일만 만들어 두고 앞 배치 적용 뒤 바로 계획한다.
 4. **계획.** `draft-batch` → `plan`. `plan`이 항목을 거부하면 묻지 말고 그 항목을 빼서 `holds.json`에 거부 메시지와 함께 적고 다시 계획한다. 거부가 도구의 빈틈이면(정당한 판정인데 경로가 없음) 아래 "기능 보강"으로 간다.
 5. **보고하고 멈춤(멈춤 지점 1).** 배치마다 수량(`counts`), 영구 삭제 용량, 인계 방식 수, 뒤집는 판정, `--confirm-count`·`--confirm-plan-sha256`, 열어 둔 쌍의 요약을 한 메시지로 보이고 "A와 C를 모두 승인하는지" 같은 한 질문으로 끝낸다.
-6. **승인 뒤 실행.** 배치마다 직전에 `/api/jobs` 유휴 확인 → `apply`(승인한 배치 순서대로, 출력은 작업 폴더의 새 파일) → 검증: Doctor 0건, 남길 사본의 SHA가 계획의 `raw_sha256`과 같음, 인계한 남길 사본이 보호 대표, 관계가 `superseded`·`decided`. 하나라도 어긋나면 다음 배치를 실행하지 않고 원인을 진단해 보고한다.
+6. **승인 뒤 실행.** 배치마다 직전에 `/api/jobs` 유휴 확인 → `apply --output <작업 폴더의 새 파일>`(승인한 배치 순서대로) → 검증. 공통: 결과 `status`가 `succeeded`, Doctor 0건. 액션마다 끝난 조건이 다르다.
+   - `discard`: 버린 파일 영구 삭제, 남길 사본의 SHA가 계획의 `raw_sha256` 그대로, 인계했으면 남길 사본이 보호 대표, 관계 `superseded`.
+   - `decide`: 관계 `decided`. 입고 대기 파일은 원래 자리로 돌아감(`restored`).
+   - `merge`: 서재 합본의 SHA가 계획의 `candidate_sha256`(원본 SHA가 아니다), 원본 격리, 관계 `superseded`.
+   - `accept`·`extract`: 처리함에 들어갔을 뿐 아직 입고 전이다. Folderling을 한 번 돌려 서재에 등록되고 SHA가 승인값과 같은지 본 뒤에야 그 파일을 쓰는 다음 계획(상대 버림 등)을 만든다. `extract`의 원래 관계는 열린 채 남는 것이 정상이다(분리본 입고 뒤 다음 배치에서 섞인 사본을 처리).
+   하나라도 어긋나면 다음 배치를 실행하지 않고 원인을 진단해 보고한다. `apply`가 도중에 멈췄거나 합본이 `needs_review`(종료 코드 1)면 판정과 진행 상태가 DB에 남아 있다(`review_batch_run:<계획 SHA>`). 원인을 본 뒤 같은 계획·같은 확인값으로 `apply`를 다시 실행하면 남은 단계만 이어 간다(새 승인 아님).
 7. **기록과 커밋.** [TODO](../TODO.md)의 해당 항목에 수량만 적는다(도서명·경로 없이). main에 바로 커밋하고 push하지 않는다.
 8. **다음.** 3의 "다음 배치"를 바로 계획해 5로 간다. 격리 정리 계획에서 합본 원본이 `merge_not_fully_covered` 등으로 막히면 `$Q merge-amend-plan --candidate <후보 SHA 앞 16자>`로 남은 줄을 모두 읽는다. 후기·공지·배너뿐이면 `merge_proof_amendment_request`(`candidate_sha256`·`reason`·합류 검토와 같은 `disposable_spans`)를 써서 `--request`로 계획하고 5로 간다. 본문이 있으면 보충하지 않고 원본을 격리함에 둔다([합본 원본의 영구 삭제](../design/stage3-sweep.md)). 남은 열린 관계가 있으면 다음 분류로 2부터 이어 간다. 판정할 것이 열어 둔 쌍만 남으면 최종 보고를 하고 끝낸다.
 
 ### 열어 두는 쌍과 `holds.json`
 
-다음은 판정하지 않고 열어 둔다. 작업 폴더의 `holds.json`에 `{"review_id", "reason", "needs"}`로 적어 다음 에이전트가 다시 읽지 않게 한다(`needs`: `human_needed`·`tool_missing`·`revision_over_cap`·`person_decision`·`reread_after_change`).
+다음은 판정하지 않고 열어 둔다. 작업 폴더의 `holds.json`에 `{"review_id", "reason", "needs", "raw_sha256": {file_id: SHA}, "evidence_version"}`로 적어 다음 에이전트가 같은 바이트를 다시 읽지 않게 한다(`needs`: `human_needed`·`tool_missing`·`revision_over_cap`·`person_decision`·`reread_after_change`). SHA는 `gather`가 낸 두 파일의 값이다.
 
 | 경우 | `needs` |
 | --- | --- |
@@ -58,7 +63,7 @@ push·서버 재시작·사람 판정 뒤집기·`.local_docs/` 밖으로 도서
 | 어느 번역·어느 판을 남길지 골라야 함, 잘린 장면의 다른 판이 겹침 | `human_needed` |
 | EPUB 본문 비교가 필요함 | `tool_missing` |
 
-개정 차이가 교정 상한(15%)을 넘는 같은 작품의 두 판은 열어 두지 않고 `decide same_work_distinct_variant`(`variant_kind: revision`)로 둘 다 유지해 닫는다. `merge-trial`의 `not_covered`도 읽어서 같은 작품이면 이것으로, 다른 작품이면 `distinct_work`로 닫는다. 지우지 않는 판정이므로 묻지 않는다.
+원문을 읽어 개정 차이(문장을 고쳐 쓴 판)가 교정 상한(15%)을 넘는 같은 작품의 두 판임을 확인했으면 열어 두지 않고 `decide same_work_distinct_variant`(`variant_kind: revision`)로 둘 다 유지해 닫는다. 다른 작품이면 `distinct_work`로 닫는다. 지우지 않는 판정이므로 묻지 않는다. `merge-trial`의 `not_covered`는 그 자체로 판본의 근거가 아니다. 추천 manifest가 구간을 놓쳤거나 순서·인코딩·포함 계산 문제로도 난다. 원문에서 개정 차이를 확인하지 못했으면 `tool_missing`으로 열어 둔다.
 
 ### 기능 보강 (도구가 막을 때)
 
@@ -122,14 +127,15 @@ PYTHONPATH=backend .venv/bin/python $E packet   --items $D/items.json --coverage
 
 ### 2. 판정을 배치로
 
-AI는 쌍을 쪽(left/right)으로 적은 결정 파일을 쓴다. 이유에는 버리는 쪽에만 있던 차이와 버려도 되는 까닭을 적는다.
+AI는 쌍을 쪽(left/right)으로 적은 결정 파일(초안)을 쓴다. 이유에는 버리는 쪽에만 있던 차이와 버려도 되는 까닭을 적는다. `draft-batch`가 쪽을 `file_id`로 바꾼 최종 배치(`open_review_batch`)를 만들고, `$B plan --items`가 AI가 읽은 SHA를 채운다. 최종 배치를 손으로 쓰지 않는다.
 
 ```json
 {"decisions": [
   {"review_id": 1, "action": "discard", "discard": "right", "reason": "이쪽에만 있는 1.2만 자는 668곳의 짧은 표기 차이"},
   {"review_id": 2, "action": "decide", "verdict": "distinct_work", "reason": "현대물과 무협, 본문이 겹치지 않음"},
   {"review_id": 3, "action": "accept", "accept": "left", "reason": "입고 대기본이 더 온전함(다음 배치에서 기존본 버림)"},
-  {"review_id": 4, "action": "merge", "build": "<build.json>", "join_review": "<join_review.json>", "reason": "기준본 뒤에 외전 채움"}
+  {"review_id": 4, "action": "merge", "build": "<build.json>", "join_review": "<join_review.json>", "reason": "기준본 뒤에 외전 채움"},
+  {"review_id": 5, "action": "extract", "extract": "left", "start": 120400, "end": 151900, "name": "<새 파일 이름>.txt", "reason": "서재에 없는 다른 작품의 게시글"}
 ]}
 ```
 
@@ -138,7 +144,9 @@ PYTHONPATH=backend .venv/bin/python $E draft-batch --items $D/items.json --decis
 PYTHONPATH=backend .venv/bin/python $B plan --batch $PWD/$D/review_batch.json --items $PWD/$D/items.json --output $PWD/$D/review_plan.json
 ```
 
-`plan`은 거부할 것을 거부한다(인계할 수 없는 보호·대표 버림, 서재에 없는 보관본, 한 관계의 두 파일 모두 버림 등). 거부 메시지대로 그 항목을 빼고 다시 계획한다. 계획의 `counts`·`purge`(버릴 파일과 남길 서재 사본)·`purge_bytes`·`confirm`을 사용자에게 보인다.
+`extract`는 그 쪽 파일(활성 서재 TXT만)의 디코딩된 글자 위치 `[start, end)`를 줄 단위로 잘라 처리함 `house`에 새 UTF-8 파일로 쓴다. 정규화 500자 이상이어야 하고, 서재에 같은 바이트의 파일이 이미 있으면 계획이 거부한다(추출할 필요가 없다). 원본은 그대로 남는다.
+
+`plan`은 거부할 것을 거부한다(인계할 수 없는 보호·대표 버림, 서재에 없는 보관본, 한 관계의 두 파일 모두 버림, 대표를 넘겨받을 파일에 같은 배치의 `decide`, 디스크 바이트가 AI가 읽은 SHA와 다름 등). 거부 메시지대로 그 항목을 빼고 다시 계획한다. 계획의 `counts`·`purge`(버릴 파일과 남길 서재 사본)·`purge_bytes`·`confirm`을 사용자에게 보인다.
 
 #### 이전의 둘 다 유지 판정 (`supersedes`)
 
@@ -162,7 +170,7 @@ PYTHONPATH=backend .venv/bin/python $B plan --batch $PWD/$D/review_batch.json --
 PYTHONPATH=backend .venv/bin/python $B apply --plan $PWD/$D/review_plan.json --confirm-count <N> --confirm-plan-sha256 <SHA>
 ```
 
-`discard`는 같은 실행에서 관리형 격리 뒤 영구 삭제까지 간다(되돌릴 수 없다). 실행 뒤 Doctor 0건, 남길 사본의 SHA가 승인 SHA 그대로인지 확인해 보고한다.
+`discard`는 같은 실행에서 관리형 격리 뒤 영구 삭제까지 간다(되돌릴 수 없다). 실행 순서는 판정 기록 → 입고 대기 복원·버림 격리 → 영구 삭제 → 합본 → 추출 → 처리함 이동이고, 판정과 함께 승인한 계획과 진행 상태를 DB에 남긴다. 멈춘 배치는 같은 명령으로 재개한다(위 순서 6). 실행 뒤 액션별 끝난 조건(위 순서 6)을 확인해 보고한다.
 
 ## 합본
 
@@ -172,7 +180,7 @@ PYTHONPATH=backend .venv/bin/python $B apply --plan $PWD/$D/review_plan.json --c
 PYTHONPATH=backend .venv/bin/python $E merge-trial --items $D/items.json --triage $D/triage.json --output $D/merge_trial.json
 ```
 
-`merge-trial`은 쌍마다 양방향으로 `merge-suggest`를 돌려, 합본이 두 원본을 모두 포함하는지(누락 0, 교정 15% 이하) 본다. 분류는 `mergeable`(진행. 보호·대표 원본이 있으면 `needs_handover`가 참이고, 합본 계획이 아래 대표 인계를 정한다), `not_covered`(다른 판본·개작: 읽고 `decide`로 닫음, 위 "열어 두는 쌍"), `error`(디코딩 실패 등)다. `best_base`는 넣는 양이 적은 기준본이다.
+`merge-trial`은 쌍마다 양방향으로 `merge-suggest`를 돌려, 합본이 두 원본을 모두 포함하는지(누락 0, 교정 15% 이하) 본다. 분류는 `mergeable`(진행. 보호·대표 원본이 있으면 `needs_handover`가 참이고, 합본 계획이 아래 대표 인계를 정한다), `not_covered`(합본이 원본을 다 담지 못함: 원문을 읽어 개정판이면 `decide`, 확인하지 못하면 열어 둠, 위 "열어 두는 쌍"), `error`(디코딩 실패 등)다. `best_base`는 넣는 양이 적은 기준본이다.
 
 `mergeable` 쌍마다:
 
@@ -215,13 +223,13 @@ PYTHONPATH=backend .venv/bin/python $E merge-gaps  --build $M/build_<rid>/<merge
  "read_ranges": [{"output_range": [<삽입 시작-300>, <삽입 시작+300>], "what": "삽입 경계"}]}
 ```
 
-원본이 보호·대표면 합본 계획(`merge-plan`, 배치의 `merge_handovers`)이 원본마다 대표 인계를 정한다. 기준본부터 본다: 첫 대표 원본의 판본이 합본을 받아(`handover`) 합본이 그 판본의 보호 대표가 되고, 다른 대표 원본은 같은 작품의 다른 판본에 혼자일 때만 `sole_member`로 격리된다. 인계할 수 없는 원본(다른 작품, 판본에 다른 파일이 남음, 대표가 아닌 보호 파일)은 `kept`에 `protected`·`managed_member`와 `no_handover:<이유>`로 남는다. 이전의 둘 다 유지 판정이 두 원본 사이에 있으면 `merge` 항목에도 `supersedes`가 필요하다.
+원본이 보호·대표면 합본 계획(`merge-plan`, 배치의 `merge_handovers`)이 원본마다 대표 인계를 정한다. 기준본부터 본다: 첫 대표 원본의 판본이 합본을 받아(`handover`) 합본이 그 판본의 보호 대표가 되고, 다른 대표 원본은 같은 작품의 다른 판본에 혼자일 때만 `sole_member`로 격리된다. 인계할 수 없는 원본(다른 작품, 판본에 다른 파일이 남음, 대표가 아닌 보호 파일)은 `kept`에 `protected`·`managed_member`와 `no_handover:<이유>`로 남는다. 이전의 둘 다 유지 판정이 두 원본(또는 그 판본) 사이에 있으면 `merge` 항목에도 `supersedes`가 필요하다. 단독 `$Q merge-plan`도 같은 검사를 한다: 사람의 판정(복원 흐름의 `local_user`는 언제든)은 `human_relation_between_sources`로 막고, 그 밖의 판정은 `--supersedes <id> ...`로 이름 대야 한다(`decision_between_sources:<id>`).
 
 그 뒤 결정 파일에 `merge` 항목을 넣어 위 2·3과 같이 `draft-batch` → `plan` → 승인 → `apply`한다. 승인한 apply가 `merge_needed` 판정을 기록하고 합본 입고와 원본 격리를 한다. 격리된 원본은 다음 격리 정리가 영구 삭제한다.
 
 ### 중단된 합본의 재개
 
-배치 apply가 합본 도중 멈추면(앞 합본은 끝나고 뒤 합본에서 실패) 이미 기록한 판정과 끝난 합본은 그대로다. 남은 합본은 같은 build·검토 파일로 재개한다. 다시 만든 계획의 `adoption_identity`가 승인 때 배치 계획의 `merge_identity`와 같은지 먼저 대조한다. 같으면 같은 승인의 범위다.
+배치 apply가 합본 도중 멈추면 같은 배치 계획으로 `$B apply`를 다시 실행하는 것이 기본이다(진행 상태에서 이어 간다). 배치 밖에서 한 합본만 재개할 때는 같은 build·검토 파일로 `merge-plan`을 다시 만들고, 그 계획의 `approval_identity`가 승인 때 배치 계획의 `merge_identity`와 같은지 대조한다. `approval_identity`는 후보·manifest·build 보고·합류 검토의 SHA, 목적지, 처분할 원본(남은 격리 + 이미 끝난 격리)과 남길 원본만 담고 진행 상태(입고 여부·끝난 격리)는 빼므로, 같으면 같은 승인의 남은 작업이다. 배치가 `supersedes`로 이름 댄 판정은 `merge-plan --supersedes`로 같이 준다.
 
 ```bash
 PYTHONPATH=backend .venv/bin/python $Q merge-plan --build <build.json> --review <join_review.json> --output $M/merge_plan_<rid>.json
@@ -238,7 +246,8 @@ PYTHONPATH=backend .venv/bin/python $Q merge-apply --plan $M/merge_plan_<rid>.js
 
 - **문자열 경로(수정됨).** CLI는 DB 경로를 문자열로 넘긴다. `review_batch.apply_plan`(2026-12-04 `703c4a0`)과 격리 정리 `apply`·관리형 복원의 backup 경로(같은 날)가 문자열에서 멈췄고 고쳤다. 새 진입점은 시작에서 `Path`로 바꾸고, 회귀는 CLI처럼 문자열로 호출한다.
 - **합본 채택은 격리 정리 계획을 낡게 한다.** `merge-apply`가 원본을 격리하고 보류 item을 합본으로 옮기므로, 그 전에 만든 격리 정리 계획은 `state changed since the plan was made`로 거부된다(삭제 0건). 합본을 먼저 채택하고 정리 계획을 만든다. 새 계획에는 방금 격리된 합본 원본이 증거 재증명을 거쳐 함께 들어오므로 그 수량으로 다시 승인받는다.
+- **짧은 문장(`review-evidence-v2`).** 문장 포함률은 12자 미만 조각도 본문으로 센다(다른 쪽에 있는 짧은 조각은 증거가 못 되므로 고유 구간을 끊지 않고 누락으로도 세지 않는다). 짧은 대사만으로 된 장면도 고유 구간·덩어리로 나오고, `left_only.short_chars`가 그중 짧은 조각의 양이다. v1 산출물의 수치와 다르므로 섞어 쓰지 않는다.
 - **경로.** 계획 파일에는 build·검토 경로가 고정된다. 실행 위치가 달라도 같은 파일을 가리키도록 `review_batch.py`에는 절대 경로(`$PWD/...`)를 넘긴다.
 - **일시적인 두 번째 링크.** 동기화 서비스가 방금 서재에 들어간 파일에 잠깐 두 번째 링크를 둔다. Doctor는 `unsafe_file_link`로 본다. 스캔과 합본 채택은 링크가 하나가 될 때까지(최대 60초) 기다린 뒤 Doctor를 다시 돌린다. 계속 남으면 실제 하드 링크이니 멈추고 보고한다.
 - **합성 회귀의 반복 문장.** 같은 틀의 문장을 숫자만 바꿔 만든 테스트 본문은 교정 판정이 교정으로 본다. 합본 테스트에는 서로 다른 틀의 문장을 쓴다.
-- **읽기 실패 파일.** strict 디코딩이 안 되는 TXT(깨진 바이트 몇 개)도 합본 원본이 된다. 깨진 글자가 가장 적은 인코딩으로 읽고 build 보고에 `cp949+replace`처럼 고정하므로, 계획·반영·사후 재구성이 같은 방식으로 다시 읽는다. 깨진 글자는 원본마다 `replacement_chars`, 합본이 떠안는 수는 `candidate_replacement_chars`(배치 계획의 `merge_replacement_chars`)로 보인다. 가능하면 깨지지 않은 사본을 기준본으로 골라 깨진 구간이 겹치는 쪽에 남게 한다(겹치는 구간의 깨진 줄은 교정 차이로 포함 판정된다). 정상 사본이 고유 구간을 다 가지면 한 사본 정리가 낫다. 파일 첫머리의 BOM은 덩어리를 넣어도 첫 글자로 남는다.
+- **읽기 실패 파일.** strict 디코딩이 안 되는 TXT(깨진 바이트 몇 개)도 합본 원본이 된다. 깨진 글자가 가장 적은 인코딩으로 읽고 build 보고에 `cp949+replace`처럼 고정하므로, 계획·반영·사후 재구성이 같은 방식으로 다시 읽는다. 깨진 글자는 원본마다 `replacement_chars`, 합본이 떠안는 수는 `candidate_replacement_chars`(배치 계획의 `merge_replacement_chars`)로 보인다. 가능하면 깨지지 않은 사본을 기준본으로 골라 깨진 구간이 겹치는 쪽에 남게 한다(겹치는 구간의 깨진 줄은 교정 차이로 포함 판정된다). 정상 사본이 고유 구간을 다 가지면 한 사본 정리가 낫다. 파일 첫머리의 BOM은 덩어리를 넣어도 첫 글자로 남고, 줄 번호(`removals`의 `held_lines` 등)는 BOM을 줄로 세지 않는다. 한 파일에 인코딩이 섞이면(UTF-8 본문 끝에 CP949 결말) 한 인코딩으로 읽은 쪽이 다른 부분을 대체 문자로 잃는다. 대체 문자가 많은 줄이 다른 인코딩으로 엄격하게 읽혀 대부분 한글이면 계획은 그 원본을 `recoverable_damaged_text`로 남기고, 영구 삭제도 `merge_recoverable_damaged_text`로 막는다(`merge_candidates.recoverable_damage`). 그 줄을 정상 사본에서 증명하거나 따로 살린 뒤에 정리한다.

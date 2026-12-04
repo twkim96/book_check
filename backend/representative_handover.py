@@ -58,11 +58,24 @@ def decisions_between(conn, a, b):
             actor = (json.loads(row["evidence_json"] or "{}") or {}).get("actor")
         except (TypeError, ValueError, AttributeError):
             actor = None
-        if actor == "local_user" or quarantine_pipeline.is_human_decision(row, cutoff):
+        if is_person_decision(row, cutoff, actor=actor):
             human.append(row["decision_id"])
         else:
             other.append(row["decision_id"])
     return sorted(human), sorted(other)
+
+
+def is_person_decision(row, cutoff, *, actor=None):
+    """A person's decision: post-patch outside a pipeline approval, or made
+    in the restore flow (``actor: local_user``) whenever it was made."""
+    import quarantine_pipeline
+
+    if actor is None:
+        try:
+            actor = (json.loads(row["evidence_json"] or "{}") or {}).get("actor")
+        except (TypeError, ValueError, AttributeError):
+            actor = None
+    return actor == "local_user" or quarantine_pipeline.is_human_decision(row, cutoff)
 
 
 def needs_handover(conn, row):

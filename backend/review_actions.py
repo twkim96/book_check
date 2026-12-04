@@ -303,6 +303,13 @@ def claim_external_action_moves(conn, temp_dir):
             (canonical,),
         ).fetchone()
         approval = approved.get(canonical)
+        if existing is None and approval is not None and approval["action"] == "extract":
+            # A new file an approved batch wrote: taken in only as approved.
+            if disposition != "house" or evidence.sha256 != approval["raw_sha256"]:
+                raise RuntimeError(f"review action changed after the approved batch: {path}")
+            claims.append(ActionClaim(disposition, path, evidence, None, False, False))
+            claimed_paths.add(canonical)
+            continue
         if existing is None and approval is not None:
             row = _approved_batch_row(conn, approval, path, evidence, disposition)
             claims.append(ActionClaim(

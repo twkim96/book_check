@@ -1340,10 +1340,9 @@ def _write_output(payload, output):
     if not output:
         sys.stdout.write(text)
         return
-    path = Path(output)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        stream.write(text)
+    from mutation_io import write_private_new
+
+    write_private_new(text, output)
 
 
 def main(argv=None):
@@ -1412,6 +1411,9 @@ def main(argv=None):
     merge_plan.add_argument("--temp", default=str(TEMP_DIR))
     merge_plan.add_argument("--house", default=str(HOUSE_DIR))
     merge_plan.add_argument("--output", help="new file to write (never overwritten)")
+    merge_plan.add_argument("--supersedes", type=int, nargs="*", default=[],
+                            help="active non-person decision IDs between the originals this merge overturns "
+                                 "(as the approved review batch named them)")
     merge_apply = sub.add_parser("merge-apply", help="adopt a confirmed merge (managed intake + quarantine)")
     merge_apply.add_argument("--plan", required=True)
     merge_apply.add_argument("--build", required=True)
@@ -1500,7 +1502,7 @@ def main(argv=None):
                                                  house_dir=Path(args.house))
             elif args.command == "merge-plan":
                 payload = merge_candidates.build_plan(args.db, args.build, args.review, temp_dir=Path(args.temp),
-                                                      house_dir=Path(args.house))
+                                                      house_dir=Path(args.house), supersedes=args.supersedes)
             else:
                 payload = merge_candidates.apply(
                     args.db, args.plan, args.build, args.review, house_dir=Path(args.house),
