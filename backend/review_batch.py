@@ -141,6 +141,7 @@ def _merge_step(conn, label, entry, pair, expected, temp_dir, house_dir):
                             for item in plan["quarantine"] if item.get("handover")},
         "merge_kept": [{"file_id": item["file_id"], "reasons": item["reasons"]} for item in plan["kept"]],
         "merge_pairs": sorted(sorted((base, file_id)) for file_id in members if file_id != base),
+        **({"merge_replacement_chars": plan["replacement_chars"]} if plan["replacement_chars"] else {}),
     }
 
 

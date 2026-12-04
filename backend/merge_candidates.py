@@ -66,6 +66,13 @@ MAX_REVISION_SHARE = 0.15
 # A line repeated more often than this in the candidate (a separator, a short
 # exclamation) is matched by count, not placed on the in-order chain.
 FREQUENT_LINE_OCCURRENCES = 8
+# An original no encoding decodes strictly (a few broken bytes) is read with
+# replacement characters; its encoding is recorded with this suffix and the
+# damage it carries into the merged copy is reported (``replacement_chars``).
+LOSSY_SUFFIX = "+replace"
+REPLACEMENT = "\ufffd"
+BOM = "\ufeff"
+MAX_SOURCE_BYTES = 256 * 1024 * 1024
 _WS = re.compile(r"\s+")
 
 
@@ -110,11 +117,39 @@ def _held_operation(conn, file_id):
 
 
 def _read_exact(path, encoding, raw_sha256, label):
-    raw, used, _ = quarantine_review._read_text(path, encoding, 256 * 1024 * 1024)   # no-follow, identity-stable
+    """(text, encoding) of an original whose bytes are ``raw_sha256``.
+
+    Offsets are in the decoded text with original line endings. A file that
+    no encoding decodes strictly is read with the encoding that replaces the
+    fewest bytes; the returned encoding then ends in ``+replace`` (the build
+    records it, so every later read decodes the same way).
+    """
+    if encoding and encoding.endswith(LOSSY_SUFFIX):
+        raw = quarantine_review._read_raw(path, MAX_SOURCE_BYTES)
+        used = encoding[:-len(LOSSY_SUFFIX)]
+        text = raw.decode(used, errors="replace")
+    else:
+        try:
+            raw, used, _ = quarantine_review._read_text(path, encoding, MAX_SOURCE_BYTES)   # no-follow, identity-stable
+            text = raw.decode(used, errors="strict")
+        except QuarantineReviewError as exc:
+            if not str(exc).startswith("strict text decoding failed"):
+                raise
+            raw = quarantine_review._read_raw(path, MAX_SOURCE_BYTES)
+            used, text = _least_damaged(raw)
+            used += LOSSY_SUFFIX
     if _sha(raw) != raw_sha256:
         raise QuarantineReviewError(f"{label}: file bytes differ from the manifest SHA")
-    # Offsets are in the strictly decoded text with original line endings.
-    return raw.decode(used, errors="strict"), used
+    return text, used
+
+
+def _least_damaged(raw):
+    """(encoding, text) replacing the fewest bytes (ties: the first listed)."""
+    names = ["utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8", "cp949"]
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        names.append("utf-16-le" if raw.startswith(b"\xff\xfe") else "utf-16-be")
+    decoded = [(name, raw.decode(name, errors="replace")) for name in names]
+    return min(decoded, key=lambda item: item[1].count(REPLACEMENT))
 
 
 def _source(conn, file_id, raw_sha256, *, allow_held=False):
@@ -147,7 +182,9 @@ def _source(conn, file_id, raw_sha256, *, allow_held=False):
 
 
 def _at_line_start(text, offset):
-    return offset == 0 or offset == len(text) or text[offset - 1] == "\n"
+    # Right after a leading byte order mark is the first line's start too.
+    return (offset in (0, len(text)) or text[offset - 1] == "\n"
+            or (offset == 1 and text.startswith(BOM)))
 
 
 def _probe_absence(inserted, haystack):
@@ -514,7 +551,7 @@ def _lines_with_offsets(text):
     found, position = [], 0
     for line in text.split("\n"):
         end = min(position + len(line) + 1, len(text))
-        token = _normalized(line)
+        token = _normalized(line.lstrip(BOM) if position == 0 else line)
         if token:
             found.append((position, end, token))
         position = end
@@ -567,6 +604,9 @@ def suggest(state_db, base_file_id, donor_file_id):
             j1, j2 = j1 + hits[0], j1 + hits[-1] + 1
         at = base_lines[i2][0] if i2 < len(base_lines) else len(base_text)
         start, end = donor_lines[j1][0], donor_lines[j2 - 1][1]
+        # A byte order mark stays where it is: first in its own file.
+        at = 1 if at == 0 and base_text.startswith(BOM) else at
+        start = 1 if start == 0 and donor_text.startswith(BOM) else start
         block = donor_text[start:end]
         if not block.endswith("\n") and at != len(base_text):
             skipped["no_final_newline"] += 1
@@ -644,10 +684,12 @@ def build(state_db, manifest_path, output_dir, *, house_dir=None):
                               else next(e["donor"]["raw_sha256"] for e in manifest["insertions"]
                                         if e["donor"]["file_id"] == file_id),
                               "encoding": encoding, "bom": text.startswith("﻿"),
+                              "replacement_chars": text.count(REPLACEMENT),
                               "held_operation_id": held}
                     for file_id, (row, text, encoding, held) in sources.items()},
         "candidate_path": str(candidate_path), "candidate_sha256": candidate_sha,
         "candidate_chars": len(candidate), "segments": segments, "insertions": checks,
+        "candidate_replacement_chars": candidate.count(REPLACEMENT),
         "base_reconstructed_exactly": True, "insertions_source_exact": True,
         # Informational: the plan recomputes containment, with disposable spans.
         "coverage": {file_id: _coverage(text, candidate) for file_id, (_r, text, _e, _h) in sources.items()},
@@ -838,6 +880,8 @@ def build_plan(state_db, build_path, review_path, *, temp_dir, house_dir=None):
         "adopted_file_id": adopted["file_id"] if adopted else None,
         "coverage": coverage, "done": done, "quarantine": quarantine, "kept": kept,
         "blocked_reasons": sorted(set(problems)),
+        # Broken bytes of an original the merged copy carries (U+FFFD).
+        "replacement_chars": report.get("candidate_replacement_chars", 0),
     }
     plan["action_count"] = (0 if adopted else 1) + len(quarantine)
     plan["plan_sha256"] = _canonical({k: plan[k] for k in (

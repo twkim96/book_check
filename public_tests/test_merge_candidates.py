@@ -294,7 +294,10 @@ def _house(tmp_path, texts):
     try:
         for key, (name, text) in texts.items():
             paths[key] = house / name
-            paths[key].write_text(text, encoding="utf-8")
+            if isinstance(text, bytes):
+                paths[key].write_bytes(text)
+            else:
+                paths[key].write_text(text, encoding="utf-8")
             ids[key] = _register(conn, paths[key])
             shas[key] = hashlib.sha256(paths[key].read_bytes()).hexdigest()
     finally:
@@ -493,3 +496,54 @@ def test_suggest_inserts_the_block_but_not_the_revisions(tmp_path):
                                            "donor": ("작품 b.txt", _revised(a, 10) + _revised(c, 3) + e)})
     with pytest.raises(QuarantineReviewError, match="no donor block"):
         merge_candidates.suggest(only_revised["state_db"], only_revised["ids"]["base"], only_revised["ids"]["donor"])
+
+
+# ---- originals with a few broken bytes
+
+def _broken(text):
+    """CP949 bytes of ``text`` with one undecodable byte in its middle line."""
+    lines = text.splitlines(keepends=True)
+    middle = len(lines) // 2
+    return (b"".join(line.encode("cp949") for line in lines[:middle]) + b"\xff"
+            + b"".join(line.encode("cp949") for line in lines[middle:]))
+
+
+def test_an_original_with_broken_bytes_merges_and_carries_only_its_unique_damage(tmp_path):
+    a, b, c, e = (_scene(n, 300) for n in ("공통", "추가", "기준", "끝"))
+    damaged_a, damaged_b = (_broken(x).decode("cp949", errors="replace") for x in (a, b))
+    fx = _house(tmp_path, {"base": ("작품 1-9.txt", a + c + e),
+                           "donor": ("작품 1-9 다른본.txt", _broken(a) + _broken(b) + e.encode("cp949"))})
+    _verdicts(fx, "base", ["donor"])
+    start = len(damaged_a)
+    report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", _manifest(
+        fx, "base", [(len(a), "donor", [[start, start + len(damaged_b)]])])), fx["private"])
+    donor = report["sources"][fx["ids"]["donor"]]
+    assert donor["encoding"] == "cp949+replace" and donor["replacement_chars"] == 2
+    # The damaged line the base has whole is a revision; the unique block keeps its one broken byte.
+    assert report["candidate_replacement_chars"] == 1
+    assert open(report["candidate_path"], encoding="utf-8").read() == a + damaged_b + c + e
+    assert report["coverage"][fx["ids"]["donor"]]["covered"]
+    build_path, review = report["report_path"], _review(fx, report)
+    plan = merge_candidates.build_plan(fx["state_db"], build_path, review, temp_dir=fx["temp"])
+    assert plan["apply_available"] and plan["replacement_chars"] == 1
+    assert sorted(e["file_id"] for e in plan["quarantine"]) == sorted(fx["ids"].values())
+    result = merge_candidates.apply(
+        fx["state_db"], _write(fx["private"] / "plan.json", plan), build_path, review, house_dir=fx["house"],
+        temp_dir=fx["temp"], index_path=tmp_path / "index.json", confirm_count=plan["action_count"],
+        confirm_plan_sha256=plan["plan_sha256"])
+    # Rebuilt from the quarantined originals with the recorded lossy decoding.
+    assert result["rebuilt_from_manifest"] and result["doctor_issue_count"] == 0
+
+
+@pytest.mark.parametrize("bom_side", ["donor", "base"])
+def test_a_block_at_the_start_of_a_file_with_a_byte_order_mark_merges_after_it(tmp_path, bom_side):
+    a, b, e = (_scene(n, 300) for n in ("공통", "앞장", "끝"))
+    utf16 = lambda text: b"\xff\xfe" + text.encode("utf-16-le")     # the BOM is decoded as text
+    texts = {"base": a + e, "donor": b + a + e}
+    fx = _house(tmp_path, {key: (f"작품 {key}.txt", utf16(text) if key == bom_side else text)
+                           for key, text in texts.items()})
+    _verdicts(fx, "base", ["donor"])
+    manifest = merge_candidates.suggest(fx["state_db"], fx["ids"]["base"], fx["ids"]["donor"])
+    report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "s.json", manifest), fx["private"])
+    assert open(report["candidate_path"], encoding="utf-8").read().lstrip("\ufeff") == b + a + e
+    assert all(c["covered"] for c in report["coverage"].values())

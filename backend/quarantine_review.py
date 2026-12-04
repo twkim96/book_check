@@ -1115,6 +1115,23 @@ def queue_report(db_path, *, hash_files=True, compute_copy_selection=False):
 # ----------------------------------------------------------------- packet
 
 def _read_text(path, encoding, max_bytes):
+    raw = _read_raw(path, max_bytes)
+    encodings = [encoding] if encoding else []
+    # A byte order mark names its encoding (UTF-16 text is otherwise unreadable here).
+    for bom, name in ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")):
+        if raw.startswith(bom) and name not in encodings:
+            encodings.append(name)
+    encodings += [e for e in ("utf-8", "cp949") if e not in encodings]
+    for name in encodings:
+        try:
+            return raw, name, io.TextIOWrapper(io.BytesIO(raw), encoding=name, errors="strict", newline=None).read()
+        except (UnicodeDecodeError, LookupError):
+            continue
+    raise QuarantineReviewError(f"strict text decoding failed: {path}")
+
+
+def _read_raw(path, max_bytes):
+    """The file's bytes, read no-follow and identity-stable."""
     with opened_regular_file_nofollow(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)) as fd:
         info = os.fstat(fd)
         if info.st_size > max_bytes:
@@ -1130,19 +1147,7 @@ def _read_text(path, encoding, max_bytes):
         after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns
     ):
         raise QuarantineReviewError(f"file changed during read: {path}")
-    raw = b"".join(chunks)
-    encodings = [encoding] if encoding else []
-    # A byte order mark names its encoding (UTF-16 text is otherwise unreadable here).
-    for bom, name in ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")):
-        if raw.startswith(bom) and name not in encodings:
-            encodings.append(name)
-    encodings += [e for e in ("utf-8", "cp949") if e not in encodings]
-    for name in encodings:
-        try:
-            return raw, name, io.TextIOWrapper(io.BytesIO(raw), encoding=name, errors="strict", newline=None).read()
-        except (UnicodeDecodeError, LookupError):
-            continue
-    raise QuarantineReviewError(f"strict text decoding failed: {path}")
+    return b"".join(chunks)
 
 
 class _TextMap:
