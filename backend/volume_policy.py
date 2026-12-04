@@ -65,11 +65,11 @@ def coordinate_sort_token(kind: str, value) -> tuple:
 
 def coordinate_fields_from_name(name: str) -> dict:
     """Return the canonical coordinate columns derived from the current parser."""
-    from normalizer import analyze_name
+    from normalizer import analyze_name_shared
 
     filename = Path(name).name
     stem = Path(filename).stem
-    info = analyze_name(filename)
+    info = analyze_name_shared(filename)
     part = None
     bare_volume = None
     if info["volume_number"] is not None:

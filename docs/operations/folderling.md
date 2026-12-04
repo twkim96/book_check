@@ -71,7 +71,7 @@ WAL 연결 장애 경고가 나타나면 [SQLite WAL 복구](state-maintenance.m
 
 ## 성능 진단
 
-원버튼의 단계별 시간은 job event의 `performance_metrics`·`dedup_result.performance_metrics`(index 로드·auditor·exact grouping)와 raw log 시각에 있다. 함수 단위로 보려면 서버 runtime 디렉터리(`.dedup_state/library-server/`)에 빈 파일 `profile_jobs`를 만든다. 그동안 시작하는 job마다 cProfile을 걸어 `profiles/<job_id>.prof`와 상위 함수 목록 `profiles/<job_id>.txt`를 남기고, job log에 경로를 적는다. 파일을 지우면 다음 job부터 꺼진다. 재시작은 필요 없다. 프로파일은 실행을 느리게 하므로 측정할 때만 켠다. Python 3.12 이후의 cProfile은 서버의 다른 스레드(웹 요청)도 함께 잰다(3.14에서 확인, 3.9는 job 스레드만). 서버 밖 측정은 운영 DB의 backup API 사본(저널 `DELETE`)과 `file_index.json` 사본으로 `deduplicator.load_index_entries`·`run_auditor_queue_report`를 부른다(원본 무변경).
+원버튼의 단계별 시간은 job event의 `performance_metrics`·`dedup_result.performance_metrics`(index 로드·auditor·exact grouping)와 raw log 시각에 있다. 함수 단위로 보려면 서버 runtime 디렉터리(`.dedup_state/library-server/`)에 빈 파일 `profile_jobs`를 만든다. 그동안 시작하는 job마다 cProfile을 걸어 `profiles/<job_id>.prof`와 상위 함수 목록 `profiles/<job_id>.txt`를 남기고, job log에 경로를 적는다. 파일을 지우면 다음 job부터 꺼진다. 재시작은 필요 없다. 프로파일은 실행을 느리게 하므로 측정할 때만 켠다. Python 3.12 이후의 cProfile은 서버의 다른 스레드(웹 요청)도 함께 잰다(3.14에서 확인, 3.9는 job 스레드만). 그래서 3.14 프로파일의 함수별 누적 시간은 섞여 보이고, 단계 시간은 `performance_metrics`로 본다. 시작이 느리면 먼저 결과의 `pre_index_mode`를 본다. `full_scan_fallback`이면 `pre_index_fallback_reason`이 snapshot을 버린 이유다(index가 DB와 다르면 index를 갱신하지 않은 변경 경로가 있었다는 뜻). 서버 밖 측정은 운영 DB의 backup API 사본(저널 `DELETE`)과 `file_index.json` 사본으로 `deduplicator.load_index_entries`·`run_auditor_queue_report`를 부른다(원본 무변경).
 
 ## 과거 실기기 증거
 

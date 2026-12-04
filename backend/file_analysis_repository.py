@@ -22,7 +22,7 @@ def build_file_analysis(name: str) -> dict:
     """Return the versioned filename-derived metadata stored in SQLite."""
     from normalizer import (
         NORMALIZER_VERSION,
-        analyze_name,
+        analyze_name_shared,
         extract_catalog_query_title,
         extract_readable_title,
         extract_structure_hint_tokens,
@@ -30,7 +30,7 @@ def build_file_analysis(name: str) -> dict:
     )
 
     analyzed_name = normalize_nfc(name)
-    info = analyze_name(analyzed_name)
+    info = analyze_name_shared(analyzed_name)
     literal_tokens = tuple(info.get("title_literal_tokens") or ())
     structure_tokens = tuple(
         info.get("structure_hint_tokens")

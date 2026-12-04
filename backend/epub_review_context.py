@@ -11,7 +11,7 @@ import unicodedata
 from pathlib import Path
 
 from bare_volume_context import parse_bare_volume_candidate
-from normalizer import analyze_name, extract_volume_number
+from normalizer import analyze_name_shared, extract_volume_number
 
 
 _ROLE = re.compile(
@@ -27,7 +27,7 @@ _GENERIC_PARENTS = {
 
 
 def _core(name: str) -> str:
-    return str(analyze_name(name).get("core_title") or "").casefold().strip()
+    return str(analyze_name_shared(name).get("core_title") or "").casefold().strip()
 
 
 def explicit_volume_conflict(left, right) -> bool:

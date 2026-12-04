@@ -631,12 +631,38 @@ def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sh
                                       "destination": str(destination)})
             progress["moved_reviews"].append(step["review_id"])
             _mark(state_db, confirm_sha, progress, None)
+        index = _refresh_index(state_db, house_dir, temp_dir, index_path, progress)
         conn = decision_store.connect_state_db(state_db)
         try:
             _clear_progress(conn, confirm_sha)
         finally:
             conn.close()
-    return _result(progress, status="succeeded")
+    result = _result(progress, status="succeeded")
+    if index is not None:
+        result["index"] = index
+    return result
+
+
+def _refresh_index(state_db, house_dir, temp_dir, index_path, progress):
+    """Bring file_index.json up to the batch's changes (the caller holds the
+    roots lock, which is reentrant).
+
+    Decisions, handovers and quarantined house copies change the house
+    projection. A stale index makes the next Folderling run give up the
+    verified snapshot for a full house scan, so refresh it here as the web
+    review actions do. A failure leaves the committed batch as it is and is
+    reported; the next run then falls back to that full scan.
+    """
+    if not (progress["decision_ids"] or progress["quarantined"] or progress["restored"]):
+        return None
+    from types import SimpleNamespace
+
+    from library_review import _refresh_after_change
+
+    provider = SimpleNamespace(state_db=Path(state_db), house_dir=Path(house_dir),
+                               temp_dir=Path(temp_dir), index_path=Path(index_path))
+    refreshed = _refresh_after_change(provider, {}, "2단계 batch")
+    return {key: value for key, value in refreshed.items() if not key.startswith("_job_")}
 
 
 def _mark(state_db, confirm_sha, progress, stage):

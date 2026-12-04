@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from normalizer import (
-    analyze_name,
+    analyze_name_shared,
     extract_author,
     extract_catalog_query_title,
     extract_readable_title,
@@ -236,7 +236,7 @@ def parse_bare_volume_candidate(
     clean_name = context_name(name)
     if not has_bare_volume_shape(clean_name):
         return None
-    info = dict(analysis or analyze_name(clean_name))
+    info = dict(analysis or analyze_name_shared(clean_name))
     if (
         info.get("volume_number") is not None
         or info.get("is_side_story")
@@ -257,7 +257,7 @@ def parse_bare_volume_candidate(
 
     extension = Path(clean_name).suffix.lower()
     synthetic = f"{title} {number}권{extension}"
-    synthetic_info = analyze_name(synthetic)
+    synthetic_info = analyze_name_shared(synthetic)
     core_title = str(synthetic_info.get("core_title") or "").strip()
     if not core_title:
         return None

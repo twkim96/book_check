@@ -195,7 +195,9 @@ def _atomic_json_write(path, payload):
             prefix=f".{path.name}.", suffix=".tmp", delete=False,
         ) as handle:
             temporary = Path(handle.name)
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            # One write of the encoded text: json.dump with indent hands
+            # the file ~2M small chunks (the 20k-entry index took ~1.3s).
+            handle.write(json.dumps(payload, ensure_ascii=False, indent=2))
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)

@@ -11,6 +11,12 @@ import review_batch
 from dedup_mutations import _ensure_intake_fingerprint, _file_state
 
 
+@pytest.fixture(autouse=True)
+def _index_in_tmp(tmp_path, monkeypatch):
+    # apply_plan refreshes the project index by default; never the real one.
+    monkeypatch.setattr(review_batch, "FILE_INDEX", tmp_path / "index" / "file_index.json")
+
+
 def _fixture(tmp_path):
     house, temp = tmp_path / "house", tmp_path / "temp"
     (house / "ㄱ").mkdir(parents=True)
@@ -822,6 +828,29 @@ def test_a_discarded_house_copy_is_deleted_in_the_same_apply(tmp_path):
         assert decision_store.doctor_issues(conn) == []
     finally:
         conn.close()
+
+
+def test_a_batch_that_changes_the_house_leaves_the_index_current(tmp_path):
+    """A stale index made the next Folderling run scan the whole house."""
+    import scanner
+
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    index = review_batch.FILE_INDEX
+    index.parent.mkdir()
+    assert scanner.generate_file_list_from_state_db(
+        str(house), str(index.with_name("file_list.json")), str(index), str(db))["ok"]
+    assert scanner.validate_index_snapshot(house, index, db)["valid"]
+
+    plan = _plan(db, temp, {"kind": "open_review_batch", "entries": [{
+        "review_id": house_review, "action": "discard", "file_id": ids["other"],
+        "raw_sha256": _sha(db, ids["other"], ids["house"]), "reason": "the main copy holds it all"}]})
+    result = review_batch.apply_plan(str(db), str(house), str(temp), plan,
+                                     confirm_count=plan["action_count"], confirm_sha=plan["plan_sha256"])
+
+    assert result["index"]["index_updated"] and "warning" not in result["index"]
+    snapshot = scanner.validate_index_snapshot(house, index, db)
+    assert snapshot["valid"], snapshot["reason"]
+    assert ids["other"] not in {entry.get("file_id") for entry in snapshot["entries"]}
 
 
 def test_the_purge_stops_when_the_kept_copy_changed_after_approval(tmp_path, monkeypatch):

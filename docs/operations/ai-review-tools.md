@@ -247,6 +247,7 @@ PYTHONPATH=backend .venv/bin/python $Q merge-apply --plan $M/merge_plan_<rid>.js
 ## 알려진 함정
 
 - **문자열 경로(수정됨).** CLI는 DB 경로를 문자열로 넘긴다. `review_batch.apply_plan`(2026-12-04 `703c4a0`)과 격리 정리 `apply`·관리형 복원의 backup 경로(같은 날)가 문자열에서 멈췄고 고쳤다. 새 진입점은 시작에서 `Path`로 바꾸고, 회귀는 CLI처럼 문자열로 호출한다.
+- **batch apply 뒤 index(수정됨).** `$B apply`가 house 사본을 격리·판정해도 `file_index.json`을 갱신하지 않아, 다음 원버튼이 snapshot을 버리고 house 전체를 스캔했다(약 40초 더, 2026-12-04). 이제 판정·격리·복원이 있던 apply는 끝에 index를 갱신하고 결과의 `index`(`index_updated`·`index_mode`)에 남긴다. 갱신이 실패하면 `index.warning`이 붙고, 변경은 그대로이며 다음 원버튼이 전체 스캔으로 맞춘다.
 - **합본 채택은 격리 정리 계획을 낡게 한다.** `merge-apply`가 원본을 격리하고 보류 item을 합본으로 옮기므로, 그 전에 만든 격리 정리 계획은 `state changed since the plan was made`로 거부된다(삭제 0건). 합본을 먼저 채택하고 정리 계획을 만든다. 새 계획에는 방금 격리된 합본 원본이 증거 재증명을 거쳐 함께 들어오므로 그 수량으로 다시 승인받는다.
 - **짧은 문장(`review-evidence-v2`).** 문장 포함률은 12자 미만 조각도 본문으로 센다(다른 쪽에 있는 짧은 조각은 증거가 못 되므로 고유 구간을 끊지 않고 누락으로도 세지 않는다). 짧은 대사만으로 된 장면도 고유 구간·덩어리로 나오고, `left_only.short_chars`가 그중 짧은 조각의 양이다. v1 산출물의 수치와 다르므로 섞어 쓰지 않는다.
 - **경로.** 계획 파일에는 build·검토 경로가 고정된다. 실행 위치가 달라도 같은 파일을 가리키도록 `review_batch.py`에는 절대 경로(`$PWD/...`)를 넘긴다.
