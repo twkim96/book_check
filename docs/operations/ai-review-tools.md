@@ -42,8 +42,8 @@ push·서버 재시작·사람 판정 뒤집기·`.local_docs/` 밖으로 도서
    - 배치 C: 이전의 둘 다 유지 판정을 뒤집는 버림(`supersedes`). 뒤집는 판정의 메모와 날짜를 보고에 따로 적는다.
    - 다음 배치: 앞 배치가 적용돼야 계획할 수 있는 것(같은 남길 사본의 두 번째 `handover`, 전권 사본이 판본에 들어간 뒤의 나머지 권, `accept`한 파일의 상대 버림). 결정 파일만 만들어 두고 앞 배치 적용 뒤 바로 계획한다.
 4. **계획.** `draft-batch` → `plan`. `plan`이 항목을 거부하면 묻지 말고 그 항목을 빼서 `holds.json`에 거부 메시지와 함께 적고 다시 계획한다. 거부가 도구의 빈틈이면(정당한 판정인데 경로가 없음) 아래 "기능 보강"으로 간다.
-5. **보고하고 멈춤(멈춤 지점 1).** 배치마다 수량(`counts`), 영구 삭제 용량, 인계 방식 수, 뒤집는 판정, `--confirm-count`·`--confirm-plan-sha256`, 열어 둔 쌍의 요약을 한 메시지로 보이고 "A와 C를 모두 승인하는지" 같은 한 질문으로 끝낸다.
-6. **승인 뒤 실행.** 배치마다 직전에 `/api/jobs` 유휴 확인 → `apply --output <작업 폴더의 새 파일>`(승인한 배치 순서대로) → 검증. 공통: 결과 `status`가 `succeeded`, Doctor 0건. 액션마다 끝난 조건이 다르다.
+5. **계획 기록.** 배치마다 수량(`counts`), 영구 삭제 용량, 인계 방식 수, 뒤집는 판정, `--confirm-count`·`--confirm-plan-sha256`, 열어 둔 쌍의 요약을 보고에 남기고 묻지 않고 6으로 간다. 계획이 예상 밖이면(멈춤 지점 1) 그 계획을 보이고 묻는다.
+6. **실행.** 배치마다 직전에 `/api/jobs` 유휴 확인 → `apply --output <작업 폴더의 새 파일>`(배치 순서대로) → 검증. 공통: 결과 `status`가 `succeeded`, Doctor 0건. 액션마다 끝난 조건이 다르다.
    - `discard`: 버린 파일 영구 삭제, 남길 사본의 SHA가 계획의 `raw_sha256` 그대로, 인계했으면 남길 사본이 보호 대표, 관계 `superseded`.
    - `decide`: 관계 `decided`. 입고 대기 파일은 원래 자리로 돌아감(`restored`).
    - `merge`: 서재 합본의 SHA가 계획의 `candidate_sha256`(원본 SHA가 아니다), 원본 격리, 관계 `superseded`.
@@ -166,7 +166,7 @@ PYTHONPATH=backend .venv/bin/python $B plan --batch $PWD/$D/review_batch.json --
 
 거부하는 것: 대표가 아닌 보호 파일, 관리 서재 파일이 아닌 대표, 다른 작품, 대표가 아닌 관리 멤버를 남길 파일로 삼기, 버릴 대표의 판본에 다른 파일이 남음, 두 파일(또는 두 판본) 사이의 패치 이후 사람 판정. 한 배치에서 한 남길 파일이 두 대표를 받거나(`handover`·`transfer`) 두 인계가 같은 판본을 바꾸면 거부한다. `sole_member`는 남길 파일의 판본을 바꾸지 않으므로 여러 권이 한 전권 사본으로 한 배치에 갈 수 있다. 전권 사본이 아직 판본에 없으면 첫 배치에서 한 권만 `handover`로 넘기고, 나머지 권은 다음 배치에서 `sole_member`로 버린다. 패치 이전 `same_work_distinct_variant` 판정은 막지 않으며, 버린 뒤 비활성 파일을 가리킨 채 남는다.
 
-### 3. 승인 뒤 실행
+### 3. 실행
 
 ```bash
 PYTHONPATH=backend .venv/bin/python $B apply --plan $PWD/$D/review_plan.json --confirm-count <N> --confirm-plan-sha256 <SHA>
@@ -248,7 +248,7 @@ PYTHONPATH=backend .venv/bin/python $Q merge-apply --plan $M/merge_plan_<rid>.js
 
 - **문자열 경로(수정됨).** CLI는 DB 경로를 문자열로 넘긴다. `review_batch.apply_plan`(2026-12-04 `703c4a0`)과 격리 정리 `apply`·관리형 복원의 backup 경로(같은 날)가 문자열에서 멈췄고 고쳤다. 새 진입점은 시작에서 `Path`로 바꾸고, 회귀는 CLI처럼 문자열로 호출한다.
 - **batch apply 뒤 index(수정됨).** `$B apply`가 house 사본을 격리·판정해도 `file_index.json`을 갱신하지 않아, 다음 원버튼이 snapshot을 버리고 house 전체를 스캔했다(약 40초 더, 2026-12-04). 이제 판정·격리·복원이 있던 apply는 끝에 index를 갱신하고 결과의 `index`(`index_updated`·`index_mode`)에 남긴다. 갱신이 실패하면 `index.warning`이 붙고, 변경은 그대로이며 다음 원버튼이 전체 스캔으로 맞춘다.
-- **합본 채택은 격리 정리 계획을 낡게 한다.** `merge-apply`가 원본을 격리하고 보류 item을 합본으로 옮기므로, 그 전에 만든 격리 정리 계획은 `state changed since the plan was made`로 거부된다(삭제 0건). 합본을 먼저 채택하고 정리 계획을 만든다. 새 계획에는 방금 격리된 합본 원본이 증거 재증명을 거쳐 함께 들어오므로 그 수량으로 다시 승인받는다.
+- **합본 채택은 격리 정리 계획을 낡게 한다.** `merge-apply`가 원본을 격리하고 보류 item을 합본으로 옮기므로, 그 전에 만든 격리 정리 계획은 `state changed since the plan was made`로 거부된다(삭제 0건). 합본을 먼저 채택하고 정리 계획을 만든다. 새 계획에는 방금 격리된 합본 원본이 증거 재증명을 거쳐 함께 들어오므로 새 계획의 수량과 확인값을 기록하고 실행한다.
 - **짧은 문장(`review-evidence-v2`).** 문장 포함률은 12자 미만 조각도 본문으로 센다(다른 쪽에 있는 짧은 조각은 증거가 못 되므로 고유 구간을 끊지 않고 누락으로도 세지 않는다). 짧은 대사만으로 된 장면도 고유 구간·덩어리로 나오고, `left_only.short_chars`가 그중 짧은 조각의 양이다. v1 산출물의 수치와 다르므로 섞어 쓰지 않는다.
 - **경로.** 계획 파일에는 build·검토 경로가 고정된다. 실행 위치가 달라도 같은 파일을 가리키도록 `review_batch.py`에는 절대 경로(`$PWD/...`)를 넘긴다.
 - **일시적인 두 번째 링크.** 동기화 서비스가 방금 서재에 들어간 파일에 잠깐 두 번째 링크를 둔다. Doctor는 `unsafe_file_link`로 본다. 스캔과 합본 채택은 링크가 하나가 될 때까지(최대 60초) 기다린 뒤 Doctor를 다시 돌린다. 계속 남으면 실제 하드 링크이니 멈추고 보고한다.
