@@ -1422,6 +1422,16 @@ def main(argv=None):
                                  "were recorded (purge proves its originals again from it)")
     merge_proof.add_argument("--build", required=True, help="merge build report")
     merge_proof.add_argument("--review", required=True, help="the accepted merge_join_review it was adopted with")
+    amend_plan = sub.add_parser("merge-amend-plan", help="re-prove a merge's quarantined originals; with "
+                                "--request, add disposable spans to its proof (read-only)")
+    amend_plan.add_argument("--candidate", required=True, help="candidate SHA-256 or its first 16+ hex")
+    amend_plan.add_argument("--request", help="merge_proof_amendment_request JSON")
+    amend_plan.add_argument("--output", help="new file to write (never overwritten)")
+    amend_apply = sub.add_parser("merge-amend-apply", help="record an approved proof amendment (write once)")
+    amend_apply.add_argument("--plan", required=True)
+    amend_apply.add_argument("--request", required=True)
+    amend_apply.add_argument("--confirm-count", type=int, required=True)
+    amend_apply.add_argument("--confirm-plan-sha256", required=True)
     pair_parser = sub.add_parser("pair-packet", help="bounded AI packet for one file pair (read-only)")
     pair_parser.add_argument("--cache", default=str(CONTENT_MAP_DB))
     pair_parser.add_argument("--left", required=True)
@@ -1469,9 +1479,16 @@ def main(argv=None):
                     confirm_plan_sha256=args.confirm_plan_sha256)
             _write_output(payload, getattr(args, "output", None))
             return 0 if payload.get("status", "succeeded") == "succeeded" else 1
-        if args.command in ("merge-suggest", "merge-build", "merge-plan", "merge-apply", "merge-record-proof"):
+        if args.command in ("merge-suggest", "merge-build", "merge-plan", "merge-apply", "merge-record-proof",
+                            "merge-amend-plan", "merge-amend-apply"):
             import merge_candidates
-            if args.command == "merge-record-proof":
+            if args.command == "merge-amend-plan":
+                payload = merge_candidates.amend_plan(args.db, args.candidate, args.request)
+            elif args.command == "merge-amend-apply":
+                payload = merge_candidates.amend_apply(args.db, args.plan, args.request,
+                                                       confirm_count=args.confirm_count,
+                                                       confirm_plan_sha256=args.confirm_plan_sha256)
+            elif args.command == "merge-record-proof":
                 payload = merge_candidates.record_adopted_proof(args.db, args.build, args.review)
             elif args.command == "merge-suggest":
                 payload = merge_candidates.suggest(args.db, args.base, args.donor)

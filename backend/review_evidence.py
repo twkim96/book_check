@@ -498,6 +498,37 @@ def _found_elsewhere(body, folded_candidate):
     return round(sum(probe in folded_candidate for probe in probes) / len(probes), 3) if probes else 1.0
 
 
+def gap_ranges(text, missing, folded_candidate):
+    """Missing line numbers as readable ranges (blank lines join a range).
+
+    Each range has 1-based ``lines`` (as in ``disposable_spans``), normalized
+    ``chars``, ``found_elsewhere``, its text (long ones cut in the middle) and
+    the two non-blank lines before and after.
+    """
+    import merge_candidates
+
+    lines = text.splitlines()
+    ranges = []
+    for number in sorted(missing):
+        last = ranges[-1]["lines"][1] if ranges else None
+        if last is not None and all(not lines[n - 1].strip() for n in range(last + 1, number)):
+            ranges[-1]["lines"][1] = number
+        else:
+            ranges.append({"lines": [number, number]})
+    for item in ranges:
+        first, last = item["lines"]
+        body = "\n".join(lines[first - 1:last])
+        before = [line for line in lines[max(0, first - 6):first - 1] if line.strip()][-2:]
+        after = [line for line in lines[last:last + 5] if line.strip()][:2]
+        item.update({
+            "chars": len(merge_candidates._normalized(body)),
+            "found_elsewhere": _found_elsewhere(body, folded_candidate),
+            "text": body if len(body) <= GAP_TEXT_CHARS
+            else body[:GAP_TEXT_CHARS // 2] + "\n[...]\n" + body[-GAP_TEXT_CHARS // 2:],
+            "before": before, "after": after})
+    return ranges
+
+
 def merge_gaps(state_db, build_path, review_path=None):
     """The lines of each original a built candidate does not cover.
 
@@ -531,27 +562,8 @@ def merge_gaps(state_db, build_path, review_path=None):
         held = merge_candidates._held_lines(manifest, text) if file_id == base else frozenset()
         coverage = merge_candidates._coverage(text, candidate, waived.get(file_id, frozenset()), missing,
                                               held_lines=held)
-        lines = text.splitlines()
-        ranges = []
-        for number in sorted(missing):
-            last = ranges[-1]["lines"][1] if ranges else None
-            if last is not None and all(not lines[n - 1].strip() for n in range(last + 1, number)):
-                ranges[-1]["lines"][1] = number
-            else:
-                ranges.append({"lines": [number, number]})
-        for item in ranges:
-            first, last = item["lines"]
-            body = "\n".join(lines[first - 1:last])
-            before = [line for line in lines[max(0, first - 6):first - 1] if line.strip()][-2:]
-            after = [line for line in lines[last:last + 5] if line.strip()][:2]
-            item.update({
-                "chars": len(merge_candidates._normalized(body)),
-                "found_elsewhere": _found_elsewhere(body, folded_candidate),
-                "text": body if len(body) <= GAP_TEXT_CHARS
-                else body[:GAP_TEXT_CHARS // 2] + "\n[...]\n" + body[-GAP_TEXT_CHARS // 2:],
-                "before": before, "after": after})
         sources.append({"file_id": file_id, "raw_sha256": shas[file_id], "coverage": coverage,
-                        "ranges": ranges})
+                        "ranges": gap_ranges(text, missing, folded_candidate)})
     return {"kind": "merge_gaps", "version": EVIDENCE_VERSION, "candidate_sha256": report["candidate_sha256"],
             "sources": sources}
 

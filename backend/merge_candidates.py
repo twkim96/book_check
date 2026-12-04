@@ -710,49 +710,77 @@ def record_adopted_proof(state_db, build_path, review_path):
             "proof_path": str(path), "quarantine_events": adopted}
 
 
-def _load_proof(state_db, reason):
-    prefix = reason[len(MERGE_REASON_PREFIX):]
-    if not re.fullmatch(r"[0-9a-f]{16}", prefix):
-        return None
+def _proof_paths(state_db, prefix):
     directory = proof_dir(state_db)
-    paths = sorted(directory.glob(f"{prefix}*.json")) if directory.is_dir() else []
+    if not directory.is_dir():
+        return [], []
+    names = sorted(path.name for path in directory.iterdir())
+    proofs = [directory / n for n in names if re.fullmatch(prefix + r"[0-9a-f]{%d}\.json" % (64 - len(prefix)), n)]
+    return proofs, directory
+
+
+def _load_proof(state_db, reason_or_candidate):
+    """The adoption proof of a candidate (a reason or a candidate SHA/prefix), or None."""
+    value = str(reason_or_candidate)
+    prefix = value[len(MERGE_REASON_PREFIX):] if value.startswith(MERGE_REASON_PREFIX) else value
+    if not re.fullmatch(r"[0-9a-f]{16,64}", prefix):
+        return None
+    paths, _directory = _proof_paths(state_db, prefix)
     if len(paths) != 1:
         return None
     proof = _load(paths[0])
-    if proof.get("kind") != "merge_proof" or not str(proof.get("candidate_sha256", "")).startswith(prefix) \
-            or paths[0].name != f"{proof['candidate_sha256']}.json" \
+    if proof.get("kind") != "merge_proof" or paths[0].name != f"{proof.get('candidate_sha256')}.json" \
             or _canonical(proof.get("manifest")) != proof.get("manifest_sha256"):
         raise QuarantineReviewError("merge proof is malformed")
     return proof
 
 
-def purge_problems(conn, state_db, reason, *, file_id, quarantine_path, keep_file_id):
-    """Why a merge original in quarantine may not be purged (empty: proved again).
+def _amendment_sha(candidate_sha256, proof_sha256, spans, reason):
+    return _canonical({"candidate_sha256": candidate_sha256, "proof_sha256": proof_sha256,
+                       "disposable_spans": spans, "reason": reason})
 
-    Adoption proved the original's lines in the merged copy; a purge is final,
-    so the proof is redone now against the file the item defers to, with the
-    spans the join review waived, and every removal cut from the base is
-    proved again in its holder, which must still be an active house file with
-    the recorded bytes.
-    """
-    try:
-        proof = _load_proof(state_db, reason)
-    except QuarantineReviewError:
-        return ["merge_proof_invalid"]
-    if proof is None:
-        return ["merge_proof_missing"]
+
+def _amendments(state_db, proof):
+    """Approved amendments of a proof, validated (each adds disposable spans)."""
+    directory = proof_dir(state_db)
+    candidate = proof["candidate_sha256"]
+    proof_sha = _canonical(proof)
+    result = []
+    for path in sorted(directory.glob(f"{candidate}.amend-*.json")):
+        amendment = _load(path)
+        if amendment.get("kind") != "merge_proof_amendment" or amendment.get("candidate_sha256") != candidate \
+                or amendment.get("proof_sha256") != proof_sha \
+                or amendment.get("plan_sha256") != _amendment_sha(
+                    candidate, proof_sha, amendment.get("disposable_spans"), amendment.get("reason")) \
+                or path.name != f"{candidate}.amend-{amendment['plan_sha256'][:16]}.json":
+            raise QuarantineReviewError(f"merge proof amendment is malformed: {path.name}")
+        result.append(amendment)
+    return result
+
+
+def _proof_disposable(proof, amendments):
+    """{file_id: {line: kind}} of the join review's spans, then each amendment's."""
+    spans = list(proof["disposable_spans"])
+    for amendment in amendments:
+        spans += amendment["disposable_spans"]
+    return _disposable_lines({"disposable_spans": spans},
+                             {fid: s["raw_sha256"] for fid, s in proof["sources"].items()})
+
+
+def _reprove(conn, proof, disposable, *, file_id, quarantine_path, keep_file_id, missing=None):
+    """(problems, coverage, original text, keep text) for one quarantined merge original."""
     row, keep = _file_row(conn, file_id), _file_row(conn, keep_file_id) if keep_file_id else None
     source = proof["sources"].get(file_id)
     if source is None or row is None or row["fp_raw_sha256"] != source["raw_sha256"]:
-        return ["merge_proof_other_bytes"]
+        return ["merge_proof_other_bytes"], None, None, None
     if keep is None or not keep["active"] or keep["source"] != "house" or not keep["fp_raw_sha256"]:
-        return ["merge_keep_not_in_house"]
+        return ["merge_keep_not_in_house"], None, None, None
     try:
         text, _ = _read_exact(quarantine_path, source["encoding"], source["raw_sha256"], file_id)
         keep_text, _ = _read_exact(keep["canonical_path"], keep["fp_encoding"], keep["fp_raw_sha256"],
                                    keep_file_id)
     except (QuarantineReviewError, OSError, RuntimeError):
-        return ["merge_proof_unreadable"]
+        return ["merge_proof_unreadable"], None, None, None
     manifest, problems, held_lines = proof["manifest"], [], frozenset()
     if file_id == manifest["base"]["file_id"]:
         held_lines = _held_lines(manifest, text)
@@ -766,15 +794,134 @@ def purge_problems(conn, state_db, reason, *, file_id, quarantine_path, keep_fil
             held = _coverage(text[removal["start"]:removal["end"]], holder_text)
             if not held["covered"] or held["revision_chars"] > held["source_chars"] * MAX_REVISION_SHARE:
                 problems.append("merge_holder_lacks_text")
-    try:
-        disposable = _disposable_lines({"disposable_spans": proof["disposable_spans"]},
-                                       {fid: s["raw_sha256"] for fid, s in proof["sources"].items()})
-    except QuarantineReviewError:
-        return ["merge_proof_invalid"]
-    problem = _coverage_problem(_coverage(text, keep_text, disposable.get(file_id, {}), held_lines=held_lines))
+    coverage = _coverage(text, keep_text, disposable.get(file_id, {}), missing, held_lines=held_lines)
+    problem = _coverage_problem(coverage)
     if problem:
         problems.append(f"merge_{problem}")
-    return sorted(set(problems))
+    return sorted(set(problems)), coverage, text, keep_text
+
+
+def purge_problems(conn, state_db, reason, *, file_id, quarantine_path, keep_file_id):
+    """Why a merge original in quarantine may not be purged (empty: proved again).
+
+    Adoption proved the original's lines in the merged copy; a purge is final,
+    so the proof is redone now against the file the item defers to, with the
+    spans the join review waived (and approved amendments added), and every
+    removal cut from the base is proved again in its holder, which must still
+    be an active house file with the recorded bytes.
+    """
+    try:
+        proof = _load_proof(state_db, reason)
+        if proof is None:
+            return ["merge_proof_missing"]
+        disposable = _proof_disposable(proof, _amendments(state_db, proof))
+    except QuarantineReviewError:
+        return ["merge_proof_invalid"]
+    return _reprove(conn, proof, disposable, file_id=file_id, quarantine_path=quarantine_path,
+                    keep_file_id=keep_file_id)[0]
+
+
+def amend_plan(state_db, candidate, request_path=None):
+    """Read-only: re-prove a merge's quarantined originals, with an amendment request.
+
+    Without a request it lists what each original still misses (the lines to
+    read). A request ``{"kind": "merge_proof_amendment_request",
+    "candidate_sha256", "reason", "disposable_spans": [...]}`` names more
+    disposable spans (same form and kinds as a join review) on originals still
+    in quarantine; it is applicable only when every original it names is then
+    proved. Spans are only ever added.
+    """
+    import review_evidence
+
+    proof = _load_proof(state_db, candidate)
+    if proof is None:
+        raise QuarantineReviewError("no adoption proof for this candidate (merge-record-proof first)")
+    amendments = _amendments(state_db, proof)
+    proof_sha = _canonical(proof)
+    reason_key = MERGE_REASON_PREFIX + proof["candidate_sha256"][:16]
+    request, spans, problems = None, [], []
+    if request_path:
+        request = _load(request_path)
+        spans = request.get("disposable_spans")
+        if request.get("kind") != "merge_proof_amendment_request" \
+                or request.get("candidate_sha256") != proof["candidate_sha256"]:
+            raise QuarantineReviewError("the request must be a merge_proof_amendment_request of this candidate")
+        if not str(request.get("reason") or "").strip() or not isinstance(spans, list) or not spans:
+            raise QuarantineReviewError("the request needs a reason and at least one disposable span")
+        _disposable_lines({"disposable_spans": spans},
+                          {fid: s["raw_sha256"] for fid, s in proof["sources"].items()})
+    current = _proof_disposable(proof, amendments)
+    amended = _proof_disposable(proof, amendments + ([{"disposable_spans": spans}] if spans else []))
+    conn = quarantine_review.open_readonly(state_db)
+    try:
+        rows = conn.execute(
+            "SELECT i.operation_id, o.file_id, o.quarantine_path, o.dest_path, "
+            "COALESCE(i.current_keep_file_id, o.keep_file_id) AS keep_file_id FROM quarantine_items i "
+            "JOIN operations o ON o.operation_id = i.operation_id "
+            "WHERE i.state = 'cleared' AND i.state_reason = ? ORDER BY i.operation_id", (reason_key,)).fetchall()
+        items = []
+        for row in rows:
+            path = row["quarantine_path"] or row["dest_path"]
+            before = _reprove(conn, proof, current, file_id=row["file_id"], quarantine_path=path,
+                              keep_file_id=row["keep_file_id"])
+            missing = []
+            after = _reprove(conn, proof, amended, file_id=row["file_id"], quarantine_path=path,
+                             keep_file_id=row["keep_file_id"], missing=missing)
+            keep = _file_row(conn, row["keep_file_id"])
+            item = {"operation_id": row["operation_id"], "file_id": row["file_id"],
+                    "raw_sha256": proof["sources"].get(row["file_id"], {}).get("raw_sha256"),
+                    "keep_file_id": row["keep_file_id"], "keep_raw_sha256": keep["fp_raw_sha256"] if keep else None,
+                    "problems": before[0], "coverage": before[1],
+                    "amended_problems": after[0], "amended_coverage": after[1]}
+            if missing and after[2] is not None:
+                item["gaps"] = review_evidence.gap_ranges(after[2], missing, _normalized(after[3]))
+            items.append(item)
+    finally:
+        conn.close()
+    quarantined = {item["file_id"] for item in items}
+    for span in spans:
+        if span["file_id"] not in quarantined:
+            problems.append(f"not_a_quarantined_original:{span['file_id']}")
+    named = {span["file_id"] for span in spans}
+    for item in items:
+        if item["file_id"] in named and item["amended_problems"]:
+            problems.append(f"still_not_proved:{item['file_id']}")
+    plan = {
+        "kind": "merge_proof_amendment_plan", "tool_version": TOOL_VERSION,
+        "candidate_sha256": proof["candidate_sha256"], "proof_sha256": proof_sha,
+        "amendments": len(amendments), "request_reason": request.get("reason") if request else None,
+        "disposable_spans": spans, "items": items, "blocked_reasons": sorted(set(problems)),
+        "action_count": 1 if spans else 0,
+    }
+    plan["amendment_sha256"] = _amendment_sha(proof["candidate_sha256"], proof_sha, spans, plan["request_reason"])
+    plan["plan_sha256"] = _canonical({
+        "amendment_sha256": plan["amendment_sha256"], "blocked_reasons": plan["blocked_reasons"],
+        "items": [(i["operation_id"], i["file_id"], i["raw_sha256"], i["keep_file_id"], i["keep_raw_sha256"],
+                   i["problems"], i["amended_problems"]) for i in items]})
+    plan["apply_available"] = bool(spans) and not plan["blocked_reasons"]
+    return plan
+
+
+def amend_apply(state_db, plan_path, request_path, *, confirm_count, confirm_plan_sha256):
+    """Write the approved amendment (write once) after re-planning it."""
+    submitted = _load(plan_path)
+    plan = amend_plan(state_db, submitted.get("candidate_sha256", ""), request_path)
+    if plan["plan_sha256"] != submitted.get("plan_sha256") or plan["plan_sha256"] != confirm_plan_sha256 \
+            or confirm_count != plan["action_count"]:
+        raise QuarantineReviewError("amendment confirmation is stale; plan again")
+    if not plan["apply_available"]:
+        raise QuarantineReviewError("amendment plan is blocked: " + ",".join(plan["blocked_reasons"]))
+    amendment = {
+        "kind": "merge_proof_amendment", "tool_version": TOOL_VERSION,
+        "candidate_sha256": plan["candidate_sha256"], "proof_sha256": plan["proof_sha256"],
+        "disposable_spans": plan["disposable_spans"], "reason": plan["request_reason"],
+        "plan_sha256": plan["amendment_sha256"], "approved_plan_sha256": plan["plan_sha256"],
+    }
+    path = proof_dir(state_db) / f"{plan['candidate_sha256']}.amend-{plan['amendment_sha256'][:16]}.json"
+    _write_new(path, (json.dumps(amendment, ensure_ascii=False, indent=1, sort_keys=True) + "\n").encode())
+    return {"kind": "merge_proof_amendment_result", "status": "succeeded", "amendment_path": str(path),
+            "candidate_sha256": plan["candidate_sha256"],
+            "proved": [i["file_id"] for i in plan["items"] if not i["amended_problems"]]}
 
 
 def _lines_with_offsets(text):

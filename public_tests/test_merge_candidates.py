@@ -692,3 +692,77 @@ def test_a_merge_original_is_proved_again_against_the_keep_it_defers_to_now(tmp_
     finally:
         conn.close()
     assert problems == {fx["ids"]["base"]: [], fx["ids"]["donor"]: ["merge_not_fully_covered"]}
+
+
+def test_an_approved_amendment_adds_disposable_spans_the_join_review_missed(tmp_path):
+    a, c, e = (_scene(n, 300) for n in ("공통", "기준", "끝"))
+    b, note = _distinct_scene("추가", 300), _distinct_scene("후기", 60)
+    fx = _house(tmp_path, {"base": ("작품 1-9.txt", a + c + e), "donor": ("작품 1-9 다른본.txt", a + b + note + e)})
+    _verdicts(fx, "base", ["donor"])
+    report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", _manifest(
+        fx, "base", [(len(a + c), "donor", [[len(a), len(a + b)]])])), fx["private"])
+    span = {"file_id": fx["ids"]["donor"], "raw_sha256": fx["shas"]["donor"], "lines": [601, 660],
+            "kind": "afterword", "reason": "작가 후기"}
+    review = _write(fx["private"] / "review.json", {
+        "kind": "merge_join_review", "candidate_sha256": report["candidate_sha256"], "accepted": True,
+        "reason": "경계 확인", "disposable_spans": [span]})
+    plan = merge_candidates.build_plan(fx["state_db"], report["report_path"], review, temp_dir=fx["temp"])
+    plan_path = _write(fx["private"] / "plan.json", plan)
+    result = merge_candidates.apply(fx["state_db"], plan_path, report["report_path"], review, house_dir=fx["house"],
+                                    temp_dir=fx["temp"], index_path=tmp_path / "index.json",
+                                    confirm_count=plan["action_count"], confirm_plan_sha256=plan["plan_sha256"])
+    assert len(result["quarantined"]) == 2
+    # A proof kept from a join review that did not name the afterword (as
+    # the proofs backfilled for merges adopted under the older check).
+    proof_path = merge_candidates.proof_dir(fx["state_db"]) / f"{report['candidate_sha256']}.json"
+    proof = json.loads(proof_path.read_text(encoding="utf-8"))
+    proof_path.write_text(json.dumps({**proof, "disposable_spans": []}, ensure_ascii=False), encoding="utf-8")
+    donor = fx["ids"]["donor"]
+    assert _purge_reasons(fx, result)[donor] == ["merge_not_fully_covered"]
+
+    listing = merge_candidates.amend_plan(fx["state_db"], report["candidate_sha256"][:16])
+    gaps = next(i for i in listing["items"] if i["file_id"] == donor)["gaps"]
+    assert [g["lines"] for g in gaps] == [[601, 660]] and not listing["apply_available"]
+
+    request = _write(fx["private"] / "amend.json", {
+        "kind": "merge_proof_amendment_request", "candidate_sha256": report["candidate_sha256"],
+        "reason": "합류 검토가 빠뜨린 후기", "disposable_spans": [span]})
+    amend = merge_candidates.amend_plan(fx["state_db"], report["candidate_sha256"], request)
+    assert amend["apply_available"] and amend["action_count"] == 1
+    assert next(i for i in amend["items"] if i["file_id"] == donor)["amended_problems"] == []
+    amend_path = _write(fx["private"] / "amend-plan.json", amend)
+    with pytest.raises(QuarantineReviewError, match="stale"):
+        merge_candidates.amend_apply(fx["state_db"], amend_path, request, confirm_count=1,
+                                     confirm_plan_sha256="0" * 64)
+    applied = merge_candidates.amend_apply(fx["state_db"], amend_path, request, confirm_count=1,
+                                           confirm_plan_sha256=amend["plan_sha256"])
+    assert donor in applied["proved"]
+    assert _purge_reasons(fx, result) == {fx["ids"]["base"]: [], donor: []}
+    with pytest.raises(QuarantineReviewError, match="stale"):     # the plan now includes it
+        merge_candidates.amend_apply(fx["state_db"], amend_path, request, confirm_count=1,
+                                     confirm_plan_sha256=amend["plan_sha256"])
+
+    # An amendment edited after its approval is refused, and purge waits.
+    amendment_path = applied["amendment_path"]
+    edited = json.loads(open(amendment_path, encoding="utf-8").read())
+    edited["disposable_spans"][0]["lines"] = [1, 660]
+    open(amendment_path, "w", encoding="utf-8").write(json.dumps(edited, ensure_ascii=False))
+    assert _purge_reasons(fx, result)[donor] == ["merge_proof_invalid"]
+
+
+def test_an_amendment_must_prove_the_originals_it_names_and_only_quarantined_ones(tmp_path):
+    a, e = _scene("본편", 300), _scene("본편 뒤", 300)
+    foreign = _distinct_scene("다른 작품", 300)
+    fx = _house(tmp_path, {"base": ("작품 1-9.txt", a + foreign + e),
+                           "holder": ("다른 작품 1-5.txt", _scene("앞", 50) + foreign + _scene("뒤", 50))})
+    report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", _removal_manifest(
+        fx, "base", len(a), len(a + foreign), "holder")), fx["private"])
+    _adopt(fx, report, tmp_path)
+    fx["paths"]["holder"].write_text(_scene("앞", 50), encoding="utf-8")       # holder lost the passage
+    request = _write(fx["private"] / "amend.json", {
+        "kind": "merge_proof_amendment_request", "candidate_sha256": report["candidate_sha256"],
+        "reason": "r", "disposable_spans": [{"file_id": fx["ids"]["base"], "raw_sha256": fx["shas"]["base"],
+                                              "lines": [1, 2], "kind": "notice", "reason": "r"}]})
+    plan = merge_candidates.amend_plan(fx["state_db"], report["candidate_sha256"], request)
+    assert plan["blocked_reasons"] == [f"still_not_proved:{fx['ids']['base']}"]
+    assert not plan["apply_available"]
