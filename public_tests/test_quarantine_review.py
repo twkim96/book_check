@@ -100,11 +100,15 @@ def _items(report):
 
 def _tree_state(root):
     # A WAL reader only updates read marks in ``-shm`` (shared memory); the
-    # DB file, ``-wal`` and every book file must stay byte-identical.
+    # DB file, ``-wal`` and every book file must stay byte-identical. An empty
+    # ``-wal`` holds no writes: a SQLite build that removes it when the last
+    # writer closes (not Apple's) has a reader create it again, empty. A
+    # write still shows, as frames in ``-wal`` or a changed DB file.
     return {
         str(p): (p.stat().st_size, p.stat().st_mtime_ns, _sha(p))
         for p in sorted(Path(root).rglob("*"))
         if p.is_file() and not p.name.endswith("-shm")
+        and not (p.name.endswith("-wal") and p.stat().st_size == 0)
     }
 
 

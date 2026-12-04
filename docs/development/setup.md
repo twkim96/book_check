@@ -2,10 +2,10 @@
 
 ## 기준 환경
 
-CI는 Python 3.12, Node 22를 사용하며 Python은 Ubuntu/macOS에서 검증한다. 의존성 범위는 `requirements*.txt`, `library_frontend/package.json`과 lockfile이 기준이다. 이 저장소는 `.venv`를 사용한다. 루트에 있는 호환 실행기 또는 `PYTHONPATH=backend` top-level import 경로로 실행한다. `dedup_decisions.py`, `dedup_recover.py`, `restore_suspects.py`, `run_house_cleanup_once.py`는 루트 실행기가 없으므로 `backend/`의 실제 경로를 사용한다.
+CI는 Python 3.12, Node 22를 사용하며 Python은 Ubuntu/macOS에서 검증한다. 의존성 범위는 `requirements*.txt`, `library_frontend/package.json`과 lockfile이 기준이다. 이 저장소는 `.venv`를 사용한다. 운영 `.venv`는 Homebrew Python 3.14로 만든다(2026-12-04에 Command Line Tools 3.9에서 전환, 전체 회귀 같은 결과, auditor·index 로드 10~20% 빠름). 서버(PM2)와 control server 설정은 경로 `.venv/bin/python`만 가리키므로 내용만 바꾸면 된다. 이전 환경은 `.venv39`에 남겨 두었고, 되돌릴 때는 서버를 멈추고 두 폴더 이름을 바꾼 뒤 재시작한다. SQLite 빌드에 따라 마지막 writer가 닫을 때 `-wal`·`-shm`을 남기는지가 다르다(macOS 기본은 남김, Homebrew는 지움). 읽기 전용 연결은 지워진 `-wal`을 빈 파일로 다시 만든다. 루트에 있는 호환 실행기 또는 `PYTHONPATH=backend` top-level import 경로로 실행한다. `dedup_decisions.py`, `dedup_recover.py`, `restore_suspects.py`, `run_house_cleanup_once.py`는 루트 실행기가 없으므로 `backend/`의 실제 경로를 사용한다.
 
 ```bash
-python3 -m venv .venv
+/opt/homebrew/bin/python3.14 -m venv .venv   # PATH의 python3가 pyenv·anaconda일 수 있어 경로로 지정
 .venv/bin/python -m pip install -r requirements-dev.txt
 npm --prefix library_frontend ci
 ```
