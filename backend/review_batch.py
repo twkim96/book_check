@@ -383,6 +383,7 @@ def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sh
         raise ReviewBatchError("confirmation does not match the plan")
     # The CLI passes strings; the managed purge and adoption take paths.
     state_db, house_dir, temp_dir = Path(state_db), Path(house_dir), Path(temp_dir)
+    index_path = Path(index_path) if index_path else FILE_INDEX
     batch_label = f"review-batch-{confirm_sha[:12]}"
     with mutation_lock_for_roots(house_dir, temp_dir, "review-batch"):
         conn = decision_store.connect_state_db(state_db)
@@ -437,7 +438,7 @@ def apply_plan(state_db, house_dir, temp_dir, plan, *, confirm_count, confirm_sh
         finally:
             conn.close()
         purged = _purge_discards(state_db, house_dir, temp_dir, discards, quarantined)
-        adopted = [_adopt_merge(state_db, house_dir, temp_dir, index_path or FILE_INDEX, step)
+        adopted = [_adopt_merge(state_db, house_dir, temp_dir, index_path, step)
                    for step in merges]
         moved = []
         for step in current["entries"]:

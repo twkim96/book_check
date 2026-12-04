@@ -437,8 +437,9 @@ def test_a_merge_step_adopts_the_merge_of_a_held_copy_in_the_same_approval(tmp_p
         conn.close()
     assert plan["counts"]["merge"] == 1
     assert plan["entries"][0]["merge_quarantine"] == sorted(ids.values())
-    result = review_batch.apply_plan(db, house, temp, plan, confirm_count=plan["action_count"],
-                                     confirm_sha=plan["plan_sha256"], index_path=tmp_path / "index.json")
+    # String paths, as the CLI passes them (the index path once failed the refresh).
+    result = review_batch.apply_plan(str(db), str(house), str(temp), plan, confirm_count=plan["action_count"],
+                                     confirm_sha=plan["plan_sha256"], index_path=str(tmp_path / "index.json"))
 
     [merged] = result["merged"]
     assert merged["status"] == "succeeded", merged["problems"]
