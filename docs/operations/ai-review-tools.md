@@ -38,7 +38,7 @@ push·서버 재시작·사람 판정 뒤집기·`.local_docs/` 밖으로 도서
 1. **근거.** `gather` → `coverage` → `triage` → `packet`(아래 "1. 근거 모으기"). TXT 합본 후보가 있으면 `merge-trial`도 백그라운드로 돌려 둔다(수십 분 걸린다).
 2. **판정.** 분류를 이 순서로 읽는다: `discard_candidate` → `guarded` → `read_needed`·`keep_would_be_lossy` → `low_overlap`·`partial_overlap` → `keep_not_in_house` → `merge_candidate`(`merge-trial` 결과로) → `epub` → `read_error`. 쌍마다 결과 하나를 낸다: `discard`·`decide`·`merge`·`accept`·`extract`, 또는 열어 둠. 섞인 다른 작품의 글을 찾으면 아래 "합류 검토 기준"의 분기(`extract`·`removals`)를 따른다. 판정 기준은 [AI 직접 검토 운영](ai-review.md#판정-지침-가치-있는-내용과-버려도-되는-차이-2026-12-01)과 아래 표다. 애매하면 묻지 말고 지우지 않는 쪽(`decide`나 열어 둠)을 고른다.
 3. **배치 나누기.** 결정 파일을 다음처럼 나눈다.
-   - 배치 A: 일반 판정(`decide`·`discard`·`accept`·`merge`·`extract`).
+   - 배치 A: 일반 판정(`decide`·`discard`·`accept`·`merge`·`extract`·`human`).
    - 배치 C: 이전의 둘 다 유지 판정을 뒤집는 버림(`supersedes`). 뒤집는 판정의 메모와 날짜를 보고에 따로 적는다.
    - 다음 배치: 앞 배치가 적용돼야 계획할 수 있는 것(같은 남길 사본의 두 번째 `handover`, 전권 사본이 판본에 들어간 뒤의 나머지 권, `accept`한 파일의 상대 버림). 결정 파일만 만들어 두고 앞 배치 적용 뒤 바로 계획한다.
 4. **계획.** `draft-batch` → `plan`. `plan`이 항목을 거부하면 묻지 말고 그 항목을 빼서 `holds.json`에 거부 메시지와 함께 적고 다시 계획한다. 거부가 도구의 빈틈이면(정당한 판정인데 경로가 없음) 아래 "기능 보강"으로 간다.
@@ -55,6 +55,8 @@ push·서버 재시작·사람 판정 뒤집기·`.local_docs/` 밖으로 도서
 ### 열어 두는 쌍과 `holds.json`
 
 다음은 판정하지 않고 열어 둔다. 작업 폴더의 `holds.json`에 `{"review_id", "reason", "needs", "raw_sha256": {file_id: SHA}, "evidence_version"}`로 적어 다음 에이전트가 같은 바이트를 다시 읽지 않게 한다(`needs`: `human_needed`·`tool_missing`·`revision_over_cap`·`person_decision`·`reread_after_change`). SHA는 `gather`가 낸 두 파일의 값이다.
+
+`holds.json`은 다음 에이전트용 비공개 메모일 뿐이라 대시보드·검토 화면은 그 관계를 계속 `AI 검토 대기`로 센다. `needs`가 `human_needed`인 쌍은 같은 배치에 `human` 동작(`review_id`, `raw_sha256`, `reason`, `classification`, `evidence_path`, `evidence_sha256`)으로 넣는다. 승인하면 그 관계에 `human` 경로의 AI 의견(`ai_review_assessment`)이 두 파일의 바이트·증거 파일 SHA에 묶여 기록되고, 화면에서 `사람 확인`으로 넘어간다. 판정(`decisions`)은 만들지 않고 파일도 옮기지 않는다. 파일이 바뀌면 경로가 사라져 다시 AI 대기가 된다. 이미 있는 둘 다 유지 판정과 같은 쌍의 관계는 다음 원버튼이 `superseded`로 닫으므로 넘기지 않아도 된다(2026-12-04 운영: `person_decision` 3건과 배열 차이 메모 2건이 이렇게 닫혔다).
 
 | 경우 | `needs` |
 | --- | --- |

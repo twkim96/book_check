@@ -84,7 +84,7 @@ def _plan(db, temp, batch, house_dir=None):
 def test_approved_batch_decides_and_permanently_deletes_the_discard(tmp_path):
     db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
     plan = _plan(db, temp, _batch(db, ids, held_review, house_review))
-    assert plan["counts"] == {"decide": 1, "discard": 1, "accept": 0, "merge": 0, "extract": 0}
+    assert plan["counts"] == {"decide": 1, "discard": 1, "accept": 0, "merge": 0, "extract": 0, "human": 0}
     held_path = temp / "가상 작품 1-100.txt"
     # The plan names the permanent deletion and the copy that survives it.
     assert [(item["file_id"], item["keep_file_id"]) for item in plan["purge"]] == [(ids["held"], ids["house"])]
@@ -1026,3 +1026,54 @@ def test_a_representative_is_never_discarded_across_works_or_against_a_person(tm
         conn.close()
     with pytest.raises(review_batch.ReviewBatchError, match="person's decision"):
         _plan(db, temp, _discard_other(db, ids, again, "other", "house"))
+
+
+def _human_entry(db, ids, review, evidence):
+    import hashlib
+    return {"review_id": review, "action": "human", "classification": "human_needed",
+            "raw_sha256": _sha(db, ids["other"], ids["house"]),
+            "reason": "which translation to keep is a person's choice",
+            "evidence_path": str(evidence), "evidence_sha256": hashlib.sha256(evidence.read_bytes()).hexdigest()}
+
+
+def test_a_relation_the_ai_sends_to_a_person_shows_as_a_human_check(tmp_path):
+    # A hold kept only in the AI's private notes left the dashboard counting
+    # the relation as AI work: the approved batch records the human route.
+    import review_evidence
+    import review_routing
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    evidence = tmp_path / "holds_evidence.json"
+    evidence.write_text('{"note": "two translations"}', encoding="utf-8")
+
+    def route():
+        conn = decision_store.connect_state_db_readonly(db)
+        try:
+            row = conn.execute("SELECT * FROM review_items WHERE review_id = ?", (house_review,)).fetchone()
+            return row["state"], review_routing.assessed_review_route(conn, row), \
+                [item["review_id"] for item in review_evidence.gather(conn)["items"]], \
+                conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0]
+        finally:
+            conn.close()
+
+    assert route()[1] is None
+    before = {path: path.read_bytes() for path in house.rglob("*.txt")}
+    plan = _apply(db, house, temp, {"kind": "open_review_batch",
+                                    "entries": [_human_entry(db, ids, house_review, evidence)]})
+    assert plan["counts"]["human"] == 1
+    state, current, gathered, decisions = route()
+    assert (state, current, decisions) == ("pending", "human", 0)
+    assert house_review not in gathered and held_review in gathered
+    assert {path: path.read_bytes() for path in house.rglob("*.txt")} == before
+
+
+def test_a_human_route_needs_its_evidence_and_no_other_step_on_the_relation(tmp_path):
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    evidence = tmp_path / "holds_evidence.json"
+    evidence.write_text("{}", encoding="utf-8")
+    entry = _human_entry(db, ids, house_review, evidence)
+    with pytest.raises(review_batch.ReviewBatchError, match="evidence file missing or SHA mismatch"):
+        _plan(db, temp, {"kind": "open_review_batch", "entries": [{**entry, "evidence_sha256": "0" * 64}]})
+    decide = {"review_id": house_review, "action": "decide", "verdict": "distinct_work",
+              "raw_sha256": entry["raw_sha256"], "reason": "a side story"}
+    with pytest.raises(review_batch.ReviewBatchError, match="sent to a person has another step"):
+        _plan(db, temp, {"kind": "open_review_batch", "entries": [entry, decide]})

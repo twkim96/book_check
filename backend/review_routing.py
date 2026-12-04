@@ -153,6 +153,49 @@ def record_ai_review_assessment(conn, review_id, *, expected_raw_sha256: Mapping
     return assessment
 
 
+def record_batch_human_route(conn, review_id, *, expected_raw_sha256: Mapping[str, str], classification: str,
+                             reason: str, evidence_path: str, evidence_sha256: str, batch_id: str) -> dict:
+    """Stage 2: the approved AI opinion that a person must judge an open relation.
+
+    No actual run moves the files, so instead of a run manifest both files'
+    current fingerprint, on-disk identity and bytes must be the ones the AI
+    read. The route is the same ``human`` one the dashboard and the review
+    queue read; it never creates a decision (caller's transaction).
+    """
+    if any(not isinstance(v, str) or not v.strip() for v in (classification, reason, evidence_path, batch_id)) \
+            or not isinstance(evidence_sha256, str) or not _SHA.fullmatch(evidence_sha256):
+        raise ValueError('invalid AI assessment')
+    if not _valid_evidence(evidence_path, evidence_sha256):
+        raise ValueError('AI assessment evidence missing or SHA mismatch')
+    row = conn.execute('SELECT * FROM review_items WHERE review_id=?', (review_id,)).fetchone()
+    if row is None:
+        raise KeyError(review_id)
+    if row['state'] not in ('pending', 'deferred'):
+        raise ValueError('a human route requires an open review')
+    snapshot = _snapshot(conn, row)
+    if dict(expected_raw_sha256) != {k: v['raw_sha256'] for k, v in snapshot.items()}:
+        raise ValueError('expected raw SHA does not match current fingerprints')
+    from mutation_io import inspect_regular_file
+    for entry in snapshot.values():
+        evidence = inspect_regular_file(entry['identity'][0])
+        if evidence.sha256 != entry['raw_sha256'] or [evidence.dev, evidence.ino, evidence.size, evidence.mtime_ns] != entry['identity'][1:]:
+            raise ValueError('fresh file SHA or identity mismatch')
+    try:
+        payload = json.loads(row['evidence_json'] or '{}')
+        if not isinstance(payload, dict):
+            raise ValueError('review evidence must be an object')
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ValueError('review evidence is malformed') from exc
+    assessment = {'version': 1, 'actor': 'ai', 'disposition': 'human', 'classification': classification,
+                  'reason': reason, 'evidence_path': evidence_path, 'evidence_sha256': evidence_sha256,
+                  'run_id': batch_id, 'source': 'stage2_review_batch',
+                  'raw_sha256_by_file_id': dict(expected_raw_sha256), 'files': snapshot}
+    payload['ai_review_assessment'] = assessment
+    conn.execute('UPDATE review_items SET evidence_json=?, updated_at=CURRENT_TIMESTAMP WHERE review_id=?',
+                 (json.dumps(payload, ensure_ascii=False), review_id))
+    return assessment
+
+
 def inherit_assessment(conn, review_id):
     row = conn.execute('SELECT * FROM review_items WHERE review_id=?', (review_id,)).fetchone()
     for old in conn.execute('SELECT * FROM review_items WHERE review_id != ? AND ((candidate_file_id=? AND reference_file_id=?) OR (candidate_file_id=? AND reference_file_id=?)) ORDER BY review_id DESC', (review_id, row['candidate_file_id'], row['reference_file_id'], row['reference_file_id'], row['candidate_file_id'])):

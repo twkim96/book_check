@@ -23,7 +23,11 @@ it performs exactly what a person would do by hand:
   files (``quarantine_review.py merge-build`` and a join review): the AI's
   ``merge_needed`` opinion is recorded and the merge adopted through the
   managed merge path (intake of the merged copy, quarantine of the covered
-  originals) in the same approval.
+  originals) in the same approval;
+* ``human``: record the AI's opinion that only a person can judge the
+  relation (``ai_review_assessment`` with the ``human`` route, bound to both
+  files' bytes and an evidence file), so the dashboard and the review queue
+  show it as a human check instead of AI work; nothing else changes.
 
 Accepted files are claimed and ingested by the next Folderling run through
 the managed review-action path (backup, manifest, journal, Doctor).  Every
@@ -41,6 +45,7 @@ from pathlib import Path
 import decision_store
 import representative_handover
 import review_actions
+import review_routing
 from mutation_io import (
     ensure_directory_nofollow,
     inspect_regular_file,
@@ -55,7 +60,7 @@ from state_schema import FINAL_VERDICTS
 BATCH_KIND = "open_review_batch"
 PLAN_KIND = "open_review_plan"
 TOOL_VERSION = "review-batch-2"
-STEP_ACTIONS = ("decide", "discard", "accept", "merge", "extract")
+STEP_ACTIONS = ("decide", "discard", "accept", "merge", "extract", "human")
 EXTRACT_MIN_CHARS = 500
 DISCARD_QUARANTINE_SUBDIR = "user_discard_quarantine"
 DISCARD_REASON_PREFIX = "user_approval:review_batch:"
@@ -300,6 +305,17 @@ def _check_step(conn, temp_dir, entry, house_dir=None):
     if action == "extract":
         step.update(_extract_step(conn, label, entry, pair, expected, temp_dir))
         return step
+    if action == "human":
+        evidence_path, evidence_sha = entry.get("evidence_path"), entry.get("evidence_sha256")
+        if not isinstance(evidence_path, str) or not isinstance(evidence_sha, str) \
+                or not review_routing._SHA.fullmatch(evidence_sha):
+            raise ReviewBatchError(f"{label}: a human route needs an evidence file and its SHA")
+        evidence_path = str(Path(evidence_path).absolute())
+        if not review_routing._valid_evidence(evidence_path, evidence_sha):
+            raise ReviewBatchError(f"{label}: evidence file missing or SHA mismatch")
+        step.update(classification=str(entry.get("classification") or "human_needed").strip(),
+                    evidence_path=evidence_path, evidence_sha256=evidence_sha)
+        return step
     if action == "decide":
         verdict = entry.get("verdict")
         variant_kind = entry.get("variant_kind") or "other"
@@ -415,6 +431,10 @@ def build_plan(conn, temp_dir, batch, *, house_dir=None):
     decided = [step["review_id"] for step in steps if step["action"] == "decide"]
     if len(decided) != len(set(decided)):
         raise ReviewBatchError("a review is decided more than once")
+    routed = [step["review_id"] for step in steps if step["action"] == "human"]
+    if len(routed) != len(set(routed)) or set(routed) & {
+            step["review_id"] for step in steps if step["action"] != "human"}:
+        raise ReviewBatchError("a review sent to a person has another step in this batch")
     # A decision can make a file managed, protected or a representative, which
     # the inbox then refuses to move: never decide on a file this batch moves.
     decided_files = {
@@ -630,6 +650,7 @@ def _result(progress, *, status):
         "status": status,
         "backup": progress["backup"],
         "decision_ids": progress["decision_ids"],
+        "human_reviews": progress.get("human_reviews", []),
         "restored": restored,
         "purged": progress["purged"],
         "released_bytes": sum(item["size"] for item in progress["purged"]),
@@ -694,9 +715,22 @@ def _record_decisions(conn, temp_dir, house_dir, plan, confirm_count, confirm_sh
                 (evidence, decision_id),
             )
             decisions.append(decision_id)
+        routed = []
+        for step in current["entries"]:
+            if step["action"] != "human":
+                continue
+            try:
+                review_routing.record_batch_human_route(
+                    conn, step["review_id"], expected_raw_sha256=step["raw_sha256"],
+                    classification=step["classification"], reason=step["reason"],
+                    evidence_path=step["evidence_path"], evidence_sha256=step["evidence_sha256"],
+                    batch_id=batch_label)
+            except (KeyError, ValueError, OSError) as exc:
+                raise ReviewBatchError(f"review {step['review_id']}: {exc}") from exc
+            routed.append(step["review_id"])
         progress = {
             "plan_sha256": confirm_sha, "plan": current, "backup": str(backup),
-            "decision_ids": decisions, "done": ["decided"],
+            "decision_ids": decisions, "human_reviews": routed, "done": ["decided"],
             "restored": [], "quarantined": {}, "purged": [],
             "merged": [], "merged_reviews": [], "extracted": [], "extracted_reviews": [],
             "moved": [], "moved_reviews": [],
@@ -889,7 +923,7 @@ def _read_json(path):
 
 
 SUMMARY_KEYS = ("kind", "status", "counts", "action_count", "purge_bytes", "plan_sha256", "confirm",
-                "decision_ids", "released_bytes", "next")
+                "decision_ids", "human_reviews", "released_bytes", "next")
 
 
 def _write_json(payload, output):
