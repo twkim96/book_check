@@ -474,6 +474,24 @@ def test_a_merge_step_must_use_exactly_the_relation_files(tmp_path):
             "raw_sha256": _sha(db, ids["held"], ids["house"]), "reason": "x"}]})
 
 
+def test_a_merge_overturns_an_earlier_keep_both_decision_only_by_naming_it(tmp_path):
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    decision, again = _keep_apart(db, ids, house_review, actor="user_approval")
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    report = private / "build.json"
+    report.write_text(json.dumps({"kind": "merge_build", "manifest": {
+        "base": {"file_id": ids["house"], "raw_sha256": "0" * 64},
+        "insertions": [{"donor": {"file_id": ids["other"], "raw_sha256": "1" * 64}}]}}), encoding="utf-8")
+    entry = {"review_id": again, "action": "merge", "build": str(report), "join_review": str(report),
+             "raw_sha256": _sha(db, ids["other"], ids["house"]), "reason": "x"}
+    with pytest.raises(review_batch.ReviewBatchError, match=r"active decisions \[%d\]" % decision):
+        _plan(db, temp, {"kind": "open_review_batch", "entries": [entry]})
+    # Named, the decision no longer stops it (this build then fails its own check).
+    with pytest.raises(review_batch.ReviewBatchError, match="exactly this relation"):
+        _plan(db, temp, {"kind": "open_review_batch", "entries": [{**entry, "supersedes": [decision]}]})
+
+
 def test_a_discarded_house_copy_is_deleted_in_the_same_apply(tmp_path):
     """The usual case after stage 3 opened a house-house relation."""
     db, house, temp, ids, held_review, house_review = _fixture(tmp_path)

@@ -34,6 +34,7 @@ import sys
 from pathlib import Path
 
 import decision_store
+import representative_handover
 import review_actions
 from mutation_io import (
     ensure_directory_nofollow,
@@ -136,93 +137,11 @@ def _merge_step(conn, label, entry, pair, expected, temp_dir, house_dir):
         "candidate_sha256": plan["candidate_sha256"], "merge_destination": plan["destination"],
         "merge_identity": merge_candidates.adoption_identity(plan),
         "merge_quarantine": disposed,
+        "merge_handovers": {item["file_id"]: item["handover"]["kind"]
+                            for item in plan["quarantine"] if item.get("handover")},
         "merge_kept": [{"file_id": item["file_id"], "reasons": item["reasons"]} for item in plan["kept"]],
         "merge_pairs": sorted(sorted((base, file_id)) for file_id in members if file_id != base),
     }
-
-
-KEEP_APART_VERDICTS = ("same_work_distinct_variant", "distinct_work")
-
-
-def _decisions_between(conn, a, b):
-    """Active decisions that keep these two files (or their variants) apart.
-
-    Returns ``(human, other)`` decision IDs. A person's decision is a
-    post-patch one outside a pipeline approval, or any one a person made in
-    the restore flow (``actor: local_user``), whenever it was made.
-    """
-    import quarantine_pipeline
-
-    cutoff = quarantine_pipeline.pipeline_cutoff(conn)
-    variants = [row[0] for row in conn.execute(
-        "SELECT variant_id FROM files WHERE file_id IN (?, ?) AND variant_id IS NOT NULL", (a, b))]
-    rows = conn.execute(
-        "SELECT * FROM decisions WHERE active = 1 AND verdict IN (?, ?) AND ("
-        "(left_file_id = ? AND right_file_id = ?) OR (left_file_id = ? AND right_file_id = ?)"
-        + (" OR (left_variant_id = ? AND right_variant_id = ?) OR (left_variant_id = ? AND right_variant_id = ?)"
-           if len(variants) == 2 else "") + ")",
-        (*KEEP_APART_VERDICTS, a, b, b, a,
-         *((variants[0], variants[1], variants[1], variants[0]) if len(variants) == 2 else ())),
-    ).fetchall()
-    human, other = [], []
-    for row in rows:
-        try:
-            actor = (json.loads(row["evidence_json"] or "{}") or {}).get("actor")
-        except (TypeError, ValueError, AttributeError):
-            actor = None
-        if actor == "local_user" or quarantine_pipeline.is_human_decision(row, cutoff):
-            human.append(row["decision_id"])
-        else:
-            other.append(row["decision_id"])
-    return sorted(human), sorted(other)
-
-
-def _representative_handover(conn, label, discard, keep):
-    """How an approved discard of a managed representative hands over its role.
-
-    ``handover``: the kept house file is unassigned and takes the discarded
-    file's place as the variant's managed representative. ``transfer``: the
-    kept file is already a member of that variant. ``sole_member``: the kept
-    file represents another active variant of the same work and the
-    discarded file is its variant's only active file (the variant is left
-    without files, as any representative discard leaves it). Anything else
-    (another work, other members left, a protected loose file, a person's
-    post-patch decision between them) is refused.
-    """
-    representative = conn.execute(
-        "SELECT variant_id FROM representatives WHERE file_id = ?", (discard["file_id"],)
-    ).fetchone()
-    if representative is None:
-        raise ReviewBatchError(f"{label}: {discard['file_id']} is protected but not a representative")
-    if discard["source"] != "house" or discard["assignment_state"] != "managed":
-        raise ReviewBatchError(f"{label}: the representative is not a managed house file")
-    variant_id = representative["variant_id"]
-    if keep["source"] != "house":
-        raise ReviewBatchError(f"{label}: the kept file is not in the house yet")
-    if keep["variant_id"] is None:
-        if keep["assignment_state"] != "unassigned" or keep["protected"]:
-            raise ReviewBatchError(f"{label}: the kept file has an unresolved relationship")
-        return {"kind": "handover", "variant_id": variant_id}
-    if keep["variant_id"] == variant_id:
-        return {"kind": "transfer", "variant_id": variant_id}
-    keep_variant = conn.execute(
-        "SELECT v.work_bucket_id, v.status, r.file_id AS representative FROM variants v "
-        "LEFT JOIN representatives r ON r.variant_id = v.variant_id WHERE v.variant_id = ?",
-        (keep["variant_id"],),
-    ).fetchone()
-    work = conn.execute("SELECT work_bucket_id FROM variants WHERE variant_id = ?", (variant_id,)).fetchone()
-    if keep_variant is None or keep_variant["status"] != "active" \
-            or keep_variant["representative"] != keep["file_id"]:
-        raise ReviewBatchError(f"{label}: the kept file is a managed member but not its variant's representative")
-    if keep_variant["work_bucket_id"] != work["work_bucket_id"]:
-        raise ReviewBatchError(f"{label}: the files belong to different managed works")
-    others = conn.execute(
-        "SELECT COUNT(*) FROM files WHERE variant_id = ? AND active = 1 AND file_id != ?",
-        (variant_id, discard["file_id"]),
-    ).fetchone()[0]
-    if others:
-        raise ReviewBatchError(f"{label}: the discarded representative's variant has other files")
-    return {"kind": "sole_member", "variant_id": variant_id, "keep_variant_id": keep["variant_id"]}
 
 
 def _check_step(conn, temp_dir, entry, house_dir=None):
@@ -259,6 +178,18 @@ def _check_step(conn, temp_dir, entry, house_dir=None):
         "raw_sha256": {file_id: expected[file_id] for file_id in sorted(pair)},
         "reason": str(entry["reason"]).strip(),
     }
+    if action in ("merge", "discard"):
+        # An earlier decision to keep the two apart is overturned only by a
+        # batch that names it (the plan shows it); a person's is never.
+        human, other = representative_handover.decisions_between(conn, *pair)
+        if human:
+            raise ReviewBatchError(f"{label}: a person's decision {human} keeps these files apart")
+        if sorted(entry.get("supersedes") or []) != other:
+            raise ReviewBatchError(
+                f"{label}: active decisions {other} keep these files apart; name them in supersedes "
+                "to overturn them" if other else f"{label}: supersedes names no active decision")
+        if other:
+            step["supersedes"] = other
     if action == "merge":
         step.update(_merge_step(conn, label, entry, pair, expected, temp_dir, house_dir))
         return step
@@ -303,18 +234,7 @@ def _check_step(conn, temp_dir, entry, house_dir=None):
         raise ReviewBatchError(f"{label}: file_id must be one of the review files")
     row = files[file_id]
     handover = None
-    supersedes = None
     if action == "discard":
-        # An earlier decision to keep the two apart is overturned only by a
-        # batch that names it (the plan shows it); a person's is never.
-        human, other = _decisions_between(conn, *pair)
-        if human:
-            raise ReviewBatchError(f"{label}: a person's decision {human} keeps these files apart")
-        if sorted(entry.get("supersedes") or []) != other:
-            raise ReviewBatchError(
-                f"{label}: active decisions {other} keep these files apart; name them in supersedes "
-                "to overturn them" if other else f"{label}: supersedes names no active decision")
-        supersedes = other
         representative = conn.execute(
             "SELECT 1 FROM representatives WHERE file_id = ?", (file_id,)
         ).fetchone()
@@ -322,7 +242,10 @@ def _check_step(conn, temp_dir, entry, house_dir=None):
             # A managed representative goes only by handing its role over
             # (shown in the plan, so the approval covers it).
             keep_row = files[next(other for other in pair if other != file_id)]
-            handover = _representative_handover(conn, label, row, keep_row)
+            try:
+                handover = representative_handover.role(conn, row, keep_row)
+            except representative_handover.HandoverRefused as exc:
+                raise ReviewBatchError(f"{label}: {exc}") from exc
     elif row["source"] not in ("temp", "queue"):
         raise ReviewBatchError(f"{label}: only a temp or queue file can be accepted")
     path = Path(row["canonical_path"])
@@ -354,8 +277,6 @@ def _check_step(conn, temp_dir, entry, house_dir=None):
                     keep_file_id=keep_id, keep_path=keep["canonical_path"])
         if handover is not None:
             step["handover"] = handover
-        if supersedes:
-            step["supersedes"] = supersedes
         return step
     inbox = review_actions.action_directories(temp_dir)["house"]
     destination = inbox / path.name
@@ -614,21 +535,15 @@ def _managed_run(state_db, house_dir, temp_dir, conn, backup, restores, discards
                 raise ReviewBatchError(f"review {step['review_id']}: the discarded file changed before deletion")
             handover = step.get("handover") or {}
             if handover.get("kind") == "handover":
-                # The kept file joins the variant first (a valid state on its
-                # own: an extra managed member); the quarantine then moves the
-                # representative role to it together with the file.
-                with decision_store.transaction(conn):
-                    attached = conn.execute(
-                        "UPDATE files SET variant_id = ?, assignment_state = 'managed', "
-                        "assignment_origin = 'human_decision' WHERE file_id = ? AND active = 1 "
-                        "AND source = 'house' AND variant_id IS NULL AND assignment_state = 'unassigned' "
-                        "AND protected = 0", (handover["variant_id"], step["keep_file_id"]))
-                    if attached.rowcount != 1:
-                        raise ReviewBatchError(f"review {step['review_id']}: the kept file changed before the handover")
+                # The kept file joins the variant first; the quarantine then
+                # moves the representative role to it together with the file.
+                try:
+                    representative_handover.attach(conn, handover["variant_id"], step["keep_file_id"])
+                except representative_handover.HandoverRefused as exc:
+                    raise ReviewBatchError(f"review {step['review_id']}: {exc}") from exc
             result = dedup_mutations.user_quarantine(
                 conn, source_file_id=step["file_id"], keep_file_id=step["keep_file_id"],
-                replacement_file_id=(step["keep_file_id"] if handover.get("kind") in ("handover", "transfer")
-                                     else None),
+                replacement_file_id=representative_handover.replacement(handover, step["keep_file_id"]),
                 quarantine_dir=quarantine_dir, run_id=run_id, reason="review_batch_discard",
                 quarantine_item_state={"state": "cleared", "actor": "user_approval", "batch_id": None,
                                        "reason": f"{DISCARD_REASON_PREFIX}{batch_label}"},

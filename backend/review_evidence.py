@@ -407,9 +407,11 @@ def merge_trial(state_db, items_doc, review_ids):
         ok = [(d["inserted_chars"], name) for name, d in row["directions"].items() if d.get("both_covered")]
         if ok:
             row["best_base"] = min(ok)[1].removeprefix("base_")
-            blocked = [flag for side in ("left", "right") for flag in guarded[side]
-                       if flag in ("protected", "representative")]
-            row["class"] = "mergeable_guarded" if blocked else "mergeable"
+            # A protected or representative original leaves only by handing
+            # its role to the merged copy; merge-plan decides whether it can.
+            row["needs_handover"] = any(flag in ("protected", "representative")
+                                        for side in ("left", "right") for flag in guarded[side])
+            row["class"] = "mergeable"
         elif all("error" in d for d in row["directions"].values()):
             row["class"] = "error"
         else:
@@ -485,8 +487,8 @@ def draft_batch(items_doc, decisions_doc):
     Each decision: ``review_id``, ``action`` and ``reason``; ``discard`` or
     ``accept`` name a side (``left``/``right``) instead of a file ID;
     ``decide`` takes ``verdict`` (and ``variant_kind``); ``merge`` takes
-    ``build`` and ``join_review``. A discard that overturns earlier
-    keep-apart decisions names them in ``supersedes``. ``review_batch.py plan --items`` then
+    ``build`` and ``join_review``. A discard or merge that overturns
+    earlier keep-apart decisions names them in ``supersedes``. ``review_batch.py plan --items`` then
     fills in the SHAs gathered.
     """
     items = {item["review_id"]: item for item in items_doc["items"]}
@@ -503,8 +505,6 @@ def draft_batch(items_doc, decisions_doc):
             if side not in ("left", "right"):
                 raise ValueError(f"review {rid}: {action} names a side, left or right")
             entry["file_id"] = items[rid][side]["file_id"]
-            if action == "discard" and decision.get("supersedes"):
-                entry["supersedes"] = list(decision["supersedes"])
         elif action == "decide":
             if not decision.get("verdict"):
                 raise ValueError(f"review {rid}: decide needs a verdict")
@@ -517,6 +517,8 @@ def draft_batch(items_doc, decisions_doc):
             entry["build"], entry["join_review"] = decision["build"], decision["join_review"]
         else:
             raise ValueError(f"review {rid}: unknown action {action!r}")
+        if action in ("discard", "merge") and decision.get("supersedes"):
+            entry["supersedes"] = list(decision["supersedes"])
         entries.append(entry)
     return {"kind": "open_review_batch", "entries": entries}
 

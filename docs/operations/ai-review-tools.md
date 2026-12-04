@@ -56,7 +56,7 @@ push·서버 재시작·사람 판정 뒤집기·`.local_docs/` 밖으로 도서
 | 복원 흐름 또는 패치 이후의 사람 판정이 있는 쌍(`plan`이 `person's decision`으로 거부) | `person_decision` |
 | 이전 판정 메모가 회차 배열·재편 차이를 말함(문장 포함률은 순서를 못 본다) | `human_needed` |
 | 어느 번역·어느 판을 남길지 골라야 함, 잘린 장면의 다른 판이 겹침 | `human_needed` |
-| 보호본끼리 서로 다른 장면이 있어 합본이 필요함, 다른 작품이 파일 안에 섞여 분리가 필요함, EPUB 본문 비교가 필요함, strict 디코딩 실패로 합본 불가 | `tool_missing` |
+| 다른 작품이 파일 안에 섞여 분리가 필요함, EPUB 본문 비교가 필요함, strict 디코딩 실패로 합본 불가 | `tool_missing` |
 
 개정 차이가 교정 상한(15%)을 넘는 같은 작품의 두 판은 열어 두지 않고 `decide same_work_distinct_variant`(`variant_kind: revision`)로 둘 다 유지해 닫는다. `merge-trial`의 `not_covered`도 읽어서 같은 작품이면 이것으로, 다른 작품이면 `distinct_work`로 닫는다. 지우지 않는 판정이므로 묻지 않는다.
 
@@ -146,7 +146,7 @@ PYTHONPATH=backend .venv/bin/python $B plan --batch $PWD/$D/review_batch.json --
 
 #### 대표 인계 (보호·대표 파일 버림)
 
-버릴 파일이 관리 판본의 대표면 `plan`이 남길 파일을 보고 셋 중 하나를 고른다. 고른 방식은 계획의 `purge[].handover`에 나오므로 승인이 그것까지 덮는다.
+버릴 파일이 관리 판본의 대표면 `plan`이 남길 파일을 보고 셋 중 하나를 고른다. 고른 방식은 계획의 `purge[].handover`에 나오므로 승인이 그것까지 덮는다. 합본도 같은 규칙이다(아래 "합본"). 규칙은 `backend/representative_handover.py` 한 곳에 있다.
 
 | `handover` | 남길 파일 | 실행 |
 | --- | --- | --- |
@@ -172,7 +172,7 @@ PYTHONPATH=backend .venv/bin/python $B apply --plan $PWD/$D/review_plan.json --c
 PYTHONPATH=backend .venv/bin/python $E merge-trial --items $D/items.json --triage $D/triage.json --output $D/merge_trial.json
 ```
 
-`merge-trial`은 쌍마다 양방향으로 `merge-suggest`를 돌려, 합본이 두 원본을 모두 포함하는지(누락 0, 교정 15% 이하) 본다. 분류는 `mergeable`(진행), `mergeable_guarded`(보호·대표 원본이 있어 합본으로 정리 불가: 작은 쪽이 다른 쪽에 포함되면 대표 인계 `discard`, 아니면 열어 둠), `not_covered`(다른 판본·개작: 읽고 `decide`로 닫음, 위 "열어 두는 쌍"), `error`(디코딩 실패 등)다. `best_base`는 넣는 양이 적은 기준본이다.
+`merge-trial`은 쌍마다 양방향으로 `merge-suggest`를 돌려, 합본이 두 원본을 모두 포함하는지(누락 0, 교정 15% 이하) 본다. 분류는 `mergeable`(진행. 보호·대표 원본이 있으면 `needs_handover`가 참이고, 합본 계획이 아래 대표 인계를 정한다), `not_covered`(다른 판본·개작: 읽고 `decide`로 닫음, 위 "열어 두는 쌍"), `error`(디코딩 실패 등)다. `best_base`는 넣는 양이 적은 기준본이다.
 
 `mergeable` 쌍마다:
 
@@ -208,6 +208,8 @@ PYTHONPATH=backend .venv/bin/python $E merge-joins --build $M/build_<rid>/<merge
  "reason": "기준본 마지막 장면 바로 뒤에 다른 사본의 외전을 붙인다. 다른 사본에서 그 덩어리 앞 두 줄이 기준본 마지막 두 줄과 같다",
  "read_ranges": [{"output_range": [<삽입 시작-300>, <삽입 시작+300>], "what": "삽입 경계"}]}
 ```
+
+원본이 보호·대표면 합본 계획(`merge-plan`, 배치의 `merge_handovers`)이 원본마다 대표 인계를 정한다. 기준본부터 본다: 첫 대표 원본의 판본이 합본을 받아(`handover`) 합본이 그 판본의 보호 대표가 되고, 다른 대표 원본은 같은 작품의 다른 판본에 혼자일 때만 `sole_member`로 격리된다. 인계할 수 없는 원본(다른 작품, 판본에 다른 파일이 남음, 대표가 아닌 보호 파일)은 `kept`에 `protected`·`managed_member`와 `no_handover:<이유>`로 남는다. 이전의 둘 다 유지 판정이 두 원본 사이에 있으면 `merge` 항목에도 `supersedes`가 필요하다.
 
 그 뒤 결정 파일에 `merge` 항목을 넣어 위 2·3과 같이 `draft-batch` → `plan` → 승인 → `apply`한다. 승인한 apply가 `merge_needed` 판정을 기록하고 합본 입고와 원본 격리를 한다. 격리된 원본은 다음 격리 정리가 영구 삭제한다.
 

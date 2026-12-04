@@ -37,6 +37,7 @@ from pathlib import Path
 import decision_store
 import quarantine_pipeline
 import quarantine_review
+import representative_handover
 from mutation_io import (
     copy_no_clobber,
     ensure_directory_nofollow,
@@ -792,8 +793,8 @@ def build_plan(state_db, build_path, review_path, *, temp_dir, house_dir=None):
         problems.append("candidate_not_reproducible")
     disposable = _disposable_lines(review, {fid: info["raw_sha256"] for fid, info in report["sources"].items()})
     coverage = {fid: _coverage(texts[fid], candidate, disposable.get(fid, set())) for fid in source_ids}
-    quarantine, kept = [], []
     held_ops = set(held.values())
+    reasons_of = {}
     for file_id, row in sorted(rows.items()):
         reasons = []
         cov = coverage[file_id]
@@ -805,17 +806,19 @@ def build_plan(state_db, build_path, review_path, *, temp_dir, house_dir=None):
             reasons.append("too_much_revision")
         if file_id in human:
             reasons.append("human_relation")
-        if file_id not in held:
-            if row["protected"]:
-                reasons.append("protected")
-            if row["representative"] or row["variant_id"] is not None or row["assignment_state"] == "managed":
-                reasons.append("managed_member")
-            if undisposed_keeps.get(file_id, set()) - held_ops:
-                # Another quarantine still keeps against this file; moving it
-                # out would strand that quarantine's purge.
-                reasons.append("keep_of_unresolved_quarantine")
+        if file_id not in held and undisposed_keeps.get(file_id, set()) - held_ops:
+            # Another quarantine still keeps against this file; moving it
+            # out would strand that quarantine's purge.
+            reasons.append("keep_of_unresolved_quarantine")
+        reasons_of[file_id] = reasons
+    handovers = _plan_handovers(state_db, manifest, rows, held, reasons_of, adopted)
+    quarantine, kept = [], []
+    for file_id, row in sorted(rows.items()):
+        reasons = reasons_of[file_id]
         entry = {"file_id": file_id, "raw_sha256": row["fp_raw_sha256"], "size": row["size"],
-                 "held_operation_id": held.get(file_id), "waived_chars": cov["waived_chars"]}
+                 "held_operation_id": held.get(file_id), "waived_chars": coverage[file_id]["waived_chars"]}
+        if handovers.get(file_id):
+            entry["handover"] = handovers[file_id]
         (kept.append({**entry, "reasons": reasons}) if reasons else quarantine.append(entry))
     plan = {
         "kind": "merge_plan", "tool_version": TOOL_VERSION,
@@ -835,6 +838,52 @@ def build_plan(state_db, build_path, review_path, *, temp_dir, house_dir=None):
         "done", "quarantine", "kept", "blocked_reasons")})
     plan["apply_available"] = not plan["blocked_reasons"] and plan["action_count"] > 0
     return plan
+
+
+def _guard_reasons(row):
+    reasons = ["protected"] if row["protected"] else []
+    if row["representative"] or row["variant_id"] is not None or row["assignment_state"] == "managed":
+        reasons.append("managed_member")
+    return reasons
+
+
+def _plan_handovers(state_db, manifest, rows, held, reasons_of, adopted):
+    """Representative handovers to the merged copy, base first.
+
+    A managed original leaves only by handing its role to the merged copy
+    (``representative_handover``): the first one's variant takes the merged
+    copy in, and the others must then be sole members of other variants of
+    the same work. A refused one is kept with ``protected``/``managed_member``
+    and the refusal.
+    """
+    base = manifest["base"]["file_id"]
+    handovers = {}
+    conn = quarantine_review.open_readonly(state_db)
+    try:
+        if adopted is None:
+            keep = {"file_id": None, "source": "house", "variant_id": None,
+                    "assignment_state": "unassigned", "protected": 0, "represents": None}
+        else:
+            keep = _file_row(conn, adopted["file_id"])
+        for file_id in sorted(rows, key=lambda fid: (fid != base, fid)):
+            row = rows[file_id]
+            if file_id in held or not representative_handover.needs_handover(conn, row):
+                continue
+            if reasons_of[file_id]:
+                # Kept anyway: say what else would hold it.
+                reasons_of[file_id] += _guard_reasons(row)
+                continue
+            try:
+                handover = representative_handover.role(conn, row, keep)
+            except representative_handover.HandoverRefused as exc:
+                reasons_of[file_id] += _guard_reasons(row)
+                reasons_of[file_id].append(f"no_handover:{exc}")
+                continue
+            handovers[file_id] = handover
+            keep = representative_handover.kept_after(keep, handover)
+    finally:
+        conn.close()
+    return handovers
 
 
 # Blocks that a newly recorded merge_needed opinion on the same bytes lifts.
@@ -922,7 +971,11 @@ def adopt(state_db, build_path, review_path, *, house_dir, temp_dir, index_path,
             conn.close()
         staging = Path(plan["staging"])
         staged = False
-        house_moves = [e for e in plan["quarantine"] if not e["held_operation_id"]]
+        # A handover to the merged copy goes before the sole members that
+        # need the merged copy to represent its variant already.
+        order = {"handover": 0, "transfer": 1, "sole_member": 2}
+        house_moves = sorted((e for e in plan["quarantine"] if not e["held_operation_id"]),
+                             key=lambda e: order.get((e.get("handover") or {}).get("kind"), 3))
         held_moves = [e for e in plan["quarantine"] if e["held_operation_id"]]
         try:
             manifest_paths = []
@@ -982,8 +1035,12 @@ def adopt(state_db, build_path, review_path, *, house_dir, temp_dir, index_path,
                 quarantine_dir = Path(temp_dir).resolve() / "trash_bin" / QUARANTINE_SUBDIR
                 ensure_directory_nofollow(quarantine_dir)
                 for entry in house_moves:
+                    handover = entry.get("handover")
+                    if handover and handover["kind"] == "handover":
+                        representative_handover.attach(conn, handover["variant_id"], new_file_id)
                     result = dedup_mutations.user_quarantine(
                         conn, source_file_id=entry["file_id"], keep_file_id=new_file_id,
+                        replacement_file_id=representative_handover.replacement(handover, new_file_id),
                         quarantine_dir=quarantine_dir, run_id=run_id,
                         reason="user_approved_source_span_merge",
                         keep_origin_operation_id=keep_origin,

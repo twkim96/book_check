@@ -146,6 +146,72 @@ def test_adoption_ingests_the_merge_and_quarantines_covered_originals(pair, tmp_
         conn.close()
 
 
+def _manage(state_db, works):
+    """Make each file the sole managed representative of its own variant; files in one list share a work."""
+    conn = decision_store.connect_state_db(state_db)
+    try:
+        variants = {}
+        with decision_store.transaction(conn):
+            for files in works:
+                work = conn.execute("INSERT INTO works(display_title) VALUES ('작품')").lastrowid
+                for file_id in files:
+                    variant = conn.execute("INSERT INTO variants(work_bucket_id) VALUES (?)", (work,)).lastrowid
+                    conn.execute("UPDATE files SET variant_id = ?, assignment_state = 'managed', "
+                                 "assignment_origin = 'human_decision', protected = 1 WHERE file_id = ?",
+                                 (variant, file_id))
+                    conn.execute("INSERT INTO representatives(variant_id, file_id) VALUES (?, ?)", (variant, file_id))
+                    variants[file_id] = variant
+        assert decision_store.doctor_issues(conn) == []
+        return variants
+    finally:
+        conn.close()
+
+
+def _plan_merge(fx):
+    _record_merge_verdict(fx)
+    report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", fx["manifest"]), fx["private"])
+    review = _write(fx["private"] / "review.json", {
+        "kind": "merge_join_review", "candidate_sha256": report["candidate_sha256"], "accepted": True,
+        "reason": "삽입 경계 앞뒤 회차가 자연스럽게 이어진다", "read_ranges": [{"chars": 3000}]})
+    return report["report_path"], review, merge_candidates.build_plan(
+        fx["state_db"], report["report_path"], review, temp_dir=fx["temp"])
+
+
+def test_representative_originals_hand_their_role_to_the_merged_copy(pair, tmp_path):
+    variants = _manage(pair["state_db"], [[pair["base_id"], pair["donor_id"]]])
+    build_path, review, plan = _plan_merge(pair)
+    assert plan["apply_available"] and not plan["kept"]
+    kinds = {e["file_id"]: e["handover"]["kind"] for e in plan["quarantine"]}
+    # The base's variant takes the merged copy in; the donor's variant is left empty.
+    assert kinds == {pair["base_id"]: "handover", pair["donor_id"]: "sole_member"}
+    result = merge_candidates.adopt(pair["state_db"], build_path, review, house_dir=pair["house"],
+                                    temp_dir=pair["temp"], index_path=tmp_path / "index.json",
+                                    plan_sha256=plan["plan_sha256"])
+    assert result["status"] == "succeeded", result["problems"]
+    conn = decision_store.connect_state_db_readonly(pair["state_db"])
+    try:
+        merged = conn.execute("SELECT f.protected, f.variant_id, f.assignment_state, r.variant_id AS rep "
+                              "FROM files f LEFT JOIN representatives r ON r.file_id = f.file_id "
+                              "WHERE f.file_id = ?", (result["new_file_id"],)).fetchone()
+        assert (merged["protected"], merged["variant_id"], merged["rep"], merged["assignment_state"]) == \
+            (1, variants[pair["base_id"]], variants[pair["base_id"]], "managed")
+        assert conn.execute("SELECT COUNT(*) FROM files WHERE variant_id = ? AND active = 1",
+                            (variants[pair["donor_id"]],)).fetchone()[0] == 0
+        assert decision_store.doctor_issues(conn) == []
+    finally:
+        conn.close()
+
+
+def test_a_representative_of_another_work_stays_out_of_the_merge(pair):
+    _manage(pair["state_db"], [[pair["base_id"]], [pair["donor_id"]]])
+    _build_path, _review, plan = _plan_merge(pair)
+    assert [e["file_id"] for e in plan["quarantine"]] == [pair["base_id"]]
+    (kept,) = plan["kept"]
+    assert kept["file_id"] == pair["donor_id"]
+    assert kept["reasons"][:2] == ["protected", "managed_member"]
+    assert kept["reasons"][2] == "no_handover:the files belong to different managed works"
+
+
 def _adopt_with_extra_link(pair, tmp_path, monkeypatch, *, transient):
     """Adopt while a second link to the base exists, as a sync service makes."""
     import scanner
