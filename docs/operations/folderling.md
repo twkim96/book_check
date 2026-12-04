@@ -69,6 +69,10 @@ url:     http://127.0.0.1:9012/
 
 WAL 연결 장애 경고가 나타나면 [SQLite WAL 복구](state-maintenance.md#실행-중-wal-연결-장애)의 백업 상태와 컨트롤서버 복구 명령을 사용한다.
 
+## 성능 진단
+
+원버튼의 단계별 시간은 job event의 `performance_metrics`·`dedup_result.performance_metrics`(index 로드·auditor·exact grouping)와 raw log 시각에 있다. 함수 단위로 보려면 서버 runtime 디렉터리(`.dedup_state/library-server/`)에 빈 파일 `profile_jobs`를 만든다. 그동안 시작하는 job마다 cProfile을 걸어 `profiles/<job_id>.prof`와 상위 함수 목록 `profiles/<job_id>.txt`를 남기고, job log에 경로를 적는다. 파일을 지우면 다음 job부터 꺼진다. 재시작은 필요 없다. 프로파일은 실행을 느리게 하므로 측정할 때만 켠다. Python 3.12 이후의 cProfile은 서버의 다른 스레드(웹 요청)도 함께 잰다(3.14에서 확인, 3.9는 job 스레드만). 서버 밖 측정은 운영 DB의 backup API 사본(저널 `DELETE`)과 `file_index.json` 사본으로 `deduplicator.load_index_entries`·`run_auditor_queue_report`를 부른다(원본 무변경).
+
 ## 과거 실기기 증거
 
 비공개 `.local_docs/history/REAL_DEVICE_TEST_CHECKLIST.md`는 당시 NFD/NFC manifest 실패·원본 무변경 확인·후속 house 정리 결과를 보존한 기록이다. 당시 schema·명령·수량은 현행 기준이 아니며, 다음 실행은 위 절차와 [남은 실제 환경 인수](../TODO.md#실제-환경-인수)를 따른다.

@@ -1529,6 +1529,24 @@ def test_job_store_marks_running_records_interrupted_after_restart(tmp_path):
     assert event["status"] == "interrupted"
 
 
+@pytest.mark.parametrize("switch_on", [False, True])
+def test_a_job_is_profiled_only_while_the_switch_file_exists(tmp_path, switch_on):
+    store = JobStore(tmp_path / "runtime")
+    if switch_on:
+        (store.root / "profile_jobs").write_text("", encoding="utf-8")
+    runner = JobRunner(store)
+    runner.register("synthetic", lambda payload, progress: {"value": sum(range(1000))})
+    job = runner.start("synthetic", {})
+    runner.shutdown(wait=True)
+    assert store.get(job["job_id"])["state"] == "succeeded"
+    profile = store.root / "profiles" / f"{job['job_id']}.prof"
+    assert profile.is_file() is switch_on
+    if switch_on:
+        import pstats
+        assert pstats.Stats(str(profile)).total_calls > 0
+        assert "cumulative" in (profile.with_suffix(".txt")).read_text(encoding="utf-8")
+
+
 def _interrupted_folderling_fixture(
     tmp_path, *, with_operation=False, with_event=True, mutation_started=False
 ):

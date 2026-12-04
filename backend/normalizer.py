@@ -413,7 +413,12 @@ def _split_supported_extension(filename):
     return normalized, ""
 
 
+@lru_cache(maxsize=65536)
 def _without_extension(filename):
+    # A pure function of the name (the cleanup rules are module constants).
+    # One name parse asks for it from every extractor (title, author, range,
+    # volume, completion, side story, ...): reusing it per name made parsing
+    # the ~20k library names 2.6x faster (profiled 2026-12-04).
     candidate = apply_title_cleanup_rules(filename).candidate_name
     base, _ = _split_supported_extension(candidate)
     return unquote(base)

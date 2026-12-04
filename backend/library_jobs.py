@@ -53,6 +53,45 @@ class JobNeedsReview(RuntimeError):
         super().__init__(message)
 
 
+# Diagnostics switch: while this file exists in the runtime directory, each
+# job runs under cProfile and leaves profiles/<job_id>.prof and a text top
+# list beside it. Off unless someone creates the file; nothing else changes.
+PROFILE_SWITCH = "profile_jobs"
+PROFILE_TOP = 60
+
+
+def _run_profiled(root: Path, job_id: str, call: Callable[[], dict], log: Callable[[str], None]) -> dict:
+    if not (root / PROFILE_SWITCH).is_file():
+        return call()
+    import cProfile
+    import io
+    import pstats
+    import time
+
+    profiler = cProfile.Profile()
+    started = time.perf_counter()
+    profiler.enable()
+    try:
+        return call()
+    finally:
+        profiler.disable()
+        elapsed = time.perf_counter() - started
+
+        def dump() -> None:
+            directory = root / "profiles"
+            directory.mkdir(parents=True, exist_ok=True)
+            profiler.dump_stats(str(directory / f"{job_id}.prof"))
+            text = io.StringIO()
+            stats = pstats.Stats(profiler, stream=text)
+            text.write(f"job {job_id}: {elapsed:.1f}s wall\n")
+            stats.sort_stats("cumulative").print_stats(PROFILE_TOP)
+            stats.sort_stats("tottime").print_stats(PROFILE_TOP)
+            (directory / f"{job_id}.txt").write_text(text.getvalue(), encoding="utf-8")
+            log(f"profile: profiles/{job_id}.prof ({elapsed:.1f}s)")
+
+        _best_effort(dump)
+
+
 def _best_effort(write, *args) -> None:
     try:
         write(*args)
@@ -428,7 +467,11 @@ class JobRunner:
             return
         try:
             _best_effort(self.store.append_log, job_id, "job started")
-            result = handler(record["payload"], progress)
+            result = _run_profiled(
+                self.store.root, job_id,
+                lambda: handler(record["payload"], progress),
+                lambda message: _best_effort(self.store.append_log, job_id, message),
+            )
             terminal_state = str(result.pop("_job_state", "succeeded"))
             terminal_message = str(result.pop("_job_message", "작업 완료"))
             if terminal_state not in {"succeeded", "needs_review"}:
