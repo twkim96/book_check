@@ -512,6 +512,10 @@ CREATE TABLE IF NOT EXISTS postings (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS postings_by_map ON postings(map_id);
 CREATE INDEX IF NOT EXISTS maps_by_normalized ON maps(normalized_sha256);
+-- Covers the SHA/version/profile lookups without reading the row: the
+-- profile column sits after the chunks BLOB, so filtering on it from the
+-- table read every map's overflow pages (~2 GB for 20k maps).
+CREATE INDEX IF NOT EXISTS maps_by_sha_profile ON maps(raw_sha256, map_version, profile);
 CREATE TABLE IF NOT EXISTS failures (
     raw_sha256 TEXT NOT NULL,
     map_version INTEGER NOT NULL,
