@@ -46,7 +46,7 @@ from mutation_io import (
 )
 from quarantine_review import QuarantineReviewError
 
-TOOL_VERSION = "merge-candidates-3"
+TOOL_VERSION = "merge-candidates-4"
 MIN_INSERT_CHARS = 500          # normalized characters per insertion
 PROBE_CHARS = 100
 QUARANTINE_SUBDIR = "merged_originals"
@@ -417,7 +417,8 @@ def _coverage(source_text, candidate_text, disposable_lines=frozenset()):
     waived. Each remaining gap is checked for revision-level differences
     (2026-12-04 user decision): a gap line with a similar candidate line
     between the same anchors, or a gap whose unexplained rest is short, is a
-    revision (``revision_chars``), not a missing passage.
+    revision (``revision_chars``), not a missing passage. So is a frequent
+    line count deficit shorter than ``REVISION_GAP_CHARS`` in all.
     """
     from collections import Counter
 
@@ -436,6 +437,9 @@ def _coverage(source_text, candidate_text, disposable_lines=frozenset()):
         if token in frequent:
             unmet[token] += 1
     unmet = {token: count - target_count[token] for token, count in unmet.items() if count > target_count[token]}
+    # A short count deficit is a scattered revision like a short gap (a
+    # missing passage shows in its other lines, which the chain checks).
+    frequent_revision = sum(len(token) * count for token, count in unmet.items()) < REVISION_GAP_CHARS
     missing_lines = missing_chars = waived_chars = revision_chars = 0
     first_missing = None
     gap, previous_target = [], -1
@@ -461,7 +465,10 @@ def _coverage(source_text, candidate_text, disposable_lines=frozenset()):
             close_gap(matched[index])
             previous_target = matched[index]
         elif token in frequent:
-            if unmet.get(token, 0) > 0:
+            if unmet.get(token, 0) > 0 and frequent_revision:
+                unmet[token] -= 1
+                revision_chars += len(token)
+            elif unmet.get(token, 0) > 0:
                 unmet[token] -= 1
                 missing_lines += 1
                 missing_chars += len(token)

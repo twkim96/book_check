@@ -434,7 +434,11 @@ def test_a_line_repeated_many_times_is_covered_by_count(tmp_path):
     assert cov["covered"] and cov["missing_chars"] == 0 and cov["frequent_chars"] > 0
     fewer = a + shout + c + e
     cov = merge_candidates._coverage(a + shout + c + shout + e, fewer)
-    assert cov["missing_lines"] == 40      # the candidate holds only half the copies
+    # Half the copies gone, 160 characters: a scattered revision, like a short gap.
+    assert cov["covered"] and cov["revision_chars"] == 160
+    long_shout = "“멍멍멍멍멍멍멍멍멍멍멍멍멍멍!”\n" * 40
+    cov = merge_candidates._coverage(a + long_shout + c + long_shout + e, a + long_shout + c + e)
+    assert cov["missing_lines"] == 40      # 640 characters missing by count
 
 
 def test_a_donor_differing_by_word_revisions_is_covered_and_quarantined(tmp_path):
