@@ -1418,6 +1418,10 @@ def main(argv=None):
     merge_apply.add_argument("--index", default=str(FILE_INDEX))
     merge_apply.add_argument("--confirm-count", type=int, required=True)
     merge_apply.add_argument("--confirm-plan-sha256", required=True)
+    merge_proof = sub.add_parser("merge-record-proof", help="keep the proof of a merge adopted before proofs "
+                                 "were recorded (purge proves its originals again from it)")
+    merge_proof.add_argument("--build", required=True, help="merge build report")
+    merge_proof.add_argument("--review", required=True, help="the accepted merge_join_review it was adopted with")
     pair_parser = sub.add_parser("pair-packet", help="bounded AI packet for one file pair (read-only)")
     pair_parser.add_argument("--cache", default=str(CONTENT_MAP_DB))
     pair_parser.add_argument("--left", required=True)
@@ -1465,9 +1469,11 @@ def main(argv=None):
                     confirm_plan_sha256=args.confirm_plan_sha256)
             _write_output(payload, getattr(args, "output", None))
             return 0 if payload.get("status", "succeeded") == "succeeded" else 1
-        if args.command in ("merge-suggest", "merge-build", "merge-plan", "merge-apply"):
+        if args.command in ("merge-suggest", "merge-build", "merge-plan", "merge-apply", "merge-record-proof"):
             import merge_candidates
-            if args.command == "merge-suggest":
+            if args.command == "merge-record-proof":
+                payload = merge_candidates.record_adopted_proof(args.db, args.build, args.review)
+            elif args.command == "merge-suggest":
                 payload = merge_candidates.suggest(args.db, args.base, args.donor)
             elif args.command == "merge-build":
                 payload = merge_candidates.build(args.db, args.manifest, args.output_dir,

@@ -184,7 +184,7 @@ PYTHONPATH=backend .venv/bin/python $E merge-joins --build $M/build_<rid>/<merge
 PYTHONPATH=backend .venv/bin/python $E merge-gaps  --build $M/build_<rid>/<merge-…>.build.json [--review <합류 검토>] --output $M/gaps_<rid>.json
 ```
 
-원본이 `covered=false`면 `merge-gaps`로 빠진 줄을 본다. 범위마다 1부터 세는 줄 번호(합류 검토 `disposable_spans`의 `lines`와 같은 번호), 정규화 문자 수, 본문(길면 앞뒤), 앞뒤 두 줄, 그리고 `found_elsewhere`(범위 글이 합본 어딘가에 있는 비율)를 낸다. `found_elsewhere`가 0.9 이상이면 원본의 장·게시 순서만 다른 글이라 잃는 것이 없다: `duplicate`로 지정한다. 나머지는 읽고 후기·공지·광고면 그 종류로 지정하고, 본문이면 manifest를 고친다. `--review`를 주면 이미 지정한 범위는 빠진다. 2026-12-04 운영에서 "합본해도 미포함" 5쌍 중 4쌍의 빠진 줄은 대부분 순서만 다른 글이었다.
+원본이 `covered=false`면 `merge-gaps`로 빠진 줄을 본다. 범위마다 1부터 세는 줄 번호(합류 검토 `disposable_spans`의 `lines`와 같은 번호), 정규화 문자 수, 본문(길면 앞뒤), 앞뒤 두 줄, 그리고 `found_elsewhere`(범위 글이 합본 어딘가에 있는 비율)를 낸다. `found_elsewhere`가 0.9 이상이면 원본의 장·게시 순서만 다른 글일 수 있어 `duplicate` 후보다. `duplicate`는 합본에 그 줄이 원본만큼 있을 때만 면제되므로(`merge-candidates-5`) 지정 뒤 `merge-gaps --review`로 남은 줄을 다시 본다. 나머지는 읽고 후기·공지·광고면 그 종류로 지정하고, 본문이면 manifest를 고친다. `--review`를 주면 이미 지정한 범위는 빠진다. 2026-12-04 운영에서 "합본해도 미포함" 5쌍 중 4쌍의 빠진 줄은 대부분 순서만 다른 글이었다.
 
 `merge-joins`는 삽입마다 앞뒤 두 줄, 삽입 처음·끝 두 줄, 다른 사본에서 그 덩어리의 원래 앞뒤 두 줄, 그리고 신호를 낸다.
 

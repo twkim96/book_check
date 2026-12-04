@@ -597,3 +597,98 @@ def test_a_merge_of_a_merged_copy_numbers_its_name_instead_of_repeating_the_suff
     report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", _manifest(
         fx, "base", [(len(a), "donor", [[len(a), len(a + b)]])])), fx["private"])
     assert os.path.basename(report["destination"]) == name
+
+
+def test_a_passage_between_repeated_lines_is_one_missing_run_not_two_small_revisions(tmp_path):
+    # Review C2: a 200-char line repeated elsewhere, 400 unique chars and the
+    # repeated line again, all left out: 800 missing chars, not two revisions.
+    shout = "와아아아! " * 40
+    unique = "".join(f"오직 이 사본에만 있는 장면 {n}번째 문장이다, 고유 값 {n * 37}.\n" for n in range(12))
+    body = _scene("본문", 300)
+    repeats = "".join(f"{shout}\n{_scene(f'구간{n}', 3)}" for n in range(10))
+    original = body + repeats + shout + "\n" + unique + shout + "\n" + _scene("끝", 200)
+    candidate = body + repeats + _scene("끝", 200)
+    coverage = merge_candidates._coverage(original, candidate)
+    assert coverage["covered"] is False
+    assert coverage["missing_chars"] >= len(merge_candidates._normalized(unique))
+
+
+def test_long_repeated_lines_out_of_order_are_not_covered_by_count(tmp_path):
+    a, b, c = ("가" * 300 + "\n", "나" * 300 + "\n", "다" * 300 + "\n")
+    coverage = merge_candidates._coverage((a + b + c) * 9, a * 9 + b * 9 + c * 9)
+    assert coverage["covered"] is False
+
+
+def test_a_duplicate_span_is_waived_only_when_the_merge_holds_its_lines():
+    body, moved, lost = _scene("본문", 200), _scene("옮긴 장", 40), _distinct_scene("잃은 장", 40)
+    original = body + moved + lost + _scene("끝", 100)
+    candidate = moved + body + _scene("끝", 100)          # the moved chapter is elsewhere; the lost one is not
+    first = len(body.splitlines()) + 1
+    span = range(first, first + len((moved + lost).splitlines()))
+    coverage = merge_candidates._coverage(original, candidate, dict.fromkeys(span, "duplicate"))
+    assert coverage["waived_chars"] == len(merge_candidates._normalized(moved))
+    assert coverage["missing_chars"] == len(merge_candidates._normalized(lost))
+
+
+def _adopt(fx, report, tmp_path):
+    review = _review(fx, report)
+    plan = merge_candidates.build_plan(fx["state_db"], report["report_path"], review, temp_dir=fx["temp"])
+    plan_path = _write(fx["private"] / f"plan-{report['candidate_sha256'][:8]}.json", plan)
+    return merge_candidates.apply(fx["state_db"], plan_path, report["report_path"], review, house_dir=fx["house"],
+                                  temp_dir=fx["temp"], index_path=tmp_path / "index.json",
+                                  confirm_count=plan["action_count"], confirm_plan_sha256=plan["plan_sha256"])
+
+
+def _purge_reasons(fx, result):
+    from library_management import purge_preview
+
+    ops = [q["operation_id"] for q in result["quarantined"]]
+    return {item["file_id"]: item["blocked_reasons"]
+            for item in purge_preview(fx["state_db"], operation_ids=ops)["items"]}
+
+
+def test_purging_a_merge_original_proves_it_again_including_the_holder_of_a_cut_passage(tmp_path):
+    a, e = _scene("본편", 300), _scene("본편 뒤", 300)
+    foreign = _distinct_scene("다른 작품", 300)
+    holder_text = _scene("앞", 50) + foreign + _scene("뒤", 50)
+    fx = _house(tmp_path, {"base": ("작품 1-9.txt", a + foreign + e), "holder": ("다른 작품 1-5.txt", holder_text)})
+    report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", _removal_manifest(
+        fx, "base", len(a), len(a + foreign), "holder")), fx["private"])
+    result = _adopt(fx, report, tmp_path)
+    proof = merge_candidates.proof_dir(fx["state_db"]) / f"{report['candidate_sha256']}.json"
+    assert json.loads(proof.read_text(encoding="utf-8"))["manifest"]["removals"]
+    assert _purge_reasons(fx, result) == {fx["ids"]["base"]: []}
+
+    # The holder lost the cut passage after the adoption: the base's purge waits.
+    fx["paths"]["holder"].write_text(_scene("앞", 50) + _scene("뒤", 50), encoding="utf-8")
+    assert _purge_reasons(fx, result) == {fx["ids"]["base"]: ["merge_holder_changed"]}
+
+    proof.unlink()
+    assert _purge_reasons(fx, result) == {fx["ids"]["base"]: ["merge_proof_missing"]}
+
+
+def test_a_merge_original_is_proved_again_against_the_keep_it_defers_to_now(tmp_path):
+    a, c, e = (_scene(n, 300) for n in ("공통", "기준", "끝"))
+    b = _distinct_scene("추가", 300)
+    fx = _house(tmp_path, {"base": ("작품 1-9.txt", a + c + e), "donor": ("작품 1-9 다른본.txt", a + b + e)})
+    _verdicts(fx, "base", ["donor"])
+    report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", _manifest(
+        fx, "base", [(len(a + c), "donor", [[len(a), len(a + b)]])])), fx["private"])
+    result = _adopt(fx, report, tmp_path)
+    assert _purge_reasons(fx, result) == {fx["ids"]["base"]: [], fx["ids"]["donor"]: []}
+    # A later keep (the merged copy's own replacement) without the donor's
+    # passage: the donor is no longer proved, the base still is.
+    later = fx["house"] / "작품 1-9 최신본.txt"
+    later.write_text(a + c + e, encoding="utf-8")
+    conn = decision_store.connect_state_db(fx["state_db"])
+    try:
+        later_id = _register(conn, later)
+        reason = merge_candidates.MERGE_REASON_PREFIX + report["candidate_sha256"][:16]
+        paths = {q["file_id"]: conn.execute("SELECT quarantine_path FROM operations WHERE operation_id = ?",
+                                            (q["operation_id"],)).fetchone()[0] for q in result["quarantined"]}
+        problems = {fid: merge_candidates.purge_problems(conn, fx["state_db"], reason, file_id=fid,
+                                                         quarantine_path=path, keep_file_id=later_id)
+                    for fid, path in paths.items()}
+    finally:
+        conn.close()
+    assert problems == {fx["ids"]["base"]: [], fx["ids"]["donor"]: ["merge_not_fully_covered"]}

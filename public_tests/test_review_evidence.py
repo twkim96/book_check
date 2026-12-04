@@ -214,11 +214,16 @@ def test_merge_gaps_lists_the_lines_a_merge_left_out_and_waives_named_spans(tmp_
     assert gap["found_elsewhere"] == 0.0                   # really left out, not moved
     assert gap["before"][-1] == p3.splitlines()[59] and gap["after"][0] == p4.splitlines()[0]
 
-    review = private / "review.json"
-    review.write_text(json.dumps({
-        "kind": "merge_join_review", "candidate_sha256": report["candidate_sha256"], "accepted": True,
-        "reason": "r", "disposable_spans": [{"file_id": ids["b.txt"], "raw_sha256": shas["b.txt"],
-                                              "lines": gap["lines"], "kind": "duplicate", "reason": "r"}]},
-        ensure_ascii=False), encoding="utf-8")
-    waived = review_evidence.merge_gaps(state_db, report["report_path"], review)["sources"]
-    assert all(source["ranges"] == [] for source in waived)
+    def gaps_with(kind, name):
+        review = private / name
+        review.write_text(json.dumps({
+            "kind": "merge_join_review", "candidate_sha256": report["candidate_sha256"], "accepted": True,
+            "reason": "r", "disposable_spans": [{"file_id": ids["b.txt"], "raw_sha256": shas["b.txt"],
+                                                  "lines": gap["lines"], "kind": kind, "reason": "r"}]},
+            ensure_ascii=False), encoding="utf-8")
+        return {s["file_id"]: s for s in review_evidence.merge_gaps(state_db, report["report_path"], review)["sources"]}
+
+    # A named afterword is waived; text called a duplicate that the merge
+    # does not hold is still missing (the claim is checked, not trusted).
+    assert all(source["ranges"] == [] for source in gaps_with("afterword", "r1.json").values())
+    assert gaps_with("duplicate", "r2.json")[ids["b.txt"]]["ranges"][0]["lines"] == gap["lines"]

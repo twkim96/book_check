@@ -46,11 +46,13 @@ from mutation_io import (
 )
 from quarantine_review import QuarantineReviewError
 
-TOOL_VERSION = "merge-candidates-4"
+TOOL_VERSION = "merge-candidates-5"
 MIN_INSERT_CHARS = 500          # normalized characters per insertion
 PROBE_CHARS = 100
 QUARANTINE_SUBDIR = "merged_originals"
 STAGING_DIR = ".merge_staging"
+PROOF_DIR_NAME = "merge_proofs"       # beside the state DB; one write-once file per adopted candidate
+MERGE_REASON_PREFIX = "user_approval:merge:"
 DISPOSABLE_KINDS = frozenset({"afterword", "greeting", "notice", "ad", "site_text", "toc", "duplicate"})
 MAX_DISPOSABLE_SHARE = 0.10     # disposable spans may waive at most this share of an original
 # Revision-level differences are disposable (2026-12-04 user decision). In an
@@ -66,6 +68,9 @@ MAX_REVISION_SHARE = 0.15
 # A line repeated more often than this in the candidate (a separator, a short
 # exclamation) is matched by count, not placed on the in-order chain.
 FREQUENT_LINE_OCCURRENCES = 8
+# Only short lines (separators, short exclamations) are matched by count;
+# a longer repeated line keeps its order (review C2).
+FREQUENT_LINE_MAX_CHARS = 80
 # An original no encoding decodes strictly (a few broken bytes) is read with
 # replacement characters; its encoding is recorded with this suffix and the
 # damage it carries into the merged copy is reported (``replacement_chars``).
@@ -524,14 +529,21 @@ def _coverage(source_text, candidate_text, disposable_lines=frozenset(), missing
     """Is every line of the original in the candidate, in order?
 
     Lines sit on the heaviest in-order chain of equal lines; a line repeated
-    more than ``FREQUENT_LINE_OCCURRENCES`` times in the candidate is matched
-    by count instead (a bounded chain once missed the 9th repeat of a short
-    line even in the base itself). Lines the join review named disposable are
-    waived. Each remaining gap is checked for revision-level differences
+    more than ``FREQUENT_LINE_OCCURRENCES`` times in the candidate stays out
+    of the chain and is matched by count within the candidate stretch
+    between the same chain anchors (a bounded chain once missed the 9th
+    repeat of a short line even in the base itself). A repeated line with no
+    copy left in its stretch joins that stretch's gap, so a missing passage
+    is measured as one run whatever its lines are.
+
+    Lines the join review named disposable are waived; ``disposable_lines``
+    is a set, or {line: kind}. A ``duplicate`` line is waived only when the
+    candidate holds at least as many copies of it as the original (the
+    claim that the text is elsewhere in the merge is checked, not trusted).
+    Each remaining gap is checked for revision-level differences
     (2026-12-04 user decision): a gap line with a similar candidate line
     between the same anchors, or a gap whose unexplained rest is short, is a
-    revision (``revision_chars``), not a missing passage. So is a frequent
-    line count deficit shorter than ``REVISION_GAP_CHARS`` in all.
+    revision (``revision_chars``), not a missing passage.
 
     ``missing``, a list, receives the line numbers (1-based, as in
     disposable spans) of the lines counted missing. ``held_lines`` are lines
@@ -543,29 +555,24 @@ def _coverage(source_text, candidate_text, disposable_lines=frozenset(), missing
     target = _tokens(candidate_text)
     target_tokens = [token for _n, token in target]
     target_count = Counter(target_tokens)
-    frequent = {token for token, count in target_count.items() if count > FREQUENT_LINE_OCCURRENCES}
+    kinds = disposable_lines if isinstance(disposable_lines, dict) else dict.fromkeys(disposable_lines, "")
+    source_count = Counter(token for _n, token in source)
+    waived = {number for number, kind in kinds.items() if kind != "duplicate"}
+    waived |= {number for number, token in source
+               if kinds.get(number) == "duplicate" and target_count[token] >= source_count[token]}
+    frequent = {token for token, count in target_count.items()
+                if count > FREQUENT_LINE_OCCURRENCES and len(token) <= FREQUENT_LINE_MAX_CHARS}
     src_index = [i for i, (_n, token) in enumerate(source) if token not in frequent]
     tgt_index = [j for j, token in enumerate(target_tokens) if token not in frequent]
     matched = {src_index[a]: tgt_index[b] for a, b in _chain_pairs(
         [source[i][1] for i in src_index], [target_tokens[j] for j in tgt_index])}
-    # Frequent lines: covered while the candidate holds as many copies.
-    unmet, frequent_chars = Counter(), 0
-    for number, token in source:
-        if token in frequent and number not in disposable_lines and number not in held_lines:
-            unmet[token] += 1
-    unmet = {token: count - target_count[token] for token, count in unmet.items() if count > target_count[token]}
-    # A short count deficit is a scattered revision like a short gap (a
-    # missing passage shows in its other lines, which the chain checks).
-    frequent_revision = sum(len(token) * count for token, count in unmet.items()) < REVISION_GAP_CHARS
-    missing_lines = missing_chars = waived_chars = revision_chars = held_chars = 0
+    missing_lines = missing_chars = waived_chars = revision_chars = held_chars = frequent_chars = 0
     first_missing = None
-    gap, previous_target = [], -1
 
-    def close_gap(next_target):
+    def close_gap(gap, window):
         nonlocal missing_lines, missing_chars, revision_chars, first_missing
         if not gap:
             return
-        window = target_tokens[previous_target + 1:next_target]
         explained = _explained([token for _n, token in gap], window)
         rest = [(number, token) for (number, token), hit in zip(gap, explained) if not hit]
         if sum(len(token) for _n, token in rest) < REVISION_GAP_CHARS:
@@ -577,32 +584,36 @@ def _coverage(source_text, candidate_text, disposable_lines=frozenset(), missing
             if missing is not None:
                 missing.extend(number for number, _token in rest)
             first_missing = rest[0][0] if first_missing is None else first_missing
-        gap.clear()
+
+    # Walk the stretches between chain anchors: each holds the source lines
+    # after one matched line and the candidate lines after its match.
+    stretch, previous_target = [], -1
+
+    def close_stretch(next_target):
+        nonlocal frequent_chars
+        window = target_tokens[previous_target + 1:next_target]
+        copies = Counter(token for token in window if token in frequent)
+        gap = []
+        for number, token in stretch:
+            if token in frequent and copies[token] > 0:
+                copies[token] -= 1
+                frequent_chars += len(token)
+            else:
+                gap.append((number, token))
+        close_gap(gap, window)
+        stretch.clear()
 
     for index, (number, token) in enumerate(source):
         if index in matched:
-            close_gap(matched[index])
+            close_stretch(matched[index])
             previous_target = matched[index]
         elif number in held_lines:
             held_chars += len(token)
-        elif number in disposable_lines:
+        elif number in waived:
             waived_chars += len(token)
-        elif token in frequent:
-            if unmet.get(token, 0) > 0 and frequent_revision:
-                unmet[token] -= 1
-                revision_chars += len(token)
-            elif unmet.get(token, 0) > 0:
-                unmet[token] -= 1
-                missing_lines += 1
-                missing_chars += len(token)
-                if missing is not None:
-                    missing.append(number)
-                first_missing = number if first_missing is None else first_missing
-            else:
-                frequent_chars += len(token)
         else:
-            gap.append((number, token))
-    close_gap(len(target_tokens))
+            stretch.append((number, token))
+    close_stretch(len(target_tokens))
     total = sum(len(token) for _n, token in source)
     return {"source_lines": len(source), "source_chars": total, "missing_lines": missing_lines,
             "missing_chars": missing_chars, "first_missing_line": first_missing,
@@ -611,7 +622,7 @@ def _coverage(source_text, candidate_text, disposable_lines=frozenset(), missing
 
 
 def _disposable_lines(review, expected_shas):
-    """{file_id: set(line numbers)} from the join review, validated."""
+    """{file_id: {line number: kind}} from the join review, validated."""
     result = {}
     for span in review.get("disposable_spans") or ():
         file_id = span.get("file_id")
@@ -624,8 +635,146 @@ def _disposable_lines(review, expected_shas):
         lines = span.get("lines")
         if not isinstance(lines, list) or len(lines) != 2 or not 1 <= lines[0] <= lines[1]:
             raise QuarantineReviewError(f"{file_id}: disposable span lines must be [first, last] (1-based)")
-        result.setdefault(file_id, set()).update(range(lines[0], lines[1] + 1))
+        result.setdefault(file_id, {}).update(dict.fromkeys(range(lines[0], lines[1] + 1), span["kind"]))
     return result
+
+
+def _coverage_problem(cov):
+    """Why a coverage result does not prove an original is in a copy (None: it does)."""
+    if not cov["covered"]:
+        return "not_fully_covered"
+    if cov["waived_chars"] > cov["source_chars"] * MAX_DISPOSABLE_SHARE:
+        return "too_much_waived"
+    if cov["revision_chars"] > cov["source_chars"] * MAX_REVISION_SHARE:
+        return "too_much_revision"
+    return None
+
+
+def proof_dir(state_db):
+    return Path(state_db).resolve().parent / PROOF_DIR_NAME
+
+
+def _proof_payload(report, review):
+    expected = {fid: info["raw_sha256"] for fid, info in report["sources"].items()}
+    _disposable_lines(review, expected)     # validated here, re-read at purge
+    return {
+        "kind": "merge_proof", "tool_version": TOOL_VERSION,
+        "candidate_sha256": report["candidate_sha256"],
+        "manifest_sha256": report["manifest_sha256"], "manifest": report["manifest"],
+        "sources": {fid: {"raw_sha256": info["raw_sha256"], "encoding": info["encoding"]}
+                    for fid, info in sorted(report["sources"].items())},
+        "disposable_spans": review.get("disposable_spans") or [],
+        "review_reason": review["reason"],
+    }
+
+
+def record_proof(state_db, report, review):
+    """Keep what an adoption proved, so purge can prove it again (write once).
+
+    The proof names the originals' bytes and encodings, the manifest (with
+    its removals and their holders) and the spans the join review waived.
+    """
+    if review.get("kind") != "merge_join_review" or review.get("accepted") is not True \
+            or review.get("candidate_sha256") != report["candidate_sha256"]:
+        raise QuarantineReviewError("an accepted merge_join_review of this candidate is required")
+    if _canonical(report["manifest"]) != report["manifest_sha256"]:
+        raise QuarantineReviewError("build report manifest was edited")
+    payload = _proof_payload(report, review)
+    directory = proof_dir(state_db)
+    ensure_directory_nofollow(directory, mode=0o700)
+    path = directory / f"{report['candidate_sha256']}.json"
+    try:
+        _write_new(path, (json.dumps(payload, ensure_ascii=False, indent=1, sort_keys=True) + "\n").encode())
+    except FileExistsError:
+        if _load(path) != payload:
+            raise QuarantineReviewError("another merge proof already exists for this candidate") from None
+    return path
+
+
+def record_adopted_proof(state_db, build_path, review_path):
+    """Backfill the proof of a merge adopted before proofs were kept."""
+    report, review = _load(build_path), _load(review_path)
+    if report.get("kind") != "merge_build":
+        raise QuarantineReviewError("build report kind must be 'merge_build'")
+    reason = MERGE_REASON_PREFIX + report["candidate_sha256"][:16]
+    conn = quarantine_review.open_readonly(state_db)
+    try:
+        adopted = conn.execute("SELECT COUNT(*) FROM quarantine_item_events WHERE reason = ?",
+                               (reason,)).fetchone()[0]
+    finally:
+        conn.close()
+    if not adopted:
+        raise QuarantineReviewError("no quarantine was made for this candidate's adoption")
+    path = record_proof(state_db, report, review)
+    return {"kind": "merge_proof_record", "candidate_sha256": report["candidate_sha256"],
+            "proof_path": str(path), "quarantine_events": adopted}
+
+
+def _load_proof(state_db, reason):
+    prefix = reason[len(MERGE_REASON_PREFIX):]
+    if not re.fullmatch(r"[0-9a-f]{16}", prefix):
+        return None
+    directory = proof_dir(state_db)
+    paths = sorted(directory.glob(f"{prefix}*.json")) if directory.is_dir() else []
+    if len(paths) != 1:
+        return None
+    proof = _load(paths[0])
+    if proof.get("kind") != "merge_proof" or not str(proof.get("candidate_sha256", "")).startswith(prefix) \
+            or paths[0].name != f"{proof['candidate_sha256']}.json" \
+            or _canonical(proof.get("manifest")) != proof.get("manifest_sha256"):
+        raise QuarantineReviewError("merge proof is malformed")
+    return proof
+
+
+def purge_problems(conn, state_db, reason, *, file_id, quarantine_path, keep_file_id):
+    """Why a merge original in quarantine may not be purged (empty: proved again).
+
+    Adoption proved the original's lines in the merged copy; a purge is final,
+    so the proof is redone now against the file the item defers to, with the
+    spans the join review waived, and every removal cut from the base is
+    proved again in its holder, which must still be an active house file with
+    the recorded bytes.
+    """
+    try:
+        proof = _load_proof(state_db, reason)
+    except QuarantineReviewError:
+        return ["merge_proof_invalid"]
+    if proof is None:
+        return ["merge_proof_missing"]
+    row, keep = _file_row(conn, file_id), _file_row(conn, keep_file_id) if keep_file_id else None
+    source = proof["sources"].get(file_id)
+    if source is None or row is None or row["fp_raw_sha256"] != source["raw_sha256"]:
+        return ["merge_proof_other_bytes"]
+    if keep is None or not keep["active"] or keep["source"] != "house" or not keep["fp_raw_sha256"]:
+        return ["merge_keep_not_in_house"]
+    try:
+        text, _ = _read_exact(quarantine_path, source["encoding"], source["raw_sha256"], file_id)
+        keep_text, _ = _read_exact(keep["canonical_path"], keep["fp_encoding"], keep["fp_raw_sha256"],
+                                   keep_file_id)
+    except (QuarantineReviewError, OSError, RuntimeError):
+        return ["merge_proof_unreadable"]
+    manifest, problems, held_lines = proof["manifest"], [], frozenset()
+    if file_id == manifest["base"]["file_id"]:
+        held_lines = _held_lines(manifest, text)
+        for removal in manifest.get("removals") or ():
+            holder = removal["held_by"]
+            try:
+                holder_text = _source(conn, holder["file_id"], holder["raw_sha256"])[1]
+            except (QuarantineReviewError, OSError, RuntimeError):
+                problems.append("merge_holder_changed")
+                continue
+            held = _coverage(text[removal["start"]:removal["end"]], holder_text)
+            if not held["covered"] or held["revision_chars"] > held["source_chars"] * MAX_REVISION_SHARE:
+                problems.append("merge_holder_lacks_text")
+    try:
+        disposable = _disposable_lines({"disposable_spans": proof["disposable_spans"]},
+                                       {fid: s["raw_sha256"] for fid, s in proof["sources"].items()})
+    except QuarantineReviewError:
+        return ["merge_proof_invalid"]
+    problem = _coverage_problem(_coverage(text, keep_text, disposable.get(file_id, {}), held_lines=held_lines))
+    if problem:
+        problems.append(f"merge_{problem}")
+    return sorted(set(problems))
 
 
 def _lines_with_offsets(text):
@@ -954,13 +1103,9 @@ def build_plan(state_db, build_path, review_path, *, temp_dir, house_dir=None):
     reasons_of = {}
     for file_id, row in sorted(rows.items()):
         reasons = []
-        cov = coverage[file_id]
-        if not cov["covered"]:
-            reasons.append("not_fully_covered")
-        elif cov["waived_chars"] > cov["source_chars"] * MAX_DISPOSABLE_SHARE:
-            reasons.append("too_much_waived")
-        elif cov["revision_chars"] > cov["source_chars"] * MAX_REVISION_SHARE:
-            reasons.append("too_much_revision")
+        problem = _coverage_problem(coverage[file_id])
+        if problem:
+            reasons.append(problem)
         if file_id in human:
             reasons.append("human_relation")
         if file_id not in held and undisposed_keeps.get(file_id, set()) - held_ops:
@@ -1120,6 +1265,8 @@ def adopt(state_db, build_path, review_path, *, house_dir, temp_dir, index_path,
         plan = build_plan(state_db, build_path, review_path, temp_dir=temp_dir, house_dir=house_dir)
         if plan["plan_sha256"] != plan_sha256 or not plan["apply_available"]:
             raise QuarantineReviewError("merge plan changed or is blocked; build a new plan")
+        # Before any original moves: purge proves them again from this record.
+        record_proof(state_db, report, _load(review_path))
         conn = decision_store.connect_state_db(state_db)
         try:
             issues = _settled_doctor_issues(conn)
@@ -1169,7 +1316,7 @@ def adopt(state_db, build_path, review_path, *, house_dir, temp_dir, index_path,
             raise
         conn = decision_store.connect_state_db(state_db)
         quarantined = []
-        reason = f"user_approval:merge:{plan['candidate_sha256'][:16]}"
+        reason = MERGE_REASON_PREFIX + plan["candidate_sha256"][:16]
         try:
             try:
                 if plan["adopted_file_id"] is None:

@@ -1394,6 +1394,12 @@ def purge_preview(state_db: Path, *, operation_ids: Sequence[int]) -> dict:
         blockers = []
         if len(rows) != len(selected):
             blockers.append("operation_not_found")
+        # Merge originals are purged only when the adoption's proof holds again.
+        merged = {r[0]: (r[1], r[2]) for r in conn.execute(
+            f"SELECT operation_id, state_reason, current_keep_file_id FROM quarantine_items "
+            f"WHERE operation_id IN ({placeholders}) AND state_reason LIKE 'user_approval:merge:%'",
+            selected)} if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'quarantine_items'").fetchone() else {}
         items, total_size = [], 0
         for row in rows:
             path = Path(row["quarantine_path"] or row["dest_path"] or "")
@@ -1419,6 +1425,13 @@ def purge_preview(state_db: Path, *, operation_ids: Sequence[int]) -> dict:
                         keep_evidence = inspect_regular_file(validated_keep_path)
                 except (OSError, RuntimeError) as exc:
                     item_blockers.append(f"safety_revalidation_failed:{exc}")
+            if not item_blockers and row["operation_id"] in merged:
+                import merge_candidates
+
+                reason, current_keep = merged[row["operation_id"]]
+                item_blockers += merge_candidates.purge_problems(
+                    conn, state_db, reason, file_id=row["file_id"], quarantine_path=path,
+                    keep_file_id=current_keep or row["keep_file_id"])
             blockers.extend(f"{row['operation_id']}:{value}" for value in item_blockers)
             total_size += size
             items.append({"operation_id": row["operation_id"], "file_id": row["file_id"],
