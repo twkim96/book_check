@@ -10,7 +10,8 @@ appear in the other, and the longest passages only one side has.
 one-side text is only scattered revisions can go; blocks both ways need a
 merge); ``packet`` writes them as one reading text. ``merge-trial`` runs
 ``merge_candidates.suggest`` both ways on the merge candidates, ``merge-joins``
-shows each insertion boundary of a built candidate, and ``draft-batch`` turns
+shows each insertion boundary of a built candidate, ``merge-gaps`` lists the
+lines of each original it leaves uncovered, and ``draft-batch`` turns
 the AI's per-pair decisions (by side) into an ``open_review_batch``. The
 procedure and criteria are in ``docs/operations/ai-review-tools.md``.
 
@@ -481,6 +482,75 @@ def merge_joins(state_db, build_path):
             "coverage": report["coverage"], "joins": joins}
 
 
+GAP_TEXT_CHARS = 1200
+GAP_PROBE_CHARS, GAP_PROBE_STEP = 40, 80
+
+
+def _found_elsewhere(body, folded_candidate):
+    """Share of the range's normalized 40-char probes the candidate holds
+    anywhere (moved or repeated text is not lost)."""
+    import merge_candidates
+
+    folded = merge_candidates._normalized(body)
+    probes = [folded[i:i + GAP_PROBE_CHARS] for i in range(0, max(1, len(folded) - GAP_PROBE_CHARS + 1),
+                                                           GAP_PROBE_STEP)]
+    probes = [probe for probe in probes if probe]
+    return round(sum(probe in folded_candidate for probe in probes) / len(probes), 3) if probes else 1.0
+
+
+def merge_gaps(state_db, build_path, review_path=None):
+    """The lines of each original a built candidate does not cover.
+
+    Line numbers are 1-based as in a join review's ``disposable_spans``, so
+    a range read here can be named there (``afterword``, ``notice``...) or
+    answered by a better manifest. ``found_elsewhere`` is the share of the
+    range's text the candidate holds anywhere: text moved or repeated in the
+    original is not lost (``duplicate``). Lines the review already waives are
+    left out.
+    """
+    import merge_candidates
+    import quarantine_review
+
+    report = merge_candidates._load(build_path)
+    candidate = Path(report["candidate_path"]).read_bytes().decode("utf-8")
+    shas = {file_id: info["raw_sha256"] for file_id, info in report["sources"].items()}
+    waived = merge_candidates._disposable_lines(_load_json(review_path), shas) if review_path else {}
+    sources = []
+    folded_candidate = merge_candidates._normalized(candidate)
+    conn = quarantine_review.open_readonly(state_db)
+    try:
+        texts = {file_id: merge_candidates._source(conn, file_id, sha, allow_held=True)[1]
+                 for file_id, sha in shas.items()}
+    finally:
+        conn.close()
+    for file_id, text in texts.items():
+        missing = []
+        coverage = merge_candidates._coverage(text, candidate, waived.get(file_id, frozenset()), missing)
+        lines = text.splitlines()
+        ranges = []
+        for number in sorted(missing):
+            last = ranges[-1]["lines"][1] if ranges else None
+            if last is not None and all(not lines[n - 1].strip() for n in range(last + 1, number)):
+                ranges[-1]["lines"][1] = number
+            else:
+                ranges.append({"lines": [number, number]})
+        for item in ranges:
+            first, last = item["lines"]
+            body = "\n".join(lines[first - 1:last])
+            before = [line for line in lines[max(0, first - 6):first - 1] if line.strip()][-2:]
+            after = [line for line in lines[last:last + 5] if line.strip()][:2]
+            item.update({
+                "chars": len(merge_candidates._normalized(body)),
+                "found_elsewhere": _found_elsewhere(body, folded_candidate),
+                "text": body if len(body) <= GAP_TEXT_CHARS
+                else body[:GAP_TEXT_CHARS // 2] + "\n[...]\n" + body[-GAP_TEXT_CHARS // 2:],
+                "before": before, "after": after})
+        sources.append({"file_id": file_id, "raw_sha256": shas[file_id], "coverage": coverage,
+                        "ranges": ranges})
+    return {"kind": "merge_gaps", "version": EVIDENCE_VERSION, "candidate_sha256": report["candidate_sha256"],
+            "sources": sources}
+
+
 def draft_batch(items_doc, decisions_doc):
     """An ``open_review_batch`` from the AI's decisions written by side.
 
@@ -579,6 +649,10 @@ def build_parser():
     j = sub.add_parser("merge-joins", help="insertion boundaries of a merge build (read-only)")
     j.add_argument("--build", required=True, help="merge-build report")
     j.add_argument("--output", required=True)
+    gp = sub.add_parser("merge-gaps", help="lines of each original a merge build leaves uncovered (read-only)")
+    gp.add_argument("--build", required=True, help="merge-build report")
+    gp.add_argument("--review", help="join review whose disposable spans are already waived")
+    gp.add_argument("--output", required=True)
     d = sub.add_parser("draft-batch", help="open_review_batch from decisions written by side")
     d.add_argument("--items", required=True)
     d.add_argument("--decisions", required=True)
@@ -625,6 +699,13 @@ def main(argv=None):
             write_private(payload, args.output)
             seams = [(j["seamless_before"], j["seamless_after"]) for j in payload["joins"]]
             print(f"{len(seams)} insertions, seamless (before, after): {seams} -> {args.output}")
+        elif args.command == "merge-gaps":
+            payload = merge_gaps(args.db, args.build, args.review)
+            write_private(payload, args.output)
+            for source in payload["sources"]:
+                print(f"{source['file_id']}: {len(source['ranges'])} ranges, "
+                      f"{source['coverage']['missing_chars']} chars uncovered")
+            print("->", args.output)
         else:
             payload = draft_batch(_load_json(args.items), _load_json(args.decisions))
             write_private(payload, args.output)

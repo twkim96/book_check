@@ -170,3 +170,49 @@ def test_merge_trial_and_joins_on_copies_that_each_lack_a_scene(tmp_path):
     assert join["seamless_before"] is False and join["seamless_after"] is True
     assert join["donor_before"][-1].startswith("1") and join["base_before"][-1].startswith("산길")
     assert join["block_head"][0].startswith("누락 장면 0번째") and join["urls"] == 0
+
+
+def test_merge_gaps_lists_the_lines_a_merge_left_out_and_waives_named_spans(tmp_path):
+    import hashlib
+    import merge_candidates
+
+    house = tmp_path / "house"
+    house.mkdir()
+    p1, p2, p3, p4 = (_scene(name, 120) for name in ("시작", "중반", "누락", "결말"))
+    half = "".join(p3.splitlines(keepends=True)[:60])
+    (house / "a.txt").write_text(p1 + p2 + p4, encoding="utf-8")
+    (house / "b.txt").write_text(p1 + p3 + p4, encoding="utf-8")
+    state_db = tmp_path / ".state" / "dedup.sqlite3"
+    conn = decision_store.initialize_state_db(state_db)
+    try:
+        ids = {name: _register(conn, house / name) for name in ("a.txt", "b.txt")}
+    finally:
+        conn.close()
+    shas = {name: hashlib.sha256((house / name).read_bytes()).hexdigest() for name in ids}
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    os.chmod(private, 0o700)
+    manifest = {"kind": "merge_manifest", "base": {"file_id": ids["a.txt"], "raw_sha256": shas["a.txt"]},
+                "insertions": [{"insert_at": len(p1 + p2),
+                                "donor": {"file_id": ids["b.txt"], "raw_sha256": shas["b.txt"]},
+                                "spans": [[len(p1), len(p1 + half)]], "reason": "앞 절반만"}]}
+    (private / "m.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    report = merge_candidates.build(state_db, private / "m.json", private)
+
+    gaps = {s["file_id"]: s for s in review_evidence.merge_gaps(state_db, report["report_path"])["sources"]}
+    first = len(p1.splitlines()) + 61                      # the donor's second half of the scene
+    assert gaps[ids["a.txt"]]["ranges"] == []
+    (gap,) = gaps[ids["b.txt"]]["ranges"]
+    assert gap["lines"] == [first, first + 59]
+    assert gap["chars"] == gaps[ids["b.txt"]]["coverage"]["missing_chars"]
+    assert gap["found_elsewhere"] == 0.0                   # really left out, not moved
+    assert gap["before"][-1] == p3.splitlines()[59] and gap["after"][0] == p4.splitlines()[0]
+
+    review = private / "review.json"
+    review.write_text(json.dumps({
+        "kind": "merge_join_review", "candidate_sha256": report["candidate_sha256"], "accepted": True,
+        "reason": "r", "disposable_spans": [{"file_id": ids["b.txt"], "raw_sha256": shas["b.txt"],
+                                              "lines": gap["lines"], "kind": "duplicate", "reason": "r"}]},
+        ensure_ascii=False), encoding="utf-8")
+    waived = review_evidence.merge_gaps(state_db, report["report_path"], review)["sources"]
+    assert all(source["ranges"] == [] for source in waived)

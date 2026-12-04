@@ -181,12 +181,16 @@ M=$D/merge; mkdir -m 700 $M $M/build_<rid>
 PYTHONPATH=backend .venv/bin/python $Q merge-suggest --base <기준본 file_id> --donor <다른 file_id> --output $M/manifest_<rid>.json
 PYTHONPATH=backend .venv/bin/python $Q merge-build --manifest $M/manifest_<rid>.json --output-dir $M/build_<rid>
 PYTHONPATH=backend .venv/bin/python $E merge-joins --build $M/build_<rid>/<merge-…>.build.json --output $M/joins_<rid>.json
+PYTHONPATH=backend .venv/bin/python $E merge-gaps  --build $M/build_<rid>/<merge-…>.build.json [--review <합류 검토>] --output $M/gaps_<rid>.json
 ```
+
+원본이 `covered=false`면 `merge-gaps`로 빠진 줄을 본다. 범위마다 1부터 세는 줄 번호(합류 검토 `disposable_spans`의 `lines`와 같은 번호), 정규화 문자 수, 본문(길면 앞뒤), 앞뒤 두 줄, 그리고 `found_elsewhere`(범위 글이 합본 어딘가에 있는 비율)를 낸다. `found_elsewhere`가 0.9 이상이면 원본의 장·게시 순서만 다른 글이라 잃는 것이 없다: `duplicate`로 지정한다. 나머지는 읽고 후기·공지·광고면 그 종류로 지정하고, 본문이면 manifest를 고친다. `--review`를 주면 이미 지정한 범위는 빠진다. 2026-12-04 운영에서 "합본해도 미포함" 5쌍 중 4쌍의 빠진 줄은 대부분 순서만 다른 글이었다.
 
 `merge-joins`는 삽입마다 앞뒤 두 줄, 삽입 처음·끝 두 줄, 다른 사본에서 그 덩어리의 원래 앞뒤 두 줄, 그리고 신호를 낸다.
 
 - `seamless_before`·`seamless_after`: 다른 사본에서 덩어리 앞(뒤) 줄이 합본의 앞(뒤) 줄과 같은가. 기준본 끝 뒤에 뒷부분·외전을 붙이는 경우 `seamless_before`가 참이면 이음매가 맞다. 둘 다 거짓이면 같은 자리에 두 사본이 서로 다른 장면을 가진 것이니 원문을 읽는다.
 - `urls`·`han_share`: 넣는 덩어리의 URL 수와 한자 비율. 광고·사이트 문구·원문(중국어) 혼입의 신호다.
+- 삽입이 문장 중간(`base_before`가 "없었", `base_after`가 "다.")이나 다음 글 머리글 뒤에 들어가면 `merge-suggest`의 줄 diff가 짧은 공통 줄에 끌린 것이다. manifest의 `insert_at`을 장·글 경계로 옮기거나, 이어진 다른 사본 구간을 한 덩어리 span으로 합쳐 다시 `merge-build`한다.
 
 ### 합류 검토 기준 (2026-12-04 운영에서 확인)
 

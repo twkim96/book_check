@@ -442,6 +442,11 @@ def test_a_line_repeated_many_times_is_covered_by_count(tmp_path):
     long_shout = "“멍멍멍멍멍멍멍멍멍멍멍멍멍멍!”\n" * 40
     cov = merge_candidates._coverage(a + long_shout + c + long_shout + e, a + long_shout + c + e)
     assert cov["missing_lines"] == 40      # 640 characters missing by count
+    # Those lines named disposable (a repeated separator block) are waived, not counted.
+    second = len((a + long_shout + c).splitlines())
+    cov = merge_candidates._coverage(a + long_shout + c + long_shout + e, a + long_shout + c + e,
+                                     frozenset(range(second + 1, second + 41)))
+    assert cov["covered"] and cov["waived_chars"] == len(long_shout) - 40
 
 
 def test_a_donor_differing_by_word_revisions_is_covered_and_quarantined(tmp_path):

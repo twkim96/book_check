@@ -444,7 +444,7 @@ def _explained(gap_tokens, window):
     return explained
 
 
-def _coverage(source_text, candidate_text, disposable_lines=frozenset()):
+def _coverage(source_text, candidate_text, disposable_lines=frozenset(), missing=None):
     """Is every line of the original in the candidate, in order?
 
     Lines sit on the heaviest in-order chain of equal lines; a line repeated
@@ -456,6 +456,9 @@ def _coverage(source_text, candidate_text, disposable_lines=frozenset()):
     between the same anchors, or a gap whose unexplained rest is short, is a
     revision (``revision_chars``), not a missing passage. So is a frequent
     line count deficit shorter than ``REVISION_GAP_CHARS`` in all.
+
+    ``missing``, a list, receives the line numbers (1-based, as in
+    disposable spans) of the lines counted missing.
     """
     from collections import Counter
 
@@ -470,8 +473,8 @@ def _coverage(source_text, candidate_text, disposable_lines=frozenset()):
         [source[i][1] for i in src_index], [target_tokens[j] for j in tgt_index])}
     # Frequent lines: covered while the candidate holds as many copies.
     unmet, frequent_chars = Counter(), 0
-    for _n, token in source:
-        if token in frequent:
+    for number, token in source:
+        if token in frequent and number not in disposable_lines:
             unmet[token] += 1
     unmet = {token: count - target_count[token] for token, count in unmet.items() if count > target_count[token]}
     # A short count deficit is a scattered revision like a short gap (a
@@ -494,6 +497,8 @@ def _coverage(source_text, candidate_text, disposable_lines=frozenset()):
             revision_chars += sum(len(token) for (_n, token), hit in zip(gap, explained) if hit)
             missing_lines += len(rest)
             missing_chars += sum(len(token) for _n, token in rest)
+            if missing is not None:
+                missing.extend(number for number, _token in rest)
             first_missing = rest[0][0] if first_missing is None else first_missing
         gap.clear()
 
@@ -501,6 +506,8 @@ def _coverage(source_text, candidate_text, disposable_lines=frozenset()):
         if index in matched:
             close_gap(matched[index])
             previous_target = matched[index]
+        elif number in disposable_lines:
+            waived_chars += len(token)
         elif token in frequent:
             if unmet.get(token, 0) > 0 and frequent_revision:
                 unmet[token] -= 1
@@ -509,11 +516,11 @@ def _coverage(source_text, candidate_text, disposable_lines=frozenset()):
                 unmet[token] -= 1
                 missing_lines += 1
                 missing_chars += len(token)
+                if missing is not None:
+                    missing.append(number)
                 first_missing = number if first_missing is None else first_missing
             else:
                 frequent_chars += len(token)
-        elif number in disposable_lines:
-            waived_chars += len(token)
         else:
             gap.append((number, token))
     close_gap(len(target_tokens))
