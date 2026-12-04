@@ -205,8 +205,20 @@ def _validate_manifest(manifest):
     insertions = manifest.get("insertions")
     if not base.get("file_id") or not base.get("raw_sha256"):
         raise QuarantineReviewError("manifest base needs file_id and raw_sha256")
-    if not isinstance(insertions, list) or not insertions:
-        raise QuarantineReviewError("manifest needs at least one insertion")
+    removals = manifest.get("removals") or []
+    if not isinstance(insertions, list) or not isinstance(removals, list) or not (insertions or removals):
+        raise QuarantineReviewError("manifest needs at least one insertion or removal")
+    previous_end = -1
+    for entry in removals:
+        holder = entry.get("held_by") or {} if isinstance(entry, dict) else {}
+        start, end = (entry.get("start"), entry.get("end")) if isinstance(entry, dict) else (None, None)
+        if type(start) is not int or type(end) is not int or not 0 <= start < end or start < previous_end:
+            raise QuarantineReviewError("removals must be ascending, non-overlapping [start, end) offsets")
+        if not holder.get("file_id") or not holder.get("raw_sha256") or holder["file_id"] == base["file_id"]:
+            raise QuarantineReviewError("each removal names the other house file that holds its text (held_by)")
+        if not str(entry.get("reason") or "").strip():
+            raise QuarantineReviewError("each removal needs a reason")
+        previous_end = end
     positions = [entry.get("insert_at") for entry in insertions]
     if any(type(p) is not int or p < 0 for p in positions) or positions != sorted(positions) \
             or len(set(positions)) != len(positions):
@@ -262,13 +274,27 @@ def _assessment_problems(conn, manifest, assessment_ids=None):
     return problems
 
 
-def _compose_texts(manifest, base_text, donor_texts):
-    """Candidate text, segments and checks from decoded texts (pure)."""
+def _compose_texts(manifest, base_text, donor_texts, holder_texts=None):
+    """Candidate text, segments and checks from decoded texts (pure).
+
+    Removals cut whole lines of the base whose text another house file holds
+    (``held_by``); with ``holder_texts`` each is proved: every line of it is
+    in that file, in order (revisions allowed, as for a merge original).
+    """
     insertions = manifest["insertions"]
-    if insertions[0]["insert_at"] == 0 and base_text.startswith("﻿"):
+    removals = manifest.get("removals") or []
+    if insertions and insertions[0]["insert_at"] == 0 and base_text.startswith(BOM):
         raise QuarantineReviewError("insertion 0: would land before the base's byte order mark")
-    appends_at_end = insertions[-1]["insert_at"] == len(base_text)
-    join_newline = bool(insertions[-1].get("join_newline"))
+    for number, entry in enumerate(removals):
+        start, end = entry["start"], entry["end"]
+        if end > len(base_text) or not (_at_line_start(base_text, start) and _at_line_start(base_text, end)):
+            raise QuarantineReviewError(f"removal {number}: not whole lines of the base")
+        if start == 0 and base_text.startswith(BOM):
+            raise QuarantineReviewError(f"removal {number}: would remove the base's byte order mark")
+        if any(start < e["insert_at"] < end for e in insertions):
+            raise QuarantineReviewError(f"removal {number}: an insertion lands inside it")
+    appends_at_end = bool(insertions) and insertions[-1]["insert_at"] == len(base_text)
+    join_newline = bool(insertions) and bool(insertions[-1].get("join_newline"))
     if any(e.get("join_newline") for e in insertions[:-1]) or (join_newline and not appends_at_end):
         raise QuarantineReviewError("join_newline is only for an insertion appended after the base's end")
     if appends_at_end and base_text and not base_text.endswith("\n") and not join_newline:
@@ -280,10 +306,40 @@ def _compose_texts(manifest, base_text, donor_texts):
     parts, segments, checks = [], [], []
     cursor = out = 0
     used_spans = {}
-    for index, entry in enumerate(insertions):
+    # Base order; at one offset an insertion goes before a removal starting there.
+    events = sorted([(e["insert_at"], 0, i) for i, e in enumerate(insertions)]
+                    + [(r["start"], 1, j) for j, r in enumerate(removals)])
+    for position, event_kind, index in events:
+        if event_kind == 1:
+            removal = removals[index]
+            piece = base_text[cursor:position]
+            parts.append(piece)
+            segments.append({"kind": "base", "file_id": manifest["base"]["file_id"],
+                             "source_range": [cursor, position], "output_range": [out, out + len(piece)],
+                             "text_sha256": _sha(piece.encode("utf-8"))})
+            out += len(piece)
+            removed = base_text[removal["start"]:removal["end"]]
+            if len(_normalized(removed)) < MIN_INSERT_CHARS:
+                raise QuarantineReviewError(f"removal {index}: shorter than {MIN_INSERT_CHARS} normalized chars "
+                                            "(name a disposable span instead)")
+            check = {"removal": index, "normalized_chars": len(_normalized(removed)),
+                     "held_by": removal["held_by"]["file_id"], "reason": removal["reason"]}
+            if holder_texts is not None:
+                held = _coverage(removed, holder_texts[removal["held_by"]["file_id"]])
+                if not held["covered"] or held["revision_chars"] > held["source_chars"] * MAX_REVISION_SHARE:
+                    raise QuarantineReviewError(
+                        f"removal {index}: the holder does not hold this text ({held['missing_chars']} chars missing)")
+                check["held_coverage"] = held
+            checks.append(check)
+            segments.append({"kind": "removed", "removal": index, "file_id": manifest["base"]["file_id"],
+                             "source_range": [removal["start"], removal["end"]], "output_range": [out, out],
+                             "text_sha256": _sha(removed.encode("utf-8"))})
+            cursor = removal["end"]
+            continue
+        entry = insertions[index]
         at = entry["insert_at"]
         final = index == len(insertions) - 1 and at == len(base_text)
-        if at > len(base_text) or not _at_line_start(base_text, at):
+        if at > len(base_text) or not _at_line_start(base_text, at) or at < cursor:
             raise QuarantineReviewError(f"insertion {index}: point is not a base line boundary")
         anchor = entry.get("anchor_before")
         if anchor is not None and base_text[max(0, at - len(anchor)):at] != anchor:
@@ -343,11 +399,26 @@ def _compose_texts(manifest, base_text, donor_texts):
                      "source_range": [cursor, len(base_text)], "output_range": [out, out + len(tail)],
                      "text_sha256": _sha(tail.encode("utf-8"))})
     candidate = "".join(parts)
-    rebuilt_base = "".join(candidate[s["output_range"][0]:s["output_range"][1]]
-                           for s in segments if s["kind"] == "base")
+    rebuilt_base = "".join(candidate[s["output_range"][0]:s["output_range"][1]] if s["kind"] == "base"
+                           else base_text[s["source_range"][0]:s["source_range"][1]]
+                           for s in segments if s["kind"] in ("base", "removed"))
     if rebuilt_base != base_text:
         raise QuarantineReviewError("base is not reconstructed exactly")
     return candidate, segments, checks
+
+
+def _held_lines(manifest, base_text):
+    """1-based line numbers of the base that removals cut (text held elsewhere)."""
+    lines = set()
+    for removal in manifest.get("removals") or ():
+        first = len(base_text[:removal["start"]].splitlines()) + 1
+        last = len(base_text[:removal["end"]].splitlines())
+        lines.update(range(first, last + 1))
+    return lines
+
+
+def _holders(manifest):
+    return {r["held_by"]["file_id"]: r["held_by"]["raw_sha256"] for r in manifest.get("removals") or ()}
 
 
 def _compose(conn, manifest, *, allow_held=False):
@@ -362,8 +433,13 @@ def _compose(conn, manifest, *, allow_held=False):
             sources[donor["file_id"]] = _source(conn, donor["file_id"], donor["raw_sha256"], allow_held=allow_held)
         elif sources[donor["file_id"]][0]["fp_raw_sha256"] not in (None, donor["raw_sha256"]):
             raise QuarantineReviewError(f"{donor['file_id']}: donor SHA differs between insertions")
+    holder_texts = {}
+    for file_id, sha in _holders(manifest).items():
+        if file_id in sources:
+            raise QuarantineReviewError(f"{file_id}: a removal's holder cannot be an original of this merge")
+        holder_texts[file_id] = _source(conn, file_id, sha)[1]      # an active house file, these bytes
     candidate, segments, checks = _compose_texts(
-        manifest, base_text, {fid: value[1] for fid, value in sources.items()})
+        manifest, base_text, {fid: value[1] for fid, value in sources.items()}, holder_texts)
     return candidate, segments, checks, sources
 
 
@@ -444,7 +520,7 @@ def _explained(gap_tokens, window):
     return explained
 
 
-def _coverage(source_text, candidate_text, disposable_lines=frozenset(), missing=None):
+def _coverage(source_text, candidate_text, disposable_lines=frozenset(), missing=None, held_lines=frozenset()):
     """Is every line of the original in the candidate, in order?
 
     Lines sit on the heaviest in-order chain of equal lines; a line repeated
@@ -458,7 +534,8 @@ def _coverage(source_text, candidate_text, disposable_lines=frozenset(), missing
     line count deficit shorter than ``REVISION_GAP_CHARS`` in all.
 
     ``missing``, a list, receives the line numbers (1-based, as in
-    disposable spans) of the lines counted missing.
+    disposable spans) of the lines counted missing. ``held_lines`` are lines
+    a removal cut because another house file holds them (``held_chars``).
     """
     from collections import Counter
 
@@ -474,13 +551,13 @@ def _coverage(source_text, candidate_text, disposable_lines=frozenset(), missing
     # Frequent lines: covered while the candidate holds as many copies.
     unmet, frequent_chars = Counter(), 0
     for number, token in source:
-        if token in frequent and number not in disposable_lines:
+        if token in frequent and number not in disposable_lines and number not in held_lines:
             unmet[token] += 1
     unmet = {token: count - target_count[token] for token, count in unmet.items() if count > target_count[token]}
     # A short count deficit is a scattered revision like a short gap (a
     # missing passage shows in its other lines, which the chain checks).
     frequent_revision = sum(len(token) * count for token, count in unmet.items()) < REVISION_GAP_CHARS
-    missing_lines = missing_chars = waived_chars = revision_chars = 0
+    missing_lines = missing_chars = waived_chars = revision_chars = held_chars = 0
     first_missing = None
     gap, previous_target = [], -1
 
@@ -506,6 +583,8 @@ def _coverage(source_text, candidate_text, disposable_lines=frozenset(), missing
         if index in matched:
             close_gap(matched[index])
             previous_target = matched[index]
+        elif number in held_lines:
+            held_chars += len(token)
         elif number in disposable_lines:
             waived_chars += len(token)
         elif token in frequent:
@@ -528,7 +607,7 @@ def _coverage(source_text, candidate_text, disposable_lines=frozenset(), missing
     return {"source_lines": len(source), "source_chars": total, "missing_lines": missing_lines,
             "missing_chars": missing_chars, "first_missing_line": first_missing,
             "waived_chars": waived_chars, "revision_chars": revision_chars,
-            "frequent_chars": frequent_chars, "covered": missing_lines == 0}
+            "frequent_chars": frequent_chars, "held_chars": held_chars, "covered": missing_lines == 0}
 
 
 def _disposable_lines(review, expected_shas):
@@ -699,7 +778,10 @@ def build(state_db, manifest_path, output_dir, *, house_dir=None):
         "candidate_replacement_chars": candidate.count(REPLACEMENT),
         "base_reconstructed_exactly": True, "insertions_source_exact": True,
         # Informational: the plan recomputes containment, with disposable spans.
-        "coverage": {file_id: _coverage(text, candidate) for file_id, (_r, text, _e, _h) in sources.items()},
+        "coverage": {file_id: _coverage(text, candidate, held_lines=_held_lines(manifest, text)
+                                        if file_id == manifest["base"]["file_id"] else frozenset())
+                     for file_id, (_r, text, _e, _h) in sources.items()},
+        "holders": _holders(manifest),
         "verdict_problems": verdict_problems,
     }
     report_path = output_dir / f"merge-{candidate_sha[:16]}.build.json"
@@ -825,6 +907,11 @@ def build_plan(state_db, build_path, review_path, *, temp_dir, house_dir=None):
                 else:
                     problems.append(f"source_moved:{file_id}")
         source_ids = sorted(texts)
+        for file_id, sha in _holders(manifest).items():
+            try:
+                _source(conn, file_id, sha)       # still an active house file with these bytes
+            except QuarantineReviewError:
+                problems.append(f"holder_changed:{file_id}")
         human = set()
         for decision in conn.execute(
             "SELECT decision_id, left_file_id, right_file_id, evidence_json FROM decisions WHERE active = 1"
@@ -848,7 +935,10 @@ def build_plan(state_db, build_path, review_path, *, temp_dir, house_dir=None):
     if _sha(candidate.encode("utf-8")) != report["candidate_sha256"]:
         problems.append("candidate_not_reproducible")
     disposable = _disposable_lines(review, {fid: info["raw_sha256"] for fid, info in report["sources"].items()})
-    coverage = {fid: _coverage(texts[fid], candidate, disposable.get(fid, set())) for fid in source_ids}
+    base_id = manifest["base"]["file_id"]
+    coverage = {fid: _coverage(texts[fid], candidate, disposable.get(fid, set()),
+                               held_lines=_held_lines(manifest, texts[fid]) if fid == base_id else frozenset())
+                for fid in source_ids}
     held_ops = set(held.values())
     reasons_of = {}
     for file_id, row in sorted(rows.items()):

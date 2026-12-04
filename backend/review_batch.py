@@ -107,6 +107,11 @@ def _merge_step(conn, label, entry, pair, expected, temp_dir, house_dir):
         members = {manifest["base"]["file_id"]: manifest["base"]["raw_sha256"]}
         for insertion in manifest["insertions"]:
             members[insertion["donor"]["file_id"]] = insertion["donor"]["raw_sha256"]
+        originals = dict(members)
+        # A removal's holder is the relation's other file: it keeps the text
+        # the merge cuts from the base, and stays as it is.
+        holders = merge_candidates._holders(manifest)
+        members.update(holders)
     except (QuarantineReviewError, KeyError, TypeError) as exc:
         raise ReviewBatchError(f"{label}: unreadable merge build report: {exc}") from exc
     if members != {file_id: expected[file_id] for file_id in pair}:
@@ -140,7 +145,8 @@ def _merge_step(conn, label, entry, pair, expected, temp_dir, house_dir):
         "merge_handovers": {item["file_id"]: item["handover"]["kind"]
                             for item in plan["quarantine"] if item.get("handover")},
         "merge_kept": [{"file_id": item["file_id"], "reasons": item["reasons"]} for item in plan["kept"]],
-        "merge_pairs": sorted(sorted((base, file_id)) for file_id in members if file_id != base),
+        "merge_pairs": sorted(sorted((base, file_id)) for file_id in originals if file_id != base),
+        **({"merge_holders": sorted(holders)} if holders else {}),
         **({"merge_replacement_chars": plan["replacement_chars"]} if plan["replacement_chars"] else {}),
     }
 
@@ -326,6 +332,12 @@ def build_plan(conn, temp_dir, batch, *, house_dir=None):
         raise ReviewBatchError("a file is in more than one merge")
     if set(merged) & (decided_files | set(moved) | set(restores)):
         raise ReviewBatchError("a merged file is also decided on, moved or restored; split the batch")
+    # A file that holds the text a merge cuts out survives the whole batch.
+    held = {file_id for step in steps for file_id in step.get("merge_holders", ())}
+    disposed = {step["file_id"] for step in steps if step["action"] == "discard"} | {
+        file_id for step in steps for file_id in step.get("merge_quarantine", ())}
+    if held & (disposed | set(moved)):
+        raise ReviewBatchError("a file that holds a merge's removed text is disposed or moved; split the batch")
     destinations = targets + [target["destination"] for target in restores.values()] + [
         step["merge_destination"] for step in steps if step["action"] == "merge"
     ]

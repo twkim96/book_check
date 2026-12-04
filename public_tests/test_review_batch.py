@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -72,10 +73,10 @@ def _batch(db, ids, held_review, house_review):
     }
 
 
-def _plan(db, temp, batch):
+def _plan(db, temp, batch, house_dir=None):
     conn = decision_store.connect_state_db_readonly(db)
     try:
-        return review_batch.build_plan(conn, temp, batch)
+        return review_batch.build_plan(conn, temp, batch, house_dir=house_dir)
     finally:
         conn.close()
 
@@ -456,6 +457,61 @@ def test_a_merge_step_adopts_the_merge_of_a_held_copy_in_the_same_approval(tmp_p
                             (review,)).fetchone()[0] not in ("pending", "deferred")
         opinion = conn.execute("SELECT verdict, tool_version FROM ai_assessments").fetchone()
         assert tuple(opinion) == ("merge_needed", review_batch.TOOL_VERSION)
+        assert decision_store.doctor_issues(conn) == []
+    finally:
+        conn.close()
+
+
+def test_a_merge_step_cuts_a_foreign_passage_its_holder_keeps_and_leaves_the_holder(tmp_path):
+    import merge_candidates
+
+    house, temp = tmp_path / "house", tmp_path / "temp"
+    (house / "ㄱ").mkdir(parents=True)
+    temp.mkdir()
+    db = tmp_path / ".state" / "state.sqlite3"
+    a, e = _scene("본편", 300), _scene("본편 뒤", 300)
+    foreign = "".join(f"{n * 31 % 97}: 다른 작품 {'가나다라마' * (n % 5 + 1)} 강 건너 {n}채.\n" for n in range(300))
+    texts = {"base": a + foreign + e, "holder": _scene("앞", 50) + foreign + _scene("뒤", 50)}
+    paths = {"base": house / "ㄱ" / "가상 작품 1-100.txt", "holder": house / "ㄱ" / "다른 작품 1-50.txt"}
+    conn = decision_store.initialize_state_db(db)
+    ids = {}
+    for key in texts:
+        paths[key].write_text(texts[key], encoding="utf-8")
+        with decision_store.transaction(conn):
+            row = decision_store.reconcile_file_metadata(conn, paths[key], source="house")
+        _ensure_intake_fingerprint(conn, _file_state(conn, row["file_id"]))
+        ids[key] = row["file_id"]
+    review = decision_store.add_review_item(conn, candidate_file_id=ids["base"], reference_file_id=ids["holder"],
+                                            classification="ordered_body_review")
+    conn.close()
+    shas = _sha(db, ids["base"], ids["holder"])
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    (private / "m.json").write_text(json.dumps({
+        "kind": "merge_manifest", "base": {"file_id": ids["base"], "raw_sha256": shas[ids["base"]]},
+        "insertions": [], "removals": [{"start": len(a), "end": len(a + foreign), "reason": "다른 작품",
+                                        "held_by": {"file_id": ids["holder"], "raw_sha256": shas[ids["holder"]]}}],
+    }, ensure_ascii=False), encoding="utf-8")
+    report = merge_candidates.build(db, private / "m.json", private, house_dir=house)
+    (private / "review.json").write_text(json.dumps({
+        "kind": "merge_join_review", "candidate_sha256": report["candidate_sha256"], "accepted": True,
+        "reason": "잘라낸 경계가 이어진다"}, ensure_ascii=False), encoding="utf-8")
+    entry = {"review_id": review, "action": "merge", "build": report["report_path"],
+             "join_review": str(private / "review.json"), "raw_sha256": shas, "reason": "다른 작품이 섞인 사본"}
+    plan = _plan(db, temp, {"kind": "open_review_batch", "entries": [entry]}, house_dir=house)
+    assert plan["entries"][0]["merge_quarantine"] == [ids["base"]]
+    assert plan["entries"][0]["merge_holders"] == [ids["holder"]]
+    result = review_batch.apply_plan(str(db), str(house), str(temp), plan, confirm_count=plan["action_count"],
+                                     confirm_sha=plan["plan_sha256"], index_path=str(tmp_path / "index.json"))
+    [merged] = result["merged"]
+    assert merged["status"] == "succeeded", merged["problems"]
+    assert Path(merged["destination"]).read_text(encoding="utf-8") == a + e
+    assert paths["holder"].read_text(encoding="utf-8") == texts["holder"]
+    conn = decision_store.connect_state_db_readonly(db)
+    try:
+        sources = dict(conn.execute("SELECT file_id, source FROM files WHERE file_id IN (?, ?)",
+                                    (ids["base"], ids["holder"])).fetchall())
+        assert sources == {ids["base"]: "quarantine", ids["holder"]: "house"}
         assert decision_store.doctor_issues(conn) == []
     finally:
         conn.close()

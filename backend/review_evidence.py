@@ -523,9 +523,14 @@ def merge_gaps(state_db, build_path, review_path=None):
                  for file_id, sha in shas.items()}
     finally:
         conn.close()
+    manifest = report.get("manifest") or {}
+    base = (manifest.get("base") or {}).get("file_id")
     for file_id, text in texts.items():
         missing = []
-        coverage = merge_candidates._coverage(text, candidate, waived.get(file_id, frozenset()), missing)
+        # Lines a removal cut are held by another file, proved at build time.
+        held = merge_candidates._held_lines(manifest, text) if file_id == base else frozenset()
+        coverage = merge_candidates._coverage(text, candidate, waived.get(file_id, frozenset()), missing,
+                                              held_lines=held)
         lines = text.splitlines()
         ranges = []
         for number in sorted(missing):

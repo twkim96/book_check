@@ -552,3 +552,35 @@ def test_a_block_at_the_start_of_a_file_with_a_byte_order_mark_merges_after_it(t
     report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "s.json", manifest), fx["private"])
     assert open(report["candidate_path"], encoding="utf-8").read().lstrip("\ufeff") == b + a + e
     assert all(c["covered"] for c in report["coverage"].values())
+
+
+def _removal_manifest(fx, base, start, end, holder):
+    return {"kind": "merge_manifest", "base": {"file_id": fx["ids"][base], "raw_sha256": fx["shas"][base]},
+            "insertions": [],
+            "removals": [{"start": start, "end": end, "reason": "다른 작품이 섞임",
+                          "held_by": {"file_id": fx["ids"][holder], "raw_sha256": fx["shas"][holder]}}]}
+
+
+def test_a_foreign_passage_held_by_another_file_is_cut_and_only_the_base_is_quarantined(tmp_path):
+    a, e = _scene("본편", 300), _scene("본편 뒤", 300)
+    foreign = _distinct_scene("다른 작품", 300)
+    fx = _house(tmp_path, {"base": ("작품 1-9.txt", a + foreign + e),
+                           "holder": ("다른 작품 1-5.txt", _scene("앞", 50) + foreign + _scene("뒤", 50))})
+    report = merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", _removal_manifest(
+        fx, "base", len(a), len(a + foreign), "holder")), fx["private"])
+    assert open(report["candidate_path"], encoding="utf-8").read() == a + e
+    assert report["coverage"][fx["ids"]["base"]]["covered"] is True
+    assert report["holders"] == {fx["ids"]["holder"]: fx["shas"]["holder"]}
+    plan = merge_candidates.build_plan(fx["state_db"], report["report_path"], _review(fx, report), temp_dir=fx["temp"])
+    assert not plan["blocked_reasons"]
+    assert [item["file_id"] for item in plan["quarantine"]] == [fx["ids"]["base"]]
+
+
+def test_a_removal_the_holder_does_not_hold_is_refused(tmp_path):
+    a, e = _scene("본편", 300), _scene("본편 뒤", 300)
+    foreign = _distinct_scene("다른 작품", 300)
+    fx = _house(tmp_path, {"base": ("작품 1-9.txt", a + foreign + e),
+                           "holder": ("다른 작품 1-5.txt", _scene("앞", 50) + foreign[: len(foreign) // 2])})
+    with pytest.raises(QuarantineReviewError, match="does not hold"):
+        merge_candidates.build(fx["state_db"], _write(fx["private"] / "m.json", _removal_manifest(
+            fx, "base", len(a), len(a + foreign), "holder")), fx["private"])
