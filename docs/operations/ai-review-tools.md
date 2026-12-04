@@ -56,7 +56,7 @@ push·서버 재시작·사람 판정 뒤집기·`.local_docs/` 밖으로 도서
 | 복원 흐름 또는 패치 이후의 사람 판정이 있는 쌍(`plan`이 `person's decision`으로 거부) | `person_decision` |
 | 이전 판정 메모가 회차 배열·재편 차이를 말함(문장 포함률은 순서를 못 본다) | `human_needed` |
 | 어느 번역·어느 판을 남길지 골라야 함, 잘린 장면의 다른 판이 겹침 | `human_needed` |
-| 다른 작품이 파일 안에 섞여 분리가 필요함, EPUB 본문 비교가 필요함, strict 디코딩 실패로 합본 불가 | `tool_missing` |
+| 다른 작품이 파일 안에 섞여 분리가 필요함, EPUB 본문 비교가 필요함 | `tool_missing` |
 
 개정 차이가 교정 상한(15%)을 넘는 같은 작품의 두 판은 열어 두지 않고 `decide same_work_distinct_variant`(`variant_kind: revision`)로 둘 다 유지해 닫는다. `merge-trial`의 `not_covered`도 읽어서 같은 작품이면 이것으로, 다른 작품이면 `distinct_work`로 닫는다. 지우지 않는 판정이므로 묻지 않는다.
 
@@ -234,4 +234,4 @@ PYTHONPATH=backend .venv/bin/python $Q merge-apply --plan $M/merge_plan_<rid>.js
 - **경로.** 계획 파일에는 build·검토 경로가 고정된다. 실행 위치가 달라도 같은 파일을 가리키도록 `review_batch.py`에는 절대 경로(`$PWD/...`)를 넘긴다.
 - **일시적인 두 번째 링크.** 동기화 서비스가 방금 서재에 들어간 파일에 잠깐 두 번째 링크를 둔다. Doctor는 `unsafe_file_link`로 본다. 스캔과 합본 채택은 링크가 하나가 될 때까지(최대 60초) 기다린 뒤 Doctor를 다시 돌린다. 계속 남으면 실제 하드 링크이니 멈추고 보고한다.
 - **합성 회귀의 반복 문장.** 같은 틀의 문장을 숫자만 바꿔 만든 테스트 본문은 교정 판정이 교정으로 본다. 합본 테스트에는 서로 다른 틀의 문장을 쓴다.
-- **읽기 실패 파일.** strict 디코딩이 안 되는 TXT는 합본할 수 없다(`merge-suggest`가 거부한다). 정상 사본이 그 구간을 다 가지면 한 사본 정리, 아니면 열어 둔다.
+- **읽기 실패 파일.** strict 디코딩이 안 되는 TXT(깨진 바이트 몇 개)도 합본 원본이 된다. 깨진 글자가 가장 적은 인코딩으로 읽고 build 보고에 `cp949+replace`처럼 고정하므로, 계획·반영·사후 재구성이 같은 방식으로 다시 읽는다. 깨진 글자는 원본마다 `replacement_chars`, 합본이 떠안는 수는 `candidate_replacement_chars`(배치 계획의 `merge_replacement_chars`)로 보인다. 가능하면 깨지지 않은 사본을 기준본으로 골라 깨진 구간이 겹치는 쪽에 남게 한다(겹치는 구간의 깨진 줄은 교정 차이로 포함 판정된다). 정상 사본이 고유 구간을 다 가지면 한 사본 정리가 낫다. 파일 첫머리의 BOM은 덩어리를 넣어도 첫 글자로 남는다.
