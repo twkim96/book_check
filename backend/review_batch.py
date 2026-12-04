@@ -313,6 +313,11 @@ def _check_step(conn, temp_dir, entry, house_dir=None):
         evidence_path = str(Path(evidence_path).absolute())
         if not review_routing._valid_evidence(evidence_path, evidence_sha):
             raise ReviewBatchError(f"{label}: evidence file missing or SHA mismatch")
+        try:
+            # The route's own file checks, so the plan fails, not the apply.
+            review_routing._snapshot(conn, review)
+        except (ValueError, OSError) as exc:
+            raise ReviewBatchError(f"{label}: {exc}") from exc
         step.update(classification=str(entry.get("classification") or "human_needed").strip(),
                     evidence_path=evidence_path, evidence_sha256=evidence_sha)
         return step

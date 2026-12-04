@@ -1077,3 +1077,107 @@ def test_a_human_route_needs_its_evidence_and_no_other_step_on_the_relation(tmp_
               "raw_sha256": entry["raw_sha256"], "reason": "a side story"}
     with pytest.raises(review_batch.ReviewBatchError, match="sent to a person has another step"):
         _plan(db, temp, {"kind": "open_review_batch", "entries": [entry, decide]})
+
+
+def _fingerprint_on_other_device(db, file_id, review_id, *, dev_delta, ino_delta=0):
+    """Current fingerprint recorded under another st_dev (fingerprints are
+    immutable, so a copy of the row becomes the file's and the review's)."""
+    conn = decision_store.connect_state_db(db)
+    try:
+        row = dict(conn.execute(
+            "SELECT fp.* FROM fingerprints fp JOIN files f ON f.current_fingerprint_id = fp.fingerprint_id "
+            "WHERE f.file_id = ?", (file_id,)).fetchone())
+        old = row.pop("fingerprint_id")
+        row["dev"] += dev_delta
+        row["ino"] += ino_delta
+        row["normalizer_version"] = f"{row['normalizer_version']}-drift{dev_delta}{ino_delta}"
+        with decision_store.transaction(conn):
+            new = conn.execute(f"INSERT INTO fingerprints({','.join(row)}) VALUES ({','.join('?' for _ in row)})",
+                               tuple(row.values())).lastrowid
+            conn.execute("UPDATE files SET current_fingerprint_id = ? WHERE file_id = ?", (new, file_id))
+            for column in ("left_fingerprint_id", "right_fingerprint_id"):
+                conn.execute(f"UPDATE review_items SET {column} = ? WHERE review_id = ? AND {column} = ?",
+                             (new, review_id, old))
+    finally:
+        conn.close()
+
+
+def test_a_human_route_holds_across_a_device_number_drift_of_the_fingerprint(tmp_path):
+    # APFS can renumber the mount: the files row is rebound to the new
+    # st_dev while the immutable fingerprint keeps the old one.
+    import review_routing
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    _fingerprint_on_other_device(db, ids["other"], house_review, dev_delta=2)
+    evidence = tmp_path / "holds_evidence.json"
+    evidence.write_text("{}", encoding="utf-8")
+    _apply(db, house, temp, {"kind": "open_review_batch",
+                             "entries": [_human_entry(db, ids, house_review, evidence)]})
+    conn = decision_store.connect_state_db_readonly(db)
+    try:
+        row = conn.execute("SELECT * FROM review_items WHERE review_id = ?", (house_review,)).fetchone()
+        assert review_routing.assessed_review_route(conn, row) == "human"
+    finally:
+        conn.close()
+    # Any other identity difference still invalidates the route.
+    _fingerprint_on_other_device(db, ids["other"], house_review, dev_delta=2, ino_delta=1)
+    conn = decision_store.connect_state_db_readonly(db)
+    try:
+        row = conn.execute("SELECT * FROM review_items WHERE review_id = ?", (house_review,)).fetchone()
+        assert review_routing.assessed_review_route(conn, row) is None
+    finally:
+        conn.close()
+
+
+def _move_with_operation(db, house, file_id, name, *, sha_override=None):
+    """Move a house file the way a committed intake does: the immutable
+    fingerprint stays at the old place, an operation records the move."""
+    conn = decision_store.connect_state_db(db)
+    try:
+        row = conn.execute("SELECT * FROM files WHERE file_id = ?", (file_id,)).fetchone()
+        old = Path(row["canonical_path"])
+        new = house / "ㄱ" / name
+        data = old.read_bytes()
+        new.write_bytes(data)  # a copy: new inode, as an intake across folders
+        os.utime(new, ns=(row["mtime_ns"], row["mtime_ns"]))
+        old.unlink()
+        st = new.stat()
+        sha = conn.execute("SELECT raw_sha256 FROM fingerprints WHERE fingerprint_id = ?",
+                           (row["current_fingerprint_id"],)).fetchone()[0]
+        with decision_store.transaction(conn):
+            conn.execute("UPDATE files SET canonical_path = ?, dev = ?, ino = ?, size = ?, mtime_ns = ? "
+                         "WHERE file_id = ?", (str(new), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, file_id))
+            conn.execute(
+                "INSERT INTO operations(run_id, action, source_path, dest_path, file_id, expected_size, "
+                "expected_mtime_ns, expected_fingerprint_id, source_dev, source_ino, source_sha256, "
+                "destination_dev, destination_ino, destination_size, destination_mtime_ns, destination_sha256, state) "
+                "VALUES ('test-run', 'house_ingest', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'committed')",
+                (str(old), str(new), file_id, row["size"], row["mtime_ns"], row["current_fingerprint_id"],
+                 row["dev"], row["ino"], sha, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
+                 sha_override or sha))
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("recorded_move", [True, False])
+def test_a_human_route_holds_for_a_file_moved_after_its_fingerprint(tmp_path, recorded_move):
+    # An intake fingerprints the bytes in temp, then moves them into the
+    # house: the fingerprint keeps the old place, a committed move links them.
+    db, house, temp, ids, held_review, house_review = _fixture(tmp_path)
+    _move_with_operation(db, house, ids["other"], "가상 작품 외전 (옮김).txt",
+                         sha_override=None if recorded_move else "0" * 64)
+    evidence = tmp_path / "holds_evidence.json"
+    evidence.write_text("{}", encoding="utf-8")
+    batch = {"kind": "open_review_batch", "entries": [_human_entry(db, ids, house_review, evidence)]}
+    if not recorded_move:
+        # No move of these bytes explains the new place: refused, nothing kept.
+        with pytest.raises(review_batch.ReviewBatchError, match="identity disagree"):
+            _plan(db, temp, batch)
+        return
+    _apply(db, house, temp, batch)
+    import review_routing
+    conn = decision_store.connect_state_db_readonly(db)
+    try:
+        row = conn.execute("SELECT * FROM review_items WHERE review_id = ?", (house_review,)).fetchone()
+        assert review_routing.assessed_review_route(conn, row) == "human"
+    finally:
+        conn.close()

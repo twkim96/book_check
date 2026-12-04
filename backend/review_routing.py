@@ -22,6 +22,30 @@ def _valid_evidence(path, sha256):
         return False
 
 
+MAX_MOVE_HOPS = 8
+
+
+def _moved_since_fingerprint(conn, file_id, recorded, identity, raw_sha256):
+    """Committed moves of these exact bytes lead from the fingerprint's
+    location to the file's current one (an intake, relocation or volume move
+    leaves the fingerprint where the bytes were read: it is immutable)."""
+    path, _dev, ino, size, mtime = recorded
+    for _ in range(MAX_MOVE_HOPS):
+        step = conn.execute(
+            """SELECT dest_path, destination_ino, destination_size, destination_mtime_ns FROM operations
+            WHERE file_id=? AND state='committed' AND dest_path IS NOT NULL
+              AND source_path=? AND source_ino=? AND expected_size=? AND expected_mtime_ns=?
+              AND source_sha256=? AND destination_sha256=?
+            ORDER BY operation_id LIMIT 1""",
+            (file_id, path, ino, size, mtime, raw_sha256, raw_sha256)).fetchone()
+        if step is None:
+            return False
+        path, ino, size, mtime = step
+        if [path, ino, size, mtime] == [identity[0], *identity[2:]]:
+            return True
+    return False
+
+
 def _snapshot(conn, row, *, allow_inactive=False):
     result = {}
     for key, fpkey in (("candidate_file_id", "left_fingerprint_id"), ("reference_file_id", "right_fingerprint_id")):
@@ -34,7 +58,14 @@ def _snapshot(conn, row, *, allow_inactive=False):
         if reviewed_id is not None and (not reviewed or reviewed['file_id'] != file_id or (reviewed['raw_sha256'] is not None and reviewed['raw_sha256'] != f['raw_sha256'])):
             raise ValueError('reviewed bytes differ from current fingerprint')
         identity = [f['canonical_path'], f['dev'], f['ino'], f['size'], f['mtime_ns']]
-        if identity != [f['fp_path'], f['fp_dev'], f['fp_ino'], f['fp_size'], f['fp_mtime']] and (f['active'] or not allow_inactive or reviewed is None or reviewed['raw_sha256'] != f['raw_sha256']):
+        recorded = [f['fp_path'], f['fp_dev'], f['fp_ino'], f['fp_size'], f['fp_mtime']]
+        # APFS device drift: the files row was rebound to the mount's new
+        # st_dev while the fingerprint (immutable evidence) keeps the old one.
+        # Same path, inode, size and mtime is not a content change; the
+        # recorders hash the bytes, and the files row is checked on disk below.
+        device_only = identity != recorded and identity[0] == recorded[0] and identity[2:] == recorded[2:]
+        moved = identity != recorded and not device_only and _moved_since_fingerprint(conn, file_id, recorded, identity, f['raw_sha256'])
+        if identity != recorded and not device_only and not moved and (f['active'] or not allow_inactive or reviewed is None or reviewed['raw_sha256'] != f['raw_sha256']):
             raise ValueError('file and fingerprint identity disagree')
         if f['active'] or allow_inactive:
             stat = os.stat(f['canonical_path'], follow_symlinks=False)

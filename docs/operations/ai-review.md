@@ -27,7 +27,7 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py --db <snapshot.
 ```bash
 PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py assess --batch <비공개 경로>/assessments.json --compute
 PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py plan --batch <batch_id> --output <비공개 경로>/plan.json
-# 계획의 수량·용량·차단 목록을 사용자에게 보이고 승인받은 뒤에만 실행한다
+# 문서화된 절차의 계획은 묻지 않고 실행해 수량·용량·결과를 보고한다(ai-review-tools.md 공통 규칙)
 PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py apply --plan <비공개 경로>/plan.json --confirm-count <N> --confirm-plan-sha256 <SHA>
 # 3단계(sweep batch)
 PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py sweep-assess --batch <비공개 경로>/sweep_assessments.json
@@ -52,7 +52,7 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py merge-apply --p
    - 보류: 파일 누락, identity 변경, 계보 단절, 읽기 실패. 이유를 남기고 처분하지 않는다.
 4. **AI 확인.** `packet`이 낸 차이 구간과 앞뒤 문맥, 회차 경계, 시작·끝을 먼저 읽는다. 현재 격리본과 keep 양쪽 SHA가 기록과 일치할 때 과거 차이 좌표를 사용한다. SHA가 다르면 `packet --compute`로 현재 차이 구간을 다시 계산한다. 필요할 때만 [후보와 직접 읽기](#후보와-직접-읽기)의 기준으로 범위를 넓힌다.
 5. **판정 기록.** 판정마다 양쪽 file ID, 현재 raw SHA, 읽은 구간, 근거 파일 SHA를 남긴다(`assess`). 같은 SHA의 유효한 판정은 다음 정리에서 다시 읽지 않는다(`queue`의 `assessed`).
-6. **실행 목록과 승인.** 영구 삭제·교체·복원·합본 보류·사람 검토 목록과 수량·용량을 사용자에게 제시하고(`plan`), 사용자가 수량과 plan SHA를 한 번 확인하면 그 범위만 실행한다(`apply`).
+6. **실행 목록과 승인.** 영구 삭제·교체·복원·합본 보류·사람 검토 목록과 수량·용량을 계획으로 고정하고(`plan`), 그 수량·plan SHA로만 실행한다(`apply`). 문서화된 절차의 계획은 묻지 않고 실행해 보고한다([AI 작업 도구](ai-review-tools.md#공통-규칙)). 예상 밖의 계획만 사용자에게 보인다.
 7. **실행.** 영구 삭제는 [웹 관리의 선택 삭제](review.md#웹-관리-선택-대상과-계획-확인), 교체는 [보관본 교체](review.md#검토한-같은-작품의-보관본-교체), 복원은 [관리형 복원](review.md#복원), 합본은 [합본 반영](review.md#검증한-합본의-서재-반영)을 따른다. 배치 복원은 승인한 keep SHA를 원본 소비 직전까지 검증한다. 끊어진 심볼릭 링크도 원래 경로의 점유로 처리한다.
 8. **완료 확인.** 파일·journal, Doctor, 미완료 작업, 프로젝트·house·확장 index를 확인하고 대상 수, 바로 정리한 수, AI가 읽은 쌍 수, 오탐 수, 보류 수를 따로 보고한다. `replacement_resume_pending`이면 배치가 열려 있다. 차단 원인을 해소한 뒤 같은 배치의 계획을 다시 만들고 승인한다. sweep에 포함된 교체도 재개되기 전까지 배치와 watermark를 그대로 두며 결과의 `watermarks`는 빈 목록이다.
 
@@ -85,7 +85,7 @@ PYTHONPATH=backend .venv/bin/python backend/quarantine_review.py merge-apply --p
    - `extract`: 관계 파일(`file_id`, 활성 서재 TXT만)의 줄 단위 구간(`start`·`end`, 디코딩한 원문의 문자 위치)을 새 UTF-8 파일(`name`, 확장자 `.txt`인 이름만)로 `txt_temp/review_actions/house/`에 쓴다. 서재에 같은 바이트의 파일이 이미 있으면 계획이 거부한다. 서재 어디에도 없는 다른 작품의 글이 한 사본에 섞였을 때 원문 그대로 분리 입고하는 용도다. 정규화 500자 이상이어야 하며, 계획은 인코딩·분리 SHA·바이트 수·첫 줄과 끝 줄을 고정한다. 원본은 바꾸지 않고 관계도 열린 채로 남는다. 다음 Folderling이 분리 파일을 새 서재 파일로 입고한 뒤, 다음 배치에서 섞인 사본을 `discard`하거나 합본한다. 같은 배치에서 분리 원본을 결정·이동·버림·합본하거나 남길 사본으로 삼으면 계획이 거부한다.
    - 계획은 같은 배치에서 결정을 기록하는 파일을 옮기는 것(결정이 파일을 관리·보호·대표로 만들어 처리함이 이동을 거부한다), 한 관계의 두 파일을 모두 버리는 것, 다른 항목이 버리거나 합본하는 파일을 보관본으로 삼는 것, 합본하는 파일을 다른 항목에서 결정·이동·복원하는 것을 거부한다. 입고 대기 파일을 둘 다 유지하며 입고하려면 `decide`만 쓴다(위 복원이 따라온다).
    - AI가 판정할 수 없는 관계는 배치에 넣지 않고 `review_routing.record_ai_review_assessment`로 `human` 평가를 남긴다.
-5. **계획과 승인.** `review_batch.py plan`은 읽기 전용이다. 현재 fingerprint와 실제 바이트가 판정한 SHA와 같은지, 처리함 목적지가 비었는지 확인하고 수량·계획 SHA를 낸다. 영구 삭제 목록(`purge`: 버릴 파일·남길 서재 사본)과 용량(`purge_bytes`)을 따로 낸다. 사용자에게 목록을 보이고 한 번 승인받는다. 이 승인이 영구 삭제 승인이며, 실행 뒤에는 되돌릴 수 없다.
+5. **계획과 승인.** `review_batch.py plan`은 읽기 전용이다. 현재 fingerprint와 실제 바이트가 판정한 SHA와 같은지, 처리함 목적지가 비었는지 확인하고 수량·계획 SHA를 낸다. 영구 삭제 목록(`purge`: 버릴 파일·남길 서재 사본)과 용량(`purge_bytes`)을 따로 낸다. 이 계획의 실행이 영구 삭제이며 되돌릴 수 없다. 문서화된 판정 기준대로 만든 계획은 묻지 않고 실행해 목록·용량을 보고한다([AI 작업 도구](ai-review-tools.md#공통-규칙)). 기준 밖의 판정이 섞이면 실행 전에 묻는다.
 6. **실행.** `review_batch.py apply`는 root lock 아래 같은 계획을 다시 계산해 수량·SHA가 같을 때만 Doctor·DB backup 뒤 다음 순서로 처리한다.
    1. 결정을 기록한다. 관계 결정은 승인된 AI 판정(`actor=user_approval`)으로 기록되어 사람 결정처럼 고정되지 않고, 3단계 스윕이 다시 후보로 올릴 수 있다.
    2. 새 actual run 하나에서 결정된 입고 대기 파일을 되돌리고, 버릴 파일을 남길 서재 사본에 대해 관리형 격리한다(`trash_bin/user_discard_quarantine`, 승인 상태 `cleared`).
@@ -102,7 +102,7 @@ PYTHONPATH=backend .venv/bin/python backend/review_evidence.py coverage --items 
 PYTHONPATH=backend .venv/bin/python backend/review_evidence.py triage --items <비공개 경로>/items.json --coverage <비공개 경로>/coverage.json --output <비공개 경로>/triage.json
 # AI가 packet과 원문을 읽고 decisions.json을 쓴 뒤 review_evidence.py draft-batch로 review_batch.json을 만든다
 PYTHONPATH=backend .venv/bin/python backend/review_batch.py plan --batch <비공개 경로>/review_batch.json --items <비공개 경로>/items.json --output <비공개 경로>/review_plan.json
-# 계획의 수량·목록을 사용자에게 보이고 승인받은 뒤에만 실행한다
+# 문서화된 절차의 계획은 묻지 않고 실행해 수량·목록·결과를 보고한다
 PYTHONPATH=backend .venv/bin/python backend/review_batch.py apply --plan <비공개 경로>/review_plan.json --confirm-count <N> --confirm-plan-sha256 <SHA>
 ```
 
